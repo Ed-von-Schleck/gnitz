@@ -47,7 +47,8 @@ access token).
 ## The data directory
 
 Everything the server keeps lives in `<data_dir>`: the write-ahead log, the
-stored relations, the minted TLS certificate and the workers' logs.
+stored relations, the minted TLS certificate and the workers' logs. The
+write-ahead log takes 1 GiB from the first boot on.
 `gnitz-server --disk-usage <data_dir>` prints what it holds on disk, by
 relation and store; it reads only the files, so it runs beside a live server.
 
@@ -56,7 +57,7 @@ relation and store; it reads only the files, so it runs beside a live server.
 | Code | |
 |---|---|
 | 0 | Clean shutdown. |
-| 1 | Boot failure. |
+| 1 | Boot failure, or a failed `--new-token` or `--disk-usage`. |
 | 2 | A worker process died while serving. |
 | 64 | The command line, or a `GNITZ_*` variable, was refused. A refused option stops the server before it creates anything. |
 | 65 | The data directory is of another release's storage format; none of its files was changed. See [upgrades](backup.md#upgrading). |

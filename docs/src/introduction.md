@@ -1,9 +1,9 @@
 # Introduction
 
 gnitz is a SQL database whose views are all **materialized and incrementally
-maintained**. A view is computed once, when it is created, and from then on
-every write to a table it reads updates it by the change alone: the cost of a
-write is proportional to what changed, not to how much data the view covers.
+maintained**. A view is computed when it is created, and from then on every
+write to a table it reads updates it by the change alone: the cost of a write
+follows how much it changes, not how much data the view covers.
 Reading a view reads its stored rows, so it is never stale.
 
 The other side of that trade is that a plain `SELECT` is deliberately small. It
@@ -18,8 +18,9 @@ multiset in which each row carries an integer weight, and every write is a
 change to those weights. You rarely see the weights directly; they show up when
 you follow a view's changes as a [delta feed](sql/views.md#delta-feeds).
 
-gnitz is **pre-alpha**. It runs on Linux, stores its data on local disk, and is
-a single server; client and server must be of the same release.
+gnitz is **pre-alpha**. The server runs on Linux, stores its data on local
+disk, and is a single server; the shell also runs on macOS. Client and server
+must be of the same release.
 
 ## Where to go next
 

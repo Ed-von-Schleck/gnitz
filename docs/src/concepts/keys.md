@@ -2,7 +2,7 @@
 
 ## Every table has a primary key
 
-A table must declare a primary key, of one column or several:
+A table must declare a primary key, of one to four columns:
 
 ```sql
 CREATE TABLE readings (sensor INT, at TIMESTAMP, value DOUBLE, PRIMARY KEY (sensor, at));
@@ -16,8 +16,9 @@ CREATE TABLE notes (body TEXT);
 primary key must name at least one column
 ```
 
-The primary key decides how rows are sorted on disk and which worker process
-holds them, and a read that names the whole key finds its row directly.
+The primary key decides how rows are sorted on disk and, unless the table's
+[options](../sql/tables.md#options) say otherwise, which worker process holds
+them; a read that names the whole key finds its row directly.
 
 ## Key columns are integers
 
@@ -40,9 +41,10 @@ equal bytes. Text is excluded because keys are fixed-width.
 
 Where data has a natural text key, give the table a surrogate key — a `SERIAL`
 column, or a `UUID` computed by the client — and keep the text as an ordinary
-column.
+column. gnitz cannot then enforce that the text is unique.
 
-`UNIQUE` columns and indexed columns follow the same rule as primary keys.
+`UNIQUE` columns and indexed columns follow the same type rule as primary keys,
+but may be nullable.
 Joins, `GROUP BY`, `SELECT DISTINCT` and window partitions take text columns,
 but no float:
 

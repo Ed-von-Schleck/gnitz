@@ -15,7 +15,8 @@ INSERT INTO stock (id, item) VALUES (3, 'washer');
 INSERT INTO stock VALUES (4, 'screw', 10) RETURNING id;
 ```
 
-A column left out is `NULL`, or the next number for a `SERIAL` column.
+A column left out is `NULL`, or a new number for a `SERIAL` column. Numbers
+are handed out to each connection in blocks, so they leave gaps.
 Inserting a key that already exists is an error, unless the statement says how
 to resolve it:
 
@@ -32,6 +33,10 @@ INSERT INTO stock VALUES (1, 'bolt', 90) ON CONFLICT (id) DO NOTHING;
 INSERT INTO stock VALUES (1, 'bolt', 90) ON CONFLICT (id) DO UPDATE SET qty = EXCLUDED.qty;
 ```
 
+The conflict target is the whole primary key. `DO UPDATE` sets a column to a
+constant, an expression over the existing row, or an `EXCLUDED` column alone,
+and takes no `WHERE`.
+
 `INSERT` takes `VALUES` only; `INSERT … SELECT` is not supported. For bulk
 loading, a client pushes batches of rows directly; see
 [Python](../clients/python.md#pushing-rows).
@@ -44,7 +49,8 @@ DELETE FROM stock WHERE qty IS NULL;
 ```
 
 `UPDATE` cannot change a primary-key column; delete the row and insert it under
-its new key instead.
+its new key instead. The `WHERE` of an `UPDATE` or `DELETE` takes no subquery,
+and only `INSERT` takes `RETURNING`.
 
 ## Transactions
 
@@ -59,7 +65,8 @@ A transaction's writes become visible together at `COMMIT`, and `ROLLBACK`
 discards them. Inside a transaction:
 
 - DDL is refused; `INSERT`, `UPDATE`, `DELETE`, `SELECT` and `EXPLAIN` run.
-- A `SELECT` sees the state before the transaction, not its own writes.
+- A `SELECT` sees the state before the transaction, not its own writes; an
+  `UPDATE` or `DELETE` does see them.
 - An `INSERT` into a stream is refused, and the transaction stays open.
 
 ```sql
@@ -81,7 +88,7 @@ COMMIT;
 ```
 
 An `UPDATE` or `DELETE` reads the rows it changes. If another client writes
-that table between the read and the `COMMIT`, the `COMMIT` is refused with
+any row of that table between the read and the `COMMIT`, the `COMMIT` is refused with
 nothing written, and the transaction is yours to run again. Outside a
 transaction the statement runs itself again a few times, and reports the
 conflict only when another client keeps writing the table.

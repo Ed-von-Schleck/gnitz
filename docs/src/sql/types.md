@@ -38,13 +38,16 @@ SELECT * FROM payments;
   enforce it; they are `TEXT`.
 - **`DECIMAL`.** The value is a 64-bit integer at scale `s`, so `p` is at most
   18 and bounds nothing beyond what 64 bits hold. `DECIMAL` needs an explicit
-  precision.
+  precision; `DECIMAL(p)` has scale 0.
 - **`TIMESTAMP`** carries no time zone; store UTC.
-- **`SERIAL`** columns take the next number when an `INSERT` leaves them out.
-  A `SERIAL` column must be the table's single-column primary key, so a table
+- **`SERIAL`** columns are always numbered by the server: an `INSERT` leaves
+  them out, and one that supplies a value is refused. A `SERIAL` column must be the table's single-column primary key, so a table
   has at most one.
 - **Literals.** Dates, timestamps and UUIDs are written as strings
   (`'2026-11-26'`, `'2026-11-26 10:30:00'`); `TRUE` and `FALSE` are booleans.
+- **128-bit types.** `UUID`, `HUGEINT` and `UHUGEINT` columns can be stored,
+  selected, keyed, indexed, grouped by and joined on, but not used in an
+  expression; see [Limitations](limitations.md#expressions).
 
-Types gnitz does not have: `INTERVAL` (write durations as microseconds),
-arrays, JSON, `TIMESTAMP WITH TIME ZONE`, enums and user-defined types.
+Types gnitz does not have: `TIME`, `INTERVAL` (write durations as
+microseconds), arrays, JSON, `TIMESTAMP WITH TIME ZONE`, enums and user-defined types.

@@ -20,10 +20,10 @@ gnitz /run/gnitz/gnitz.sock -c '\backup nightly-2026-11-26'
 ```
 
 The server checkpoints and copies the data directory's stores into
-`/srv/gnitz-backups/nightly-2026-11-26`; its log, its minted TLS certificate and
-its workers' logs are not copied. The copy holds every write
-acknowledged before the request, as one consistent cut; DDL waits while it is
-made. Where the backup directory is on the same filesystem as the data
+`/srv/gnitz-backups/nightly-2026-11-26`, which must already exist; its
+write-ahead log, its TLS certificate and key and its workers' logs are not
+copied. The copy holds every write acknowledged before the request, as one
+consistent cut; writes and DDL wait while it is made. Where the backup directory is on the same filesystem as the data
 directory, files are hard-linked rather than copied, so a backup is fast and
 takes little space until the data moves on.
 
@@ -50,7 +50,8 @@ table's rows, read from one snapshot, and is written into a new or empty
 directory. Streams hold no rows, so only their definitions are dumped.
 `\restore` creates the schemas and tables, loads the rows, and then creates the
 views and indexes, so each view is computed once from the loaded data. The
-target database must not already hold the dump's names.
+target database must not already hold the dump's names. A `\restore` that
+fails partway leaves what it created; restore into a fresh database again.
 
 ## Upgrading
 
@@ -71,7 +72,8 @@ gnitz --data /var/lib/gnitz -c '\dump /srv/gnitz-dump'
 gnitz --data /var/lib/gnitz-new -c '\restore /srv/gnitz-dump'
 ```
 
-`gnitz --data` runs the `gnitz-server` installed beside the shell, or else the
-one on `PATH`, on that directory for the duration of the command. `\dump` and `\restore` also work
+`gnitz --data` runs a `gnitz-server` with one worker on that directory for the
+duration of the command: the one `GNITZ_SERVER_BIN` names, else the one
+installed beside the shell, else the one on `PATH`. `\dump` and `\restore` also work
 from a shell connected to a running server, such as a container of the old
 release's image tag.

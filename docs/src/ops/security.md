@@ -24,8 +24,10 @@ Network clients speak TLS only. The server's certificate is either
 - **minted by the server**: without `--tls-cert`, it writes a self-signed
   certificate covering loopback and every `--tls-name` to
   `<data_dir>/tls_cert.pem` and keeps it across restarts. Clients trust it by
-  a copy of that file. Delete `tls_cert.pem` and `tls_key.pem` to mint a new
-  one.
+  a copy of that file. A kept certificate that does not cover every
+  `--tls-name` refuses the boot: delete `tls_cert.pem` and `tls_key.pem` to
+  mint a new one, and hand clients the new copy. A bind to one specific
+  non-loopback address needs a `--tls-name`.
 
 A bind to a non-loopback address must authenticate clients: it needs
 `--auth-tokens`, `--tls-client-ca`, or the explicit escape hatch
@@ -38,7 +40,8 @@ gnitz-server --new-token /var/lib/gnitz/tokens app
 ```
 
 mints a token named `app`, appends its SHA-256 to the token file and prints the
-token once; the server keeps only the hash. Start the server with
+token once; the server keeps only the hash. The file is readable by its owner
+alone, so mint as the user the server runs as. Start the server with
 `--auth-tokens=<file>`, and every TLS connection must present one of the
 tokens, loopback included.
 

@@ -21,8 +21,10 @@ it makes to the view, which is applied to the view's stored rows. Reading a view
 reads those rows.
 
 A view may read tables, streams and other views. Its cost is paid at write
-time, in proportion to the size of the change; a write that touches one row of
-a large table costs about as much as a write to a small one. In return the
+time and follows what a write changes: a one-row write to a large table costs
+a filtered or aggregated view about as much as one to a small table, while a
+write to one side of a join costs as much as the rows it matches on the other.
+In return the
 engine keeps state for a view — its own rows, and what a join or an aggregate
 needs of its inputs — so views cost disk space.
 
@@ -94,8 +96,9 @@ A stream differs from a table in three more ways:
 ## The catalog
 
 The schema `_system` holds the catalog as ordinary relations: `schemas`,
-`tables`, `views`, `columns`, `indices`, `circuits` and `sequences`. A `SELECT`
-reads them like any table, and a view may read any of them but `sequences`:
+`tables`, `views`, `columns`, `indices`, `circuits` and `sequences`, and the
+one-row `clock` that `NOW()` reads. A `SELECT` reads them like any table, and a
+view may read any of them but `sequences`:
 
 ```sql
 SELECT name, stream FROM _system.tables WHERE schema_id > 1;

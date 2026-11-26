@@ -12,8 +12,8 @@ CREATE TABLE analytics.visits (id BIGINT PRIMARY KEY, page TEXT);
 DROP SCHEMA analytics CASCADE;
 ```
 
-`DROP SCHEMA … CASCADE` drops everything in the schema; without `CASCADE` the
-schema must be empty. `_system` holds the [catalog](../concepts/relations.md#the-catalog)
+`DROP SCHEMA … CASCADE` drops everything in the schema, unless a view in
+another schema reads it; without `CASCADE` the schema must be empty. `_system` holds the [catalog](../concepts/relations.md#the-catalog)
 and cannot be written.
 
 ## `CREATE TABLE`

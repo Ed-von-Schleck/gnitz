@@ -7,8 +7,8 @@ processes, a data directory, a Unix socket, and optionally a TLS listener.
 gnitz-server --workers=auto /var/lib/gnitz /run/gnitz/gnitz.sock
 ```
 
-A client and a server must be of the same release; a client speaking another
-wire version than the server is refused, the refusal naming both releases. Pin
+Run clients and the server of the same release: a client speaking another wire
+version than the server is refused, the refusal naming both releases. Pin
 versions together.
 
 ## Host requirements
@@ -22,11 +22,14 @@ versions together.
 ## Workers
 
 `--workers=N` runs `N` worker processes; `--workers=auto` runs one per physical
-core the server may use, less one for the master, and pins each to a core of
-its own. Under a CPU quota narrower than the cores, such as a container's
-`--cpus`, it runs one per whole CPU of the quota, less one for the master. A
-quota below the CPUs the server may run on turns pinning off. The log names
-the count and placement at boot.
+core the server may use, less one for the master, and at least one. Under a
+CPU quota narrower than the cores, such as a container's `--cpus`, it counts
+whole CPUs of the quota instead.
+
+Where there are fewer workers than cores, the master and each worker are
+pinned to cores of their own. A quota below the CPUs the server may run on
+turns pinning off, and so does `GNITZ_CPU_AFFINITY=0`. The log names the count
+and placement at boot.
 
 Changing the worker count is safe: a boot at a different count first
 redistributes the stored data onto the new count.
@@ -52,31 +55,41 @@ sudo systemctl enable --now gnitz-server
 The data lives in `/var/lib/gnitz`. Clients connect over
 `/run/gnitz/gnitz.sock`, which members of the `gnitz` group may use
 (`sudo usermod -aG gnitz <user>`). For clients over the network, add a TLS
-listener to `ExecStart` as described in [Security](security.md).
-`systemctl reload gnitz-server` reloads certificates and tokens.
+listener to `ExecStart` as described in [Security](security.md), and mint
+tokens as the server's user, so that it can read the file:
+
+```sh
+sudo -u gnitz gnitz-server --new-token /var/lib/gnitz/tokens app
+```
+
+`systemctl reload gnitz-server` reloads certificates and tokens. The unit
+mounts the file system read-only apart from `/var/lib/gnitz`, so a
+`--backup-dir` elsewhere needs a `ReadWritePaths=` line for it.
 
 ## Containers
 
 Each release publishes `ghcr.io/ed-von-schleck/gnitz-server` for amd64 and
-arm64, tagged with its version, and attaches the seccomp profile it runs under.
-Pin the version tag rather than `latest`, since clients must match it.
+arm64, tagged with its version number (no leading `v`), and attaches the
+seccomp profile it runs under to the release. `latest` moves with every
+release, so pin the version your clients run; `gnitz --version` prints it.
 
-The default seccomp profiles of Docker and podman deny io_uring, so the server
-runs under `seccomp.json`: Docker's default profile with the three io_uring
+The default seccomp profiles of Docker (since 25) and podman deny io_uring, so
+the server runs under `seccomp.json`: Docker's default profile with the three io_uring
 calls allowed, otherwise as confined as any container. It needs no capability
 and no `--privileged`.
 
 ```sh
-curl -LO https://github.com/Ed-von-Schleck/gnitz/releases/latest/download/seccomp.json
+VERSION=$(gnitz --version | cut -d' ' -f2)
+curl -LO https://github.com/Ed-von-Schleck/gnitz/releases/download/v$VERSION/seccomp.json
 docker volume create gnitz
 # mint an access token into the volume; it is printed once
-docker run --rm -v gnitz:/data ghcr.io/ed-von-schleck/gnitz-server --new-token /data/tokens app
+docker run --rm -v gnitz:/data ghcr.io/ed-von-schleck/gnitz-server:$VERSION --new-token /data/tokens app
 
 docker run -d --name gnitz \
     --security-opt seccomp=seccomp.json \
     --stop-timeout 120 \
     -v gnitz:/data -p 7543:7543 \
-    ghcr.io/ed-von-schleck/gnitz-server --workers=auto \
+    ghcr.io/ed-von-schleck/gnitz-server:$VERSION --workers=auto \
         --tls-listen=0.0.0.0:7543 --tls-name=db.example.com --auth-tokens=/data/tokens \
         /data /data/gnitz.sock
 ```
@@ -90,7 +103,7 @@ network listener.
 
 - **Data.** Mount a volume at `/data`; never use the container's writable layer.
 - **Logs.** The master logs to stderr (`docker logs`); each worker to
-  `/data/worker_<N>.log`.
+  `/data/worker_<N>.log`. The image sets `GNITZ_LOG_LEVEL=normal`.
 - **Unix socket.** The server runs as the image's `nonroot` user (65532), and
   the [socket](security.md#the-unix-socket) admits only its owner. A client
   container sharing the volume can dial `/data/gnitz.sock` when it runs as that
@@ -106,8 +119,8 @@ network listener.
 ```yaml
 services:
   gnitz:
-    image: ghcr.io/ed-von-schleck/gnitz-server
-    command: [--workers=auto, --tls-listen=0.0.0.0:7543, --tls-name=localhost,
+    image: ghcr.io/ed-von-schleck/gnitz-server:${VERSION}
+    command: [--workers=auto, --tls-listen=0.0.0.0:7543, --tls-name=db.example.com,
               --auth-tokens=/data/tokens, /data, /data/gnitz.sock]
     security_opt: [seccomp=./seccomp.json]
     stop_grace_period: 2m
@@ -117,10 +130,11 @@ volumes:
   gnitz:
 ```
 
-The server refuses to start without the token file, so mint a token into the
-volume first:
+`VERSION` is taken from the environment, set as above. The server refuses to
+start without the token file, so mint a token into the volume first:
 
 ```sh
+export VERSION
 docker compose run --rm gnitz --new-token /data/tokens app
 docker compose up -d
 ```

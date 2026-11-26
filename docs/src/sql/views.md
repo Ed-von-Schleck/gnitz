@@ -9,6 +9,8 @@ CREATE VIEW big_orders AS SELECT id, customer, amount FROM orders WHERE amount >
 A view is materialized when it is created and kept up to date by every write
 to what it reads; see [Tables, views and streams](../concepts/relations.md#views).
 A view may read tables, streams, other views and the `_system` catalog.
+`CREATE OR REPLACE VIEW` and `ALTER VIEW` are refused while other views read
+the view.
 
 ```sql
 CREATE OR REPLACE VIEW big_orders AS SELECT id, customer, amount FROM orders WHERE amount > 500;
@@ -22,7 +24,7 @@ DROP VIEW big_orders;
 [functions](functions.md).
 
 **Joins** — `INNER`, `LEFT`, `RIGHT` and `FULL` joins on equality, `INNER` and
-`LEFT` joins on a range alone (`<`, `<=`, `>`, `>=`), cross joins and
+`LEFT` joins on a range alone (`<`, `<=`, `>`, `>=`), `INNER` cross joins and
 self-joins:
 
 ```sql
@@ -69,7 +71,7 @@ CREATE VIEW customer_totals AS
 
 **Top-N** — `ORDER BY … LIMIT n [OFFSET m]` keeps the first `n` rows in that
 order. A view is an unordered set, so `ORDER BY` without `LIMIT` is refused;
-order when you read instead.
+order when you read instead. `LIMIT` needs an `ORDER BY`.
 
 ```sql
 CREATE VIEW top_orders AS SELECT id, amount FROM orders ORDER BY amount DESC LIMIT 10;
@@ -94,10 +96,12 @@ so keep partitions small where rows change often. A `QUALIFY` that bounds a
 `ROW_NUMBER` nothing else reads is the exception: it keeps the top rows of each
 partition instead.
 An aggregate over a window with no `ORDER BY` needs its `PARTITION BY` columns
-to be `NOT NULL`.
+to be `NOT NULL`. A window takes no frame clause (`ROWS BETWEEN …`).
 
 **The current time** — `NOW()` (or `CURRENT_TIMESTAMP`) is allowed in a view's
-`WHERE`, compared with an expression over one relation's columns. The view moves
+`WHERE`, compared with an expression over one relation's columns, in one
+condition of the `WHERE`; a window with two ends is a view over a view with
+one each. The view moves
 as time passes: rows enter and leave it as the clock crosses their bound. With
 no `INTERVAL` type, a duration is written in microseconds:
 
@@ -115,17 +119,18 @@ What is refused is listed under [Limitations](limitations.md).
 
 | Option | Effect |
 |---|---|
-| `delta = '<size>'` | Keep the view's recent changes, up to the size, as a [delta feed](#delta-feeds). |
-| `capacity = '<size>'` | Bound the view's stored rows on each worker; see below. |
+| `delta = '<size>'` | Keep the view's recent changes, up to the size in memory on each worker, as a [delta feed](#delta-feeds). |
+| `capacity = '<size>'` | Bound the view's stored rows on each worker; see below. A view cannot have both. |
 | `compress = true` | The view's text and byte values are compressed on disk, where that saves space. |
 
-Sizes are written `'512 KB'`, `'32 MB'`, `'1 GB'`.
+Sizes are written `'512 KB'`, `'32 MB'`, `'1 GB'`; a kilobyte is 1024 bytes.
 
 ### Delta feeds
 
 A view with `delta` keeps its recent changes so a client can follow them
 instead of re-reading the view: each change arrives as rows with weights,
-`+1` for a row added and `-1` for one removed. The shell's
+positive for copies of a row added and negative for copies removed — `+1` and
+`-1` where the view holds each row once. The shell's
 [`\watch`](../clients/shell.md#watching-a-view) prints them.
 
 ```sql

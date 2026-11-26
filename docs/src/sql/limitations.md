@@ -1,7 +1,7 @@
 # Limitations
 
-What gnitz refuses today that no other page covers, and what to do instead.
-The planner refuses each of these with an error naming it.
+What gnitz refuses today, beyond what the other pages say, and what to do
+instead. The planner refuses each of these with an error naming it.
 
 ```sql
 CREATE TABLE customers (id BIGINT PRIMARY KEY, name TEXT, region TEXT);
@@ -76,19 +76,19 @@ CREATE VIEW reach AS
 DISTINCT aggregates: every DISTINCT aggregate of one query must read the same argument
 ```
 
-- **`STRING_AGG`, `ARRAY_AGG`, `BOOL_AND`/`BOOL_OR`, percentiles, `STDDEV`**
-  are not available.
-- **`LAG`, `LEAD`, `NTILE`, `FIRST_VALUE`, `LAST_VALUE`, `PERCENT_RANK`,
-  `CUME_DIST`** are not available as window functions.
+- **`STRING_AGG`, `ARRAY_AGG`, `BOOL_AND`/`BOOL_OR`, percentiles, `STDDEV`,
+  `VARIANCE`, `MEDIAN`** are not available.
+- **`LAG`, `LEAD`, `NTILE`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`,
+  `PERCENT_RANK`, `CUME_DIST`** are not available as window functions.
 
 ## Expressions
 
 - **No regular expressions** (`SIMILAR TO`, `REGEXP_*`) and **no bitwise
   operators**.
-- **No non-deterministic functions** (`RANDOM()`, `CURRENT_DATE`, …) other
-  than `NOW()` in a view's `WHERE`. Generate random values in the client.
+- **No non-deterministic functions** (`RANDOM()`, `CURRENT_DATE`,
+  `GEN_RANDOM_UUID()`, …) other than `NOW()` in a view's `WHERE`. Generate random values in the client.
 - **128-bit columns** (`UUID`, `HUGEINT`, `UHUGEINT`) can be stored, selected,
-  grouped by, joined on and used as keys and indexed, but not used in an
+  sorted, grouped by, joined on and used as keys and indexed, but not used in an
   expression. A plain `SELECT` still compares one with a value through its
   primary key or an index: an equality, a range or an `IN` list there reads the
   key, and needs no expression.
@@ -118,6 +118,6 @@ column "owner" is UUID; 128-bit columns cannot be used in expressions (a plain S
 ## Operations
 
 gnitz is a single server: there is no replication or failover. Access control
-is all-or-nothing: an authenticated client may run any statement (see
+is all-or-nothing: every client that gets in may run any statement (see
 [Security](../ops/security.md)). There is no metrics endpoint; the master logs
 to stderr, and each worker to a file in the data directory.
