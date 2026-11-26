@@ -25,6 +25,7 @@ K          ?=                                # pytest -k expression
 JOBS       ?= 1                              # fuzz-server: AFL++ instances, one core each
 TIME       ?=                                # fuzz, fuzz-server: seconds to run (default: until stopped)
 IN         ?=                                # fuzz-replay: the input file to replay
+DURATION   ?= 600                            # difftest: seconds of random examples
 # image: the engine that builds and runs it, and the repository it is tagged
 # into. Commented above, not beside: make keeps the spaces before a `#`.
 CONTAINER  ?= $(shell command -v podman || command -v docker)
@@ -46,7 +47,7 @@ INTEGRATION := --features gnitz-sql/integration --features gnitz-core/integratio
 .PHONY: all help \
         test rust-engine-test fmt fmt-check clippy check verify \
         server release-server checked-server pyext pyext-release e2e e2e-tls e2e-release \
-        e2e-checked e2e-debug release-test \
+        e2e-checked e2e-debug release-test difftest \
         clean distclean \
         bench-rust bench bench-full bench-disk bench-profile bench-compare bench-report bench-native \
         profiling-server pyext-profiling \
@@ -111,8 +112,12 @@ pyext-release: ## Build & install the Python extension (release) into the uv ven
 	cd crates/gnitz-py && uv run maturin develop --release
 
 e2e: WORKERS = 4
-e2e: server pyext ## Run the Python E2E suite (debug server, W=4; override WORKERS=/K=)
-	cd crates/gnitz-py && GNITZ_WORKERS=$(WORKERS) uv run pytest tests/ -v $(if $(K),-k '$(K)')
+e2e: server pyext ## Run the Python E2E suite and the difftest's fixed-seed slice (debug server, W=4; override WORKERS=/K=)
+	cd crates/gnitz-py && GNITZ_WORKERS=$(WORKERS) uv run pytest tests/ difftest/ -v $(if $(K),-k '$(K)')
+
+difftest: server pyext ## gnitz against Postgres, DuckDB and SQLite over random histories (DURATION=seconds; needs the Postgres server binaries)
+	cd crates/gnitz-py && DIFFTEST_REFS=postgres,duckdb,sqlite DIFFTEST_DURATION=$(DURATION) \
+		uv run pytest difftest/ -v
 
 e2e-tls: WORKERS = 4
 e2e-tls: server pyext ## Run the full E2E suite over TLS (on-demand transport shakeout)

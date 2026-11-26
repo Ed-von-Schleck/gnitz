@@ -1,0 +1,117 @@
+# Divergences of gnitz from Postgres, the semantic reference.
+#
+# status = "intentional": the project owner confirmed gnitz differs on purpose.
+#   Only the owner adds one, and it carries `approved_on`.
+# status = "open": a known divergence that is a bug, kept here so runs do not
+#   trip over it while it is unfixed. It claims no intent.
+#
+# While an entry is listed, the harness (keyed on `id`) steers around it: the
+# reference engines render the construct with gnitz's semantics, or, where
+# gnitz refuses SQL Postgres accepts, gnitz is sent a form it takes, or the
+# generator does not write that form. Generated
+# queries stop tripping over it. Its witness runs at the start of every
+# session: the run fails once gnitz no longer returns `expect_gnitz` (or no
+# longer raises `expect_gnitz_error`), or once Postgres, run on the witness
+# plainly, agrees with gnitz. Then the entry is stale. Delete it once gnitz
+# has been fixed, and re-examine it otherwise.
+
+[[divergence]]
+id = "evaluation-error-is-null"
+status = "intentional"
+approved_on = "2026-11-26"
+construct = "a row whose expression cannot be evaluated: integer division or modulo by zero, a CAST out of the target type's range"
+gnitz = "NULL, in a view and in a plain SELECT alike (functions.md: dividing by zero gives NULL). A view is maintained after the write is acknowledged, so no client could receive the error"
+postgres = "error: division by zero / bigint out of range"
+witness.setup = [
+    "CREATE TABLE w (id BIGINT PRIMARY KEY, a BIGINT, b BIGINT, f DOUBLE PRECISION)",
+    "INSERT INTO w VALUES (1, 7, 0, 2.0), (2, 7, 2, 1e30), (3, 7, 2, 2.0)",
+]
+witness.query = "SELECT id, a / b AS q, a % b AS m, CAST(f AS BIGINT) AS c FROM w"
+witness.expect_gnitz = "[[1, null, null, 2], [2, 3, 1, null], [3, 3, 1, 2]]"
+
+[[divergence]]
+id = "cast-double-to-int-truncates"
+status = "open"
+construct = "CAST of a DOUBLE to an integer type"
+gnitz = "truncates toward zero: 1.5 -> 1 (functions.md)"
+postgres = "rounds half to even: 1.5 -> 2"
+witness.setup = [
+    "CREATE TABLE w (id BIGINT PRIMARY KEY, f DOUBLE PRECISION)",
+    "INSERT INTO w VALUES (1, 1.5), (2, -1.5), (3, 2.75)",
+]
+witness.query = "SELECT id, CAST(f AS BIGINT) AS c FROM w"
+witness.expect_gnitz = "[[1, 1], [2, -1], [3, 2]]"
+
+[[divergence]]
+id = "decimal-literal-is-double"
+status = "open"
+construct = "an unadorned decimal literal such as 0.1"
+gnitz = "typed DOUBLE: 3 * 0.1 = 0.30000000000000004"
+postgres = "typed NUMERIC: 3 * 0.1 = 0.3"
+witness.setup = [
+    "CREATE TABLE w (id BIGINT PRIMARY KEY, a BIGINT)",
+    "INSERT INTO w VALUES (1, 3)",
+]
+witness.query = "SELECT id, a * 0.1 AS x FROM w"
+witness.expect_gnitz = "[[1, 0.30000000000000004]]"
+
+[[divergence]]
+id = "avg-is-double"
+status = "open"
+construct = "AVG over an integer or DECIMAL argument"
+gnitz = "DOUBLE: AVG(1, 2, 2) = 1.6666666666666667"
+postgres = "NUMERIC: AVG(1, 2, 2) = 1.6666666666666667 to 20 digits"
+witness.setup = [
+    "CREATE TABLE w (id BIGINT PRIMARY KEY, a BIGINT)",
+    "INSERT INTO w VALUES (1, 1), (2, 2), (3, 2)",
+]
+witness.query = "SELECT AVG(a) AS v FROM w"
+witness.expect_gnitz = "[[1.6666666666666667]]"
+
+[[divergence]]
+id = "values-decimal-cast-refused"
+status = "open"
+construct = "a string cast to DECIMAL as an INSERT ... VALUES cell"
+gnitz = "refused: expected a constant (functions.md says a string casts to DECIMAL as a literal)"
+postgres = "inserts the value"
+witness.setup = [
+    "CREATE TABLE w (id BIGINT PRIMARY KEY, d DECIMAL(12, 2))",
+]
+witness.query = "INSERT INTO w VALUES (1, CAST('0.50' AS DECIMAL(12, 2)))"
+witness.expect_gnitz_error = "expected a constant"
+
+[[divergence]]
+id = "update-set-float-expression-refused"
+status = "open"
+construct = "UPDATE ... SET of a DOUBLE column to a computed expression"
+gnitz = "refused: SET from a floating-point expression is not supported (a literal or a column is taken)"
+postgres = "updates the rows"
+witness.setup = [
+    "CREATE TABLE w (id BIGINT PRIMARY KEY, d DOUBLE PRECISION)",
+    "INSERT INTO w VALUES (1, 0.5)",
+]
+witness.query = "UPDATE w SET d = d + 1.0"
+witness.expect_gnitz_error = "SET from a floating-point expression is not supported"
+
+# Refusals the documentation states. A refusal matching none of these is
+# listed in the run's report as undocumented: a documentation finding.
+
+[[refusal]]
+pattern = "cannot be a key \\(IEEE-754"
+documented_in = "concepts/keys.md: joins, GROUP BY, SELECT DISTINCT and window partitions take no float"
+
+[[refusal]]
+pattern = "NOT IN \\(SELECT …\\) requires the outer operand and the subquery column to be NOT NULL"
+documented_in = "sql/limitations.md: NOT IN over nullable columns"
+
+[[refusal]]
+pattern = "window PARTITION BY: the key must be provably NOT NULL"
+documented_in = "sql/views.md: an aggregate over a window with no ORDER BY needs NOT NULL PARTITION BY columns"
+
+[[refusal]]
+pattern = "a subquery is not supported together with GROUP BY/aggregates"
+documented_in = "sql/limitations.md: a subquery in a query with GROUP BY or aggregates"
+
+[[refusal]]
+pattern = "every DISTINCT aggregate of one query must read the same argument"
+documented_in = "sql/limitations.md: DISTINCT aggregates over different arguments"

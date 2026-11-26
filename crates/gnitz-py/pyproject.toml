@@ -35,6 +35,10 @@ dev = [
     "mypy>=1.18",
     "maturin>=1.0,<2.0",
     "jupyterlab>=4.0",
+    # The differential test (difftest/) and its reference engines.
+    "hypothesis>=6.140",
+    "duckdb>=2.0",
+    "psycopg[binary]>=3.3",
 ]
 
 [tool.pytest.ini_options]

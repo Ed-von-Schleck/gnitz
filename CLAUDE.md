@@ -301,6 +301,13 @@ list, this is not. The ones whose semantics are not obvious from the name:
   (which carries the SQL planner) before running pytest. Maturin no-ops when
   nothing changed, so the rebuild costs nothing — never skip it, and never
   trust a stale binary.
+- **`make difftest`** holds gnitz to Postgres, DuckDB and SQLite over randomly
+  generated histories (`DURATION=` seconds; needs the PostgreSQL server
+  binaries). Postgres is the semantic reference: a divergence from it is a bug
+  unless `crates/gnitz-py/difftest/intentional.toml` marks it `intentional`,
+  and only the project owner marks one. A known bug is listed there as `open`
+  so runs keep going while it is unfixed. `make e2e` runs a fixed-seed slice
+  of it against DuckDB and SQLite.
 - **`make e2e-checked`** runs the suite against release codegen with the Z-set
   layout verifiers left in. Run it when the unsafe batch kernels changed or a
   bug is release-only — release compiles the layout verifiers out.
