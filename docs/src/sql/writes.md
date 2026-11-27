@@ -13,9 +13,12 @@ CREATE TABLE stock (id BIGINT PRIMARY KEY, item TEXT, qty BIGINT);
 INSERT INTO stock VALUES (1, 'bolt', 100), (2, 'nut', 250);
 INSERT INTO stock (id, item) VALUES (3, 'washer');
 INSERT INTO stock VALUES (4, 'screw', 10) RETURNING id;
+INSERT INTO stock VALUES (7, 'clip', CAST('12' AS BIGINT));
 ```
 
-A column left out is `NULL`, or a new number for a `SERIAL` column. Numbers
+A `VALUES` cell is a constant: a literal, or a literal under signs and casts,
+such as `CAST('0.50' AS DECIMAL(10, 2))`. A column left out is `NULL`, or a
+new number for a `SERIAL` column. Numbers
 are handed out to each connection in blocks, so they leave gaps.
 Inserting a key that already exists is an error, unless the statement says how
 to resolve it:
@@ -45,8 +48,15 @@ loading, a client pushes batches of rows directly; see
 
 ```sql
 UPDATE stock SET qty = qty - 10 WHERE item = 'bolt';
+UPDATE stock SET qty = qty * 1.5 WHERE item = 'nut';
 DELETE FROM stock WHERE qty IS NULL;
 ```
+
+`SET` takes a constant or any expression over the row. A number is written
+into a numeric column of another type as a `CAST` to it converts the number,
+a float into an integer column rounded half to even and a `DECIMAL` half away
+from zero, but a value outside the column's range is an error, not `NULL`.
+`qty * 1.5` is a `DECIMAL`, since `1.5` is one.
 
 `UPDATE` cannot change a primary-key column; delete the row and insert it under
 its new key instead. The `WHERE` of an `UPDATE` or `DELETE` takes no subquery,

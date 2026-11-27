@@ -46,15 +46,15 @@ class Dialect:
         if t == BOOL:
             return "TRUE" if v else "FALSE"
         if t == DOUBLE:
-            return self.double_lit(float(v))
+            # A bare `0.5` is a NUMERIC (gnitz: DECIMAL) in Postgres and gnitz,
+            # and a REAL in SQLite; the cast makes it the DOUBLE it is in every
+            # engine.
+            return f"CAST({float(v)!r} AS {self.type_name(DOUBLE)})"
         if t == DECIMAL:
             return f"CAST('{v}' AS {self.type_name(DECIMAL)})"
         if t == DATE:
             return self.date_lit(v)
         raise AssertionError(t)
-
-    def double_lit(self, v: float) -> str:
-        return _neg_wrap(repr(v))
 
     def date_lit(self, v) -> str:
         return f"CAST('{v.isoformat()}' AS DATE)"
@@ -111,29 +111,29 @@ class Dialect:
     def e_Cast(self, e: Cast):
         return f"CAST({self.expr(e.a)} AS {self.type_name(e.type)})"
 
-    def avg_arg(self, arg: str) -> str:
-        """The argument of an AVG over an integer or DECIMAL."""
-        return arg
+    def exact_avg(self, arg: str, over: str) -> str:
+        """An AVG over an integer or DECIMAL `arg` (with its DISTINCT), and
+        the OVER clause each aggregate call takes."""
+        return f"AVG({arg}){over}"
 
     def order_item(self, expr: str, desc: bool) -> str:
         return f"{expr} DESC" if desc else expr
 
     def e_Agg(self, e: Agg):
+        over = ""
+        if e.window:
+            parts = []
+            if e.partition:
+                parts.append("PARTITION BY " + ", ".join(self.expr(p) for p in e.partition))
+            if e.order:
+                parts.append("ORDER BY " + ", ".join(self.order_item(self.expr(o), d) for o, d in e.order))
+            over = f" OVER ({' '.join(parts)})"
         if e.arg is None:
-            call = f"{e.fn}()" if e.fn in RANKS else "COUNT(*)"
-        else:
-            arg = self.expr(e.arg)
-            if e.fn == "AVG" and e.arg.type != DOUBLE:
-                arg = self.avg_arg(arg)
-            call = f"{e.fn}({'DISTINCT ' if e.distinct else ''}{arg})"
-        if not e.window:
-            return call
-        parts = []
-        if e.partition:
-            parts.append("PARTITION BY " + ", ".join(self.expr(p) for p in e.partition))
-        if e.order:
-            parts.append("ORDER BY " + ", ".join(self.order_item(self.expr(o), d) for o, d in e.order))
-        return f"{call} OVER ({' '.join(parts)})"
+            return (f"{e.fn}()" if e.fn in RANKS else "COUNT(*)") + over
+        arg = ("DISTINCT " if e.distinct else "") + self.expr(e.arg)
+        if e.fn == "AVG" and e.arg.type != DOUBLE:
+            return self.exact_avg(arg, over)
+        return f"{e.fn}({arg}){over}"
 
     def e_Exists(self, e: Exists):
         return f"({'NOT ' if e.negated else ''}EXISTS ({self.query(e.query)}))"
@@ -225,12 +225,8 @@ class Dialect:
 
     # ── writes ──────────────────────────────────────────────────────────────
 
-    def cell(self, v, t: str) -> str:
-        """A VALUES cell."""
-        return self.lit(v, t)
-
     def values(self, rows, columns) -> str:
-        return ", ".join("(" + ", ".join(self.cell(v, c.type) for v, c in zip(row, columns)) + ")"
+        return ", ".join("(" + ", ".join(self.lit(v, c.type) for v, c in zip(row, columns)) + ")"
                          for row in rows)
 
     def insert(self, rel: Relation, rows, columns) -> str:
@@ -284,13 +280,6 @@ class Gnitz(Dialect):
     def create_index(self, name, table, col):
         return f"CREATE INDEX {name} ON {table} ({col})"
 
-    def cell(self, v, t):
-        # gnitz refuses a string cast to DECIMAL as a VALUES cell; a bare
-        # numeric literal of the column's scale is the form it takes.
-        if t == DECIMAL and v is not None and self.reg.active("values-decimal-cast-refused"):
-            return _neg_wrap(str(v))
-        return super().cell(v, t)
-
 
 SEQ = Column("seq_", INT, False)
 
@@ -316,10 +305,6 @@ class RefDialect(Dialect):
             raise Abstain(self.CANNOT[id])
         return False
 
-    def double_lit(self, v):
-        s = super().double_lit(v)
-        return f"CAST({s} AS {self.type_name(DOUBLE)})" if self.gnitz_semantics("decimal-literal-is-double") else s
-
     def int_div(self) -> str:
         return "/"
 
@@ -332,16 +317,12 @@ class RefDialect(Dialect):
         op = self.int_div() if (e.op == "/" and e.type == INT) else e.op
         return f"({self.expr(e.a)} {op} {b})"
 
-    def trunc_cast(self, a: str) -> str:
-        return f"CAST(TRUNC({a}) AS {self.type_name(INT)})"
-
-    def e_Cast(self, e):
-        if e.a.type == DOUBLE and e.type == INT and self.gnitz_semantics("cast-double-to-int-truncates"):
-            return self.trunc_cast(self.expr(e.a))
-        return super().e_Cast(e)
-
-    def avg_arg(self, arg):
-        return f"CAST({arg} AS {self.type_name(DOUBLE)})" if self.gnitz_semantics("avg-is-double") else arg
+    def exact_avg(self, arg, over):
+        if not self.gnitz_semantics("quotient-is-double"):
+            return super().exact_avg(arg, over)
+        # gnitz's AVG: the exact SUM cast to DOUBLE, divided by the count.
+        return (f"(CAST(SUM({arg}){over} AS {self.type_name(DOUBLE)}) "
+                f"/ NULLIF(COUNT({arg}){over}, 0))")
 
     def order_item(self, expr, desc):
         # Postgres's NULL placement: last ascending, first descending. gnitz is
@@ -375,7 +356,7 @@ class Postgres(RefDialect):
 class DuckDB(RefDialect):
     name = "duckdb"
     TYPES = {INT: "BIGINT", TEXT: "VARCHAR", DOUBLE: "DOUBLE", BOOL: "BOOLEAN", DECIMAL: "DECIMAL(12, 2)", DATE: "DATE"}
-    CANNOT = {"avg-is-double": "DuckDB averages an integer as DOUBLE, not NUMERIC"}
+    CANNOT = {"quotient-is-double": "DuckDB averages an integer as DOUBLE, not NUMERIC"}
 
     def int_div(self):
         # DuckDB's `/` of two integers is a DOUBLE; `//` truncates as Postgres's `/` does.
@@ -394,17 +375,17 @@ class SQLite(RefDialect):
     TYPES = {INT: "INTEGER", TEXT: "TEXT", DOUBLE: "REAL", BOOL: "INTEGER", DATE: "TEXT"}
     CANNOT = {
         "evaluation-error-is-null": "SQLite gives NULL on a zero divisor where Postgres raises",
-        "cast-double-to-int-truncates": "SQLite truncates a DOUBLE cast to an integer where Postgres rounds",
-        "avg-is-double": "SQLite averages as REAL, not NUMERIC",
-        "decimal-literal-is-double": "SQLite types a decimal literal REAL, not NUMERIC",
+        "quotient-is-double": "SQLite averages as REAL, not NUMERIC",
     }
 
     def date_lit(self, v):
         # A date is ISO text in SQLite, which orders as the date does.
         return f"'{v.isoformat()}'"
 
-    def trunc_cast(self, a):
-        return f"CAST({a} AS INTEGER)"
+    def e_Cast(self, e):
+        if e.a.type == DOUBLE and e.type == INT:
+            raise Abstain("SQLite truncates a DOUBLE cast to an integer where Postgres rounds")
+        return super().e_Cast(e)
 
     def e_Quant(self, e):
         raise Abstain("SQLite has no ANY/ALL subquery comparison")

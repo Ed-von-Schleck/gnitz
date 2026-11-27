@@ -30,6 +30,8 @@ pub(crate) struct Emit {
 
 /// How an emit stores its register into its slot: the value's low bytes at the
 /// slot's width, a BOOLEAN slot's truth byte, or a German-string cell (`Str`).
+/// `F32` reads the register as an f64 image, which only a caller that compiled
+/// the register can say it is, and stores it as the F32 it was narrowed to.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum EmitStore {
     W1,
@@ -38,6 +40,7 @@ pub(crate) enum EmitStore {
     W8,
     Truth,
     Str,
+    F32,
 }
 
 impl EmitStore {
@@ -73,7 +76,7 @@ impl EmitStore {
         match self {
             EmitStore::W1 | EmitStore::Truth => 1,
             EmitStore::W2 => 2,
-            EmitStore::W4 => 4,
+            EmitStore::W4 | EmitStore::F32 => 4,
             EmitStore::W8 => 8,
             EmitStore::Str => 16,
         }

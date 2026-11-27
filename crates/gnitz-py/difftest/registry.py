@@ -21,11 +21,7 @@ PATH = Path(__file__).with_name("intentional.toml")
 # id would compensate for nothing, so loading refuses it.
 KNOWN_IDS = frozenset({
     "evaluation-error-is-null",
-    "cast-double-to-int-truncates",
-    "decimal-literal-is-double",
-    "avg-is-double",
-    "values-decimal-cast-refused",
-    "update-set-float-expression-refused",
+    "quotient-is-double",
 })
 
 

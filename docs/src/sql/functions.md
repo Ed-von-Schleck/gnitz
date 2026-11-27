@@ -19,7 +19,9 @@ INSERT INTO t VALUES (1, 2.5, 7, ' Hello ', '2026-11-26', '2026-11-26 10:30:00')
 | Null tests | `IS NULL`, `IS NOT NULL` |
 | Text | `\|\|` (concatenation), `LIKE`, `ILIKE` |
 
-Integer division truncates, and dividing by zero gives `NULL`. `DATE + n` adds `n` days, and subtracting two
+Integer division truncates, and dividing by zero gives `NULL`. A quotient
+with a `DECIMAL` operand is a `DOUBLE`: `1 / 3.0` is 0.3333333333333333.
+Arithmetic between a `DECIMAL` and a float is float arithmetic. `DATE + n` adds `n` days, and subtracting two
 dates gives days; subtracting a timestamp or a date from a timestamp gives
 microseconds.
 
@@ -41,7 +43,9 @@ SELECT CASE WHEN n > 5 THEN 'big' ELSE 'small' END, COALESCE(NULL, n), IF(n > 1,
 
 `ABS`, `SIGN`, `CEIL`/`CEILING`, `FLOOR`, `ROUND(x)`, `ROUND(x, digits)`,
 `TRUNC`, `MOD(a, b)`, `POWER(a, b)`/`POW`, `SQRT`, `EXP`, `LN`, `LOG` (base 10).
-`ROUND` rounds halves to even: `ROUND(2.5)` is 2.
+`ROUND` of a float rounds halves to even, and of a `DECIMAL` away from zero:
+`ROUND(CAST(2.5 AS DOUBLE))` is 2, and `ROUND(2.5)`, whose argument is a
+`DECIMAL`, is 3.
 
 ```sql
 SELECT ROUND(x, 1), FLOOR(x), POWER(x, 2), MOD(n, 3) FROM t;
@@ -88,10 +92,15 @@ SELECT EXTRACT(YEAR FROM d), DATE_PART('hour', ts), DATE_TRUNC('month', ts) FROM
 integer or float type it is cast to. A string casts to `DATE`, `TIMESTAMP`,
 `BOOLEAN` or `DECIMAL` only as a literal, and an invalid literal is an error.
 `TRY_CAST` and `SAFE_CAST` are the same as `CAST`. A float cast to an integer
-is truncated.
+is rounded to the nearest integer, and a value halfway between two to the even
+one: 2.5 becomes 2, 3.5 becomes 4 and -2.5 becomes -2. A `DECIMAL`, a
+literal such as `2.5` included, is rounded half away from zero:
+`CAST(2.5 AS INT)` is 3 and `CAST(-2.5 AS INT)` is -3. A cast of a constant is
+a constant, so it can be an `INSERT … VALUES` cell.
 
 ```sql
-SELECT CAST(n AS TEXT), CAST('12' AS BIGINT), TRY_CAST('twelve' AS BIGINT), CAST(ts AS DATE) FROM t;
+SELECT CAST(n AS TEXT), CAST('12' AS BIGINT), TRY_CAST('twelve' AS BIGINT), CAST(ts AS DATE), CAST(x AS BIGINT) FROM t;
+SELECT CAST(2.5 AS INT), CAST(0.1 AS DOUBLE), n * 0.1 FROM t;
 ```
 
 ## Aggregates

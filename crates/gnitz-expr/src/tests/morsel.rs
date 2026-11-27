@@ -351,29 +351,41 @@ fn int_cast_keeps_exactly_the_values_in_the_target_range() {
     }
 }
 
-/// Float to every integer type: truncation toward zero, then a half-open range
-/// check — the upper bound is exclusive, so `2^63` is out of I64 and `127.9` in
-/// I8. NaN and the infinities fail every comparison, so they are NULL.
+/// Float to every integer type: rounding to nearest with ties to even, then a
+/// half-open range check — the upper bound is exclusive, so `2^63` is out of
+/// I64, `127.4` in I8 and `127.5` (rounding to 128) out of it. NaN and the
+/// infinities fail every comparison, so they are NULL.
 #[test]
-fn float_to_int_truncates_then_range_checks() {
+fn float_to_int_rounds_half_even_then_range_checks() {
     let corpus = [
         2.7,
         -2.7,
+        0.5,
+        1.5,
+        2.5,
         -0.5,
+        -1.5,
+        -2.5,
         -1.0,
-        127.9,
+        127.4,
+        127.5,
         128.0,
-        -128.9,
+        -128.5,
+        -128.6,
         -129.0,
+        254.5,
         255.5,
         256.0,
+        32_766.5,
         32_767.5,
-        -32_768.9,
+        -32_768.5,
         -32_769.0,
-        65_535.9,
-        2_147_483_647.9,
+        65_535.4,
+        2_147_483_646.5,
+        2_147_483_647.5,
         -2_147_483_648.5,
         -2_147_483_649.0,
+        4_294_967_294.5,
         4_294_967_295.5,
         4_294_967_296.0,
         9_223_372_036_854_775_000.0,
@@ -391,7 +403,7 @@ fn float_to_int_truncates_then_range_checks() {
         let want: Vec<Option<i64>> = corpus
             .iter()
             .map(|&x| {
-                let t = x.trunc();
+                let t = x.round_ties_even();
                 (t.is_finite() && (lo..=hi).contains(&(t as i128))).then_some(t as i128 as i64)
             })
             .collect();

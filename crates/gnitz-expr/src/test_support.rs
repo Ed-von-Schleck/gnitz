@@ -419,7 +419,8 @@ fn checked<E: Resolved, T: PartialEq + Debug>(
 /// `take` of every row's result of a scalar program, on the arm it is on.
 pub fn scalar_cells<T>(ev: &mut ScalarEval, mb: &TestView, take: impl Fn(ScalarCell<'_>) -> T) -> Vec<T> {
     let mut out = Vec::new();
-    ev.for_each(mb, |cell| out.push(take(cell)));
+    ev.for_each(mb, |cell| out.push(take(cell)))
+        .expect("a scalar with no source refuses nothing");
     out
 }
 

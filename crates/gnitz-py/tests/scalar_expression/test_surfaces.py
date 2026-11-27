@@ -48,8 +48,9 @@ _PREDICATES = {
     "i IS NOT NULL": {1, 2, 3, 4},
     "f > 1.0": {2, 3, 4},
     # A failed conversion is an ordinary NULL: 1e300 has no INT image, and
-    # U64_HIGH no SMALLINT one, so neither row passes either spelling.
-    "CAST(f AS INT) = 2": {3},
+    # U64_HIGH no SMALLINT one, so neither row passes either spelling. 1.5
+    # rounds half to even, to 2, and 2.7 to 3.
+    "CAST(f AS INT) = 2": {2},
     "CAST(u AS SMALLINT) <> 7": {1, 3, 4},
     # U64_HIGH reads negative under a signed compare.
     "u > 100": {2},
@@ -153,3 +154,57 @@ def test_a_wide_literal_is_checked_against_its_target_before_any_row(client):
     assert bag(scanned(client, "t")) == {(1, U64_MAX): 1}
     client.execute_sql(f"UPDATE t SET v = {U64_MAX - 1}")
     assert bag(scanned(client, "t")) == {(1, U64_MAX - 1): 1}
+
+
+def test_a_set_right_hand_side_computes_a_float_into_any_numeric_column(client):
+    """A float column takes a computed float and a computed integer or DECIMAL,
+    a REAL column the value narrowed to F32; an integer column takes a computed
+    float rounded half to even, as the CAST does. A passthrough view sees each
+    rewrite as the retraction of the old row and the insert of the new one, and
+    an upsert's SET computes the same values."""
+    client.execute_sql(
+        "CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, d DOUBLE NOT NULL, "
+        "r REAL, i BIGINT, n DECIMAL(10, 2) NOT NULL); "
+        "CREATE VIEW v AS SELECT * FROM t")
+    client.execute_sql(
+        "INSERT INTO t VALUES (1, 0.5, NULL, NULL, 1.25), (2, -1.5, NULL, NULL, 0), "
+        "(3, 2.5, NULL, NULL, -3.5)")
+
+    client.execute_sql("UPDATE t SET d = d + 1.0, r = d * 2, i = d, n = d")
+    want = {(1, 1.5, 1.0, 0, "0.50"): 1, (2, -0.5, -3.0, -2, "-1.50"): 1,
+            (3, 3.5, 5.0, 2, "2.50"): 1}
+    for name in ("t", "v"):
+        got = {(r.pk, r.d, r.r, r.i, str(r.n)): r._weight for r in scanned(client, name)}
+        assert got == want, name
+
+    client.execute_sql("UPDATE t SET d = n * 2, i = d * 3 WHERE pk = 1")
+    client.execute_sql(
+        "INSERT INTO t VALUES (2, 0, NULL, NULL, 0) "
+        "ON CONFLICT (pk) DO UPDATE SET d = d - 0.25, r = pk / 4.0, i = -d")
+    want = {(1, 1.0, 1.0, 4, "0.50"): 1, (2, -0.75, 0.5, 0, "-1.50"): 1,
+            (3, 3.5, 5.0, 2, "2.50"): 1}
+    for name in ("t", "v"):
+        got = {(r.pk, r.d, r.r, r.i, str(r.n)): r._weight for r in scanned(client, name)}
+        assert got == want, name
+
+
+def test_a_computed_float_outside_its_column_is_refused_and_nothing_written(client):
+    """A computed float that rounds outside an integer column, NaN or an
+    infinity into one, and a finite float past REAL's range are refused per row,
+    as PostgreSQL refuses them, and the statement writes no row."""
+    client.execute_sql(
+        "CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, d DOUBLE NOT NULL, "
+        "s SMALLINT, r REAL)")
+    client.execute_sql("INSERT INTO t VALUES (1, 0.5, 0, 0), (2, 32767.5, 0, 0)")
+    for stmt, needle in (
+            ("UPDATE t SET s = d", "SMALLINT value out of range: 32767.5"),
+            ("UPDATE t SET s = -d - 2.0", "SMALLINT value out of range: -32769.5"),
+            ("UPDATE t SET s = SQRT(-d)", "SMALLINT value out of range: NaN"),
+            ("UPDATE t SET s = d * 1e300 * 1e300", "SMALLINT value out of range: Infinity"),
+            ("UPDATE t SET r = d * 1e300", "FLOAT value out of range")):
+        with pytest.raises(gnitz.GnitzRefusedError, match=needle):
+            client.execute_sql(stmt)
+    assert bag(scanned(client, "t")) == {(1, 0.5, 0, 0.0): 1, (2, 32767.5, 0, 0.0): 1}
+    # A tie at the range end rounds to the even end, inside it.
+    client.execute_sql("UPDATE t SET s = -d - 1.0")
+    assert bag(scanned(client, "t")) == {(1, 0.5, -2, 0.0): 1, (2, 32767.5, -32768, 0.0): 1}

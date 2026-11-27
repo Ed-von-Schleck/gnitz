@@ -141,10 +141,16 @@ fn a_view_lists_its_select_order_over_the_source_pk() {
         assert_eq!(&output_shape(&chain), shape, "{body}");
         assert_eq!(&pk(&chain), pk_cols, "{body}");
     }
-    // A computed item is declared in the type it computes.
+    // A computed item is declared in the type it computes, a fractional literal
+    // as the DECIMAL it spells.
     assert_eq!(
         types(&view(&cat, "SELECT id, UPPER(name) AS u, age + 0.5 AS f FROM late")),
-        [i, s, TypeCode::F64]
+        [i, s, TypeCode::Decimal]
+    );
+    let shown = |body| shown_columns(&view(&cat, body)).map(|c| c.ty).collect::<Vec<_>>();
+    assert_eq!(
+        shown("SELECT id, 0.25 AS q, age * CAST(0.5 AS DOUBLE) AS f FROM late"),
+        [ColType::of(i), ColType::decimal(2), ColType::of(TypeCode::F64)]
     );
 }
 

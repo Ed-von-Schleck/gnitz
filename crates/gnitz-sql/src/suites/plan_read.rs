@@ -1092,6 +1092,10 @@ fn a_grouped_guard_refuses_a_read_as_it_does_a_view() {
         ),
         (
             "SELECT g FROM t GROUP BY g HAVING -(SUM(g) * 0.0)",
+            "this operand is DECIMAL(18, 1); a condition must be BOOLEAN",
+        ),
+        (
+            "SELECT g FROM t GROUP BY g HAVING -(SUM(g) * CAST(0.0 AS DOUBLE))",
             "this operand is DOUBLE; a condition must be BOOLEAN",
         ),
         // A grouping modifier asks for more than one grouping per row.

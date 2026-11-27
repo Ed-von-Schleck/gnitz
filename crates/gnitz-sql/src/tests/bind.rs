@@ -1,4 +1,5 @@
 use super::*;
+use crate::ir::F64Bits;
 use crate::test_support::{assert_rejects, bind_sql, col, ncol, parse_expr_sql};
 use gnitz_wire::TypeCode;
 
@@ -328,12 +329,13 @@ fn a_negated_literal_folds_and_keeps_the_wide_invariant() {
         b("-170141183460469231731687303715884105728"),
         BExpr::LitWide(NumLit { mag: 1 << 127, neg: true })
     );
-    assert_eq!(b("-1.5"), BExpr::LitFloat { v: F64Bits(-1.5), dec: Some((-15, 1)) });
+    assert_eq!(b("-1.5"), BExpr::LitDec { v: -15, scale: 1 });
+    assert_eq!(b("-9223372036854775.807"), BExpr::LitDec { v: -i64::MAX, scale: 3 });
 }
 
 /// A constant position peels parentheses and signs, in any order, into the
-/// literal they spell; anything else — including shapes the binder folds to a
-/// literal — is refused.
+/// literal they spell; any expression but a sign or cast over a constant is
+/// refused.
 #[test]
 fn bind_constant_reads_a_literal_through_parens_and_signs() {
     let constant = |src| bind_constant(&parse_expr_sql(src));
@@ -360,7 +362,7 @@ fn bind_constant_reads_a_literal_through_parens_and_signs() {
         BExpr::LitTemporal { tc: TypeCode::Date, v: 18262 }
     );
     for (src, want) in [
-        ("-'abc'", "expected a constant"),
+        ("-'abc'", "a string literal is a string"),
         ("+'abc'", "unary operator + not supported"),
         ("a", "expected a constant"),
         ("1 + 1", "expected a constant"),
@@ -368,9 +370,53 @@ fn bind_constant_reads_a_literal_through_parens_and_signs() {
         ("ABS(1)", "expected a constant"),
         ("COALESCE(2, x)", "expected a constant"),
         ("NULL IS NULL", "expected a constant"),
-        ("CAST(5 AS INT)", "expected a constant"),
+        ("CAST(a AS INT)", "expected a constant"),
+        ("CAST('x' AS DATE)", "invalid DATE literal: 'x'"),
     ] {
         assert_rejects(src, constant(src), want);
+    }
+}
+
+/// A cast or sign over a constant evaluates to the literal of its value, as the
+/// same CAST over a column computes it: a float rounds half to even into an
+/// integer and a DECIMAL — a fractional literal among them — half away from
+/// zero, a value outside its type is NULL, and the literal keeps the cast's type.
+#[test]
+fn bind_constant_evaluates_a_cast_of_a_constant() {
+    let constant = |src| bind_constant(&parse_expr_sql(src)).unwrap_or_else(|e| panic!("{src}: {e}"));
+    let dec = |v: i64, scale: u8| BExpr::LitDec { v, scale };
+    let float = |v: f64| BExpr::LitFloat { v: F64Bits(v), dec: None };
+    for (src, want) in [
+        ("CAST(5 AS INT)", BExpr::LitInt(5)),
+        ("CAST('12' AS BIGINT)", BExpr::LitInt(12)),
+        ("CAST(' -7 ' AS SMALLINT)", BExpr::LitInt(-7)),
+        ("-CAST('5' AS INT)", BExpr::LitInt(-5)),
+        ("CAST(2.5 AS BIGINT)", BExpr::LitInt(3)),
+        ("CAST(-2.5 AS BIGINT)", BExpr::LitInt(-3)),
+        ("CAST(CAST(2.5 AS DOUBLE) AS BIGINT)", BExpr::LitInt(2)),
+        ("CAST(CAST(-1.5 AS DOUBLE) AS BIGINT)", BExpr::LitInt(-2)),
+        ("CAST(CAST('2.5' AS DECIMAL(10, 1)) AS INT)", BExpr::LitInt(3)),
+        ("CAST(300 AS TINYINT)", BExpr::LitNull),
+        ("TRY_CAST('twelve' AS BIGINT)", BExpr::LitNull),
+        (
+            "CAST('18446744073709551615' AS BIGINT UNSIGNED)",
+            BExpr::LitWide(NumLit { mag: u128::from(u64::MAX), neg: false }),
+        ),
+        ("CAST('0.50' AS DECIMAL(12, 2))", dec(50, 2)),
+        ("CAST(-1.005 AS DECIMAL(12, 2))", dec(-101, 2)),
+        ("CAST(7 AS DECIMAL(12, 2))", dec(700, 2)),
+        ("CAST('2.5' AS DOUBLE)", float(2.5)),
+        ("CAST(0.1 AS DOUBLE)", float(0.1)),
+        ("CAST(2.7 AS REAL)", float(f64::from(2.7f32))),
+        ("CAST(5 AS DOUBLE)", float(5.0)),
+        ("CAST(1.5 AS TEXT)", BExpr::LitStr("1.5".into())),
+        (
+            "CAST(CAST('0.50' AS DECIMAL(12, 2)) AS TEXT)",
+            BExpr::LitStr("0.50".into()),
+        ),
+        ("CAST(NULL AS DECIMAL(12, 2))", BExpr::LitNull),
+    ] {
+        assert_eq!(constant(src), want, "{src}");
     }
 }
 
@@ -553,8 +599,9 @@ fn a_calendar_field_ignores_case_and_a_plural_s() {
 }
 
 /// A numeric literal binds as the narrowest exact form its text has: an `i64`, a
-/// wide magnitude up to `u128`, and past that — or with a fraction or exponent —
-/// the float it reads as, beside the decimal it spells.
+/// wide magnitude up to `u128`; with a fraction or an exponent the DECIMAL it
+/// spells at its written scale; and past both the float it reads as, beside the
+/// decimal it spells while one is in `i128`.
 #[test]
 fn a_numeric_literal_binds_as_its_narrowest_exact_form() {
     let wide = |mag| BExpr::LitWide(NumLit { mag, neg: false });
@@ -571,8 +618,28 @@ fn a_numeric_literal_binds_as_its_narrowest_exact_form() {
                 dec: None,
             },
         ),
-        ("1.5", BExpr::LitFloat { v: F64Bits(1.5), dec: Some((15, 1)) }),
-        ("1e3", BExpr::LitFloat { v: F64Bits(1000.0), dec: Some((1000, 0)) }),
+        ("1.5", BExpr::LitDec { v: 15, scale: 1 }),
+        ("1.50", BExpr::LitDec { v: 150, scale: 2 }),
+        ("1.5e-3", BExpr::LitDec { v: 15, scale: 4 }),
+        ("1e3", BExpr::LitDec { v: 1000, scale: 0 }),
+        (
+            "0.123456789012345678",
+            BExpr::LitDec { v: 123456789012345678, scale: 18 },
+        ),
+        (
+            "0.1234567890123456789",
+            BExpr::LitFloat {
+                v: F64Bits("0.1234567890123456789".parse().unwrap()),
+                dec: Some((1234567890123456789, 19)),
+            },
+        ),
+        (
+            "9223372036854775808.5",
+            BExpr::LitFloat {
+                v: F64Bits("9223372036854775808.5".parse().unwrap()),
+                dec: Some((92233720368547758085, 1)),
+            },
+        ),
     ] {
         assert_eq!(b(src), want, "{src}");
     }

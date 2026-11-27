@@ -17,10 +17,12 @@ pub(crate) fn expr_usize_literal(e: &Expr, what: &str) -> Result<usize, GnitzSql
     let c = bind_constant(e).map_err(|_| not_a_literal())?;
     match c {
         BExpr::LitInt(n) if n >= 0 => Ok(n as usize),
-        BExpr::LitInt(_) | BExpr::LitFloat { .. } | BExpr::LitWide(_) => Err(GnitzSqlError::rejected(format!(
-            "{what} must be a non-negative integer literal, got '{}'",
-            c.literal_text()
-        ))),
+        BExpr::LitInt(_) | BExpr::LitDec { .. } | BExpr::LitFloat { .. } | BExpr::LitWide(_) => {
+            Err(GnitzSqlError::rejected(format!(
+                "{what} must be a non-negative integer literal, got '{}'",
+                c.literal_text()
+            )))
+        }
         _ => Err(not_a_literal()),
     }
 }

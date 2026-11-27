@@ -9,7 +9,7 @@ use std::ops::Range;
 use gnitz_wire::{FixedInt, KeyRange, TypeCode};
 
 use crate::map::{Emit, EmitStore};
-use crate::morsel::Evaluator;
+use crate::morsel::{Evaluator, MorselOut};
 use crate::program::ReadAs;
 use crate::range::RangeMembership;
 #[cfg(test)]
@@ -44,10 +44,14 @@ impl LogicalProgram {
         Ok(RowFilter { pred: Some(pred), ..Default::default() })
     }
 
-    /// A scalar expression, one value per row.
+    /// A scalar expression, one value per row. A second sink is the value the
+    /// first converts: a row whose result is NULL where that source is not is one
+    /// the conversion refused, and the evaluator's read-backs refuse it.
     pub fn resolve_scalar(&self, schema: &SchemaDescriptor) -> Result<ScalarEval, ExprValidateErr> {
-        let [Sink::Reg(r)] = self.sinks()[..] else {
-            return Err(ExprValidateErr::OutputRoleMismatch);
+        let (r, source) = match self.sinks()[..] {
+            [Sink::Reg(r)] => (r, None),
+            [Sink::Reg(r), Sink::Reg(s)] if !self.is_str(s) => (r, Some(s)),
+            _ => return Err(ExprValidateErr::OutputRoleMismatch),
         };
         let prog = self.resolve_program(schema, ReadAs::Value)?;
         let class = match (self.is_str(r), prog.is_u64(r.0)) {
@@ -55,10 +59,12 @@ impl LogicalProgram {
             (false, true) => ResultClass::Unsigned,
             (false, false) => ResultClass::Signed,
         };
+        let source = source.map(|s| (s.0 as usize, prog.is_u64(s.0)));
         Ok(ScalarEval {
             ev: Evaluator::new(prog),
             result_reg: r.0 as usize,
             class,
+            source,
         })
     }
 }
@@ -175,13 +181,33 @@ pub struct ScalarEval {
     ev: Evaluator,
     result_reg: usize,
     class: ResultClass,
+    /// The register the result converts, and whether it reads as unsigned.
+    source: Option<(usize, bool)>,
 }
 
 impl ScalarEval {
-    /// `f(value)` for every row of `mb`, in row order.
-    pub fn for_each(&mut self, mb: &dyn BatchView, mut f: impl FnMut(ScalarCell<'_>)) {
-        let (r, class) = (self.result_reg, self.class);
+    /// The source value of the first row of `out` the conversion refused.
+    fn refused(source: Option<(usize, bool)>, result: usize, out: &MorselOut<'_>) -> Option<i128> {
+        let (src, unsigned) = source?;
+        let i = out.first_nulled(result, src)?;
+        let v = out.reg_values(src)[i];
+        Some(if unsigned { i128::from(v as u64) } else { i128::from(v) })
+    }
+
+    /// `f(value)` for every row of `mb`, in row order; refused with the source
+    /// value of the first row the conversion refused, `f` having seen the rows
+    /// of every morsel before it.
+    pub fn for_each(&mut self, mb: &dyn BatchView, mut f: impl FnMut(ScalarCell<'_>)) -> Result<(), i128> {
+        let (r, class, source) = (self.result_reg, self.class, self.source);
+        let mut res = Ok(());
         self.ev.eval_morsels(mb, 0, mb.row_count(), |_, out| {
+            if res.is_err() {
+                return;
+            }
+            if let Some(v) = Self::refused(source, r, out) {
+                res = Err(v);
+                return;
+            }
             let rows = 0..out.rows();
             let some = |i| !out.is_null(r, i);
             match class {
@@ -199,14 +225,16 @@ impl ScalarEval {
                 }
             }
         });
+        res
     }
 
     /// Write each row of `mb`'s value into payload slot `slot` of `dst`, whose
     /// region already holds that many cells of `tc`: a string as a German-string
-    /// cell, an integer as the low bytes of the integer type `tc` is stored as. A
-    /// NULL row's cell is zeroed and its null bit set; no bit is cleared. Refused
-    /// with the first non-NULL integer outside that type's range, the slot then
-    /// partly written.
+    /// cell, a float's f64 image as an F64 cell or narrowed into an F32 one, any
+    /// other value as the low bytes of the integer type `tc` is stored as, which
+    /// the program has range-checked it into. A NULL row's cell is zeroed and its
+    /// null bit set; no bit is cleared. Refused as [`Self::for_each`] is, the slot
+    /// then partly written.
     pub fn write_slot(
         &mut self,
         mb: &dyn BatchView,
@@ -214,13 +242,14 @@ impl ScalarEval {
         slot: usize,
         tc: TypeCode,
     ) -> Result<(), i128> {
-        let reg = self.result_reg;
-        let (store, range) = match self.class {
-            ResultClass::Str => (EmitStore::Str, None),
-            class => {
-                let fi = FixedInt::from_type_code(tc).expect("an integer is stored only into an integer-stored slot");
-                (EmitStore::int(fi), Some((fi, matches!(class, ResultClass::Unsigned))))
-            }
+        let (reg, source) = (self.result_reg, self.source);
+        let store = match (self.class, tc) {
+            (ResultClass::Str, _) => EmitStore::Str,
+            (_, TypeCode::F64) => EmitStore::W8,
+            (_, TypeCode::F32) => EmitStore::F32,
+            _ => EmitStore::int(
+                FixedInt::from_type_code(tc).expect("a scalar is stored only into a float or integer-stored slot"),
+            ),
         };
         let e = Emit { reg, slot, store };
         let mut res = Ok(());
@@ -228,9 +257,7 @@ impl ScalarEval {
             if res.is_err() {
                 return;
             }
-            if let Some((fi, unsigned)) = range
-                && let Some(v) = out.first_outside(reg, fi, unsigned)
-            {
+            if let Some(v) = Self::refused(source, reg, out) {
                 res = Err(v);
                 return;
             }

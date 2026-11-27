@@ -240,3 +240,46 @@ def test_min_max_select_and_recede_by_each_types_own_order(client):
     expect(held)
     client.execute_sql("DELETE FROM t")
     expect({})
+
+
+# A VALUES cell that casts a constant, the column it is written into, and the
+# value it stores, as PostgreSQL stores it: the cast's own value, then assigned
+# to the column. A string parses into any type it spells, a number keeps its
+# exact decimal through a DECIMAL — which rounds half away from zero into an
+# integer — and a float rounds half to even into one.
+_CAST_CELLS = [
+    ("DECIMAL(12, 2)", "CAST('0.50' AS DECIMAL(12, 2))", Decimal("0.50")),
+    ("DECIMAL(12, 2)", "CAST(-1.005 AS NUMERIC(12, 2))", Decimal("-1.01")),
+    ("DECIMAL(12, 2)", "CAST(7 AS DECIMAL(12, 2))", Decimal("7.00")),
+    ("BIGINT", "CAST('12' AS BIGINT)", 12),
+    ("BIGINT", "-CAST(' 5 ' AS INT)", -5),
+    ("BIGINT", "CAST(2.5 AS DOUBLE)", 2),
+    ("BIGINT", "CAST(-2.5 AS DOUBLE)", -2),
+    ("SMALLINT", "CAST(CAST('2.5' AS DECIMAL(10, 1)) AS INT)", 3),
+    ("TINYINT", "TRY_CAST(300 AS TINYINT)", None),
+    ("BIGINT UNSIGNED", "CAST('18446744073709551615' AS BIGINT UNSIGNED)", U64_MAX),
+    ("DOUBLE", "CAST('2.5' AS DOUBLE)", 2.5),
+    ("DOUBLE", "CAST(CAST('0.25' AS DECIMAL(4, 2)) AS DOUBLE)", 0.25),
+    ("FLOAT", "CAST('1.5' AS REAL)", 1.5),
+    ("TEXT", "CAST(1.5 AS TEXT)", "1.5"),
+    ("TEXT", "CAST(CAST('0.50' AS DECIMAL(12, 2)) AS TEXT)", "0.50"),
+    ("DATE", "CAST('2024-01-01' AS DATE)", date(2024, 1, 1)),
+    ("BOOLEAN", "CAST('yes' AS BOOLEAN)", True),
+]
+
+
+def test_a_cast_of_a_constant_is_a_values_cell(client):
+    """A cast of a constant is a constant wherever VALUES takes one, evaluated
+    as the same CAST over a column is, and read back through a view over the
+    table as well as the table itself, each value as its column's Python type."""
+    cols = [f"c{i}" for i in range(len(_CAST_CELLS))]
+    client.execute_sql(
+        "CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, "
+        + ", ".join(f"{c} {ty}" for c, (ty, _, _) in zip(cols, _CAST_CELLS)) + "); "
+        "CREATE VIEW v AS SELECT * FROM t")
+    cells = ", ".join(cell for _, cell, _ in _CAST_CELLS)
+    client.execute_sql(f"INSERT INTO t VALUES (1, {cells})")
+    want = {(1, *(v for _, _, v in _CAST_CELLS)): 1}
+    assert bag(scanned(client, "t")) == bag(scanned(client, "v")) == want
+    got = scanned(client, "t")[0]
+    assert [type(x) for x in list(got)[1:]] == [type(v) for _, _, v in _CAST_CELLS]

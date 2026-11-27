@@ -1,6 +1,7 @@
 use super::*;
 use crate::test_support::Cell::{self, F64, Int, Null, Str};
 use crate::test_support::{LONG, assert_rejects, batch_of, col, ncol, parse_stmt, rows_of, schema, typed_schema};
+use gnitz_wire::{ColType, FixedInt, TypeCode};
 use sqlparser::ast::Statement;
 
 /// The SET list `set` of `clause`, bound against `schema` under the alias `t`.
@@ -69,6 +70,17 @@ fn a_set_list_rewrites_the_row_it_read() {
             &[Int(2), Int(172_800_000_000)],
         ),
         (&[DATE, TS], "c1 = c2", &[Int(1), Int(-1)], &[Int(-1), Int(-1)]),
+        // A float column takes a computed float and any number; an integer
+        // column takes a float rounded half to even, as the CAST does.
+        (&[F, F], "c1 = c2 + 1.0", &[Null, F64(0.5)], &[F64(1.5), F64(0.5)]),
+        (&[F, F], "c1 = c2 * 2.0", &[Null, Null], &[Null, Null]),
+        (&[F, I], "c1 = c2 * 2", &[Null, Int(3)], &[F64(6.0), Int(3)]),
+        (&[F, D2], "c1 = c2", &[Null, Int(150)], &[F64(1.5), Int(150)]),
+        (&[I, F], "c1 = c2", &[Null, F64(2.5)], &[Int(2), F64(2.5)]),
+        (&[I, F], "c1 = c2 + 1.0", &[Null, F64(0.5)], &[Int(2), F64(0.5)]),
+        (&[I, F], "c1 = -c2", &[Null, F64(2.5)], &[Int(-2), F64(2.5)]),
+        (&[I, F], "c1 = c2", &[Null, F64(-2.7)], &[Int(-3), F64(-2.7)]),
+        (&[D2, F], "c1 = c2", &[Null, F64(1.25)], &[Int(125), F64(1.25)]),
     ];
     for (tys, set, before, after) in cases {
         let schema = typed_schema(tys);
@@ -102,6 +114,88 @@ fn a_computed_value_is_range_checked_at_the_column_width() {
                 false => assert_rejects(&format!("{dst:?} {v}"), out, "out of range"),
             }
         }
+    }
+}
+
+/// A float into an integer column is rounded half to even, then refused where
+/// that is outside the column's range, as NaN and the infinities always are.
+#[test]
+fn a_computed_float_is_rounded_into_an_integer_column() {
+    for fi in FixedInt::ALL {
+        let dst = fi.type_code();
+        let (lo, hi) = fi.range();
+        let (lo, hi) = (lo as f64, hi as f64);
+        // `lo - 0.5` and `hi + 0.5` sit on a tie, which goes to the even end:
+        // inside below (every minimum is even), outside above where the maximum
+        // is odd; past 2^53 the half is not representable and the bound itself
+        // is the value.
+        let cases = [
+            (lo - 0.5, Some(lo)),
+            (lo - 1.5, None),
+            (hi + 0.5, None),
+            (hi - 0.5, Some(hi - 1.0)),
+            (f64::NAN, None),
+            (f64::INFINITY, None),
+            (f64::NEG_INFINITY, None),
+        ];
+        for (x, want) in cases.into_iter().filter(|(x, _)| x.is_nan() || x.abs() < 2f64.powi(53)) {
+            let out = updated(&typed_schema(&[TypeCode::F64, dst]), "c2 = c1 * 1.0", &[[F64(x), Null]]);
+            match want {
+                Some(v) => assert_eq!(
+                    rows_of(&out.unwrap()),
+                    [(vec![F64(x), Int(v as i128)], 1)],
+                    "{dst:?} {x}"
+                ),
+                None => assert_rejects(&format!("{dst:?} {x}"), out, "out of range"),
+            }
+        }
+    }
+    // Beyond 2^53 every float is whole: the range ends are the powers of two.
+    for (dst, x, ok) in [
+        (TypeCode::I64, -(2f64.powi(63)), true),
+        (TypeCode::I64, 2f64.powi(63), false),
+        (TypeCode::U64, 2f64.powi(64), false),
+    ] {
+        let out = updated(&typed_schema(&[TypeCode::F64, dst]), "c2 = c1 * 1.0", &[[F64(x), Null]]);
+        match ok {
+            true => assert_eq!(
+                rows_of(&out.unwrap()),
+                [(vec![F64(x), Int(x as i128)], 1)],
+                "{dst:?} {x}"
+            ),
+            false => assert_rejects(&format!("{dst:?} {x}"), out, "out of range"),
+        }
+    }
+}
+
+/// An F32 column holds a computed float narrowed to F32, and refuses a finite one
+/// past F32's range; NaN and the infinities are F32 values.
+#[test]
+fn a_computed_float_is_narrowed_into_an_f32_column() {
+    let schema = typed_schema(&[TypeCode::F64, TypeCode::F32]);
+    for x in [2.7, -0.25, f64::NAN, f64::INFINITY, 3.4e38] {
+        let out = updated(&schema, "c2 = c1 * 1.0", &[[F64(x), Null]]).unwrap_or_else(|e| panic!("{x}: {e:?}"));
+        let cell: [u8; 4] = out.view().col_data(1).try_into().unwrap();
+        assert_eq!(f32::from_le_bytes(cell).to_bits(), (x as f32).to_bits(), "{x}");
+    }
+    assert_rejects(
+        "1e300",
+        updated(&schema, "c2 = c1 * 1.0", &[[F64(1e300), Null]]),
+        "out of range: 1e300",
+    );
+}
+
+/// A float with no DECIMAL value — NaN, an infinity, one past the column's
+/// range — is refused, where the cast alone would make it NULL.
+#[test]
+fn a_float_with_no_decimal_value_is_refused() {
+    let schema = typed_schema(&[ColType::of(TypeCode::F64), ColType::decimal(2)]);
+    for (x, text) in [(f64::NAN, "NaN"), (f64::INFINITY, "Infinity"), (1e30, "1e30")] {
+        assert_rejects(
+            text,
+            updated(&schema, "c2 = c1", &[[F64(x), Null]]),
+            &format!("out of range: {text}"),
+        );
     }
 }
 
@@ -157,6 +251,7 @@ fn a_set_list_no_row_could_take_is_refused() {
             ncol("f", F64),
             ncol("s", String),
             ncol("u", UUID),
+            ncol("d", Date),
         ],
         &[0],
     );
@@ -167,9 +262,10 @@ fn a_set_list_no_row_could_take_is_refused() {
         ("nope = 1", "'nope' not found"),
         ("v = x.v", "table alias 'x' not found"),
         ("u8c = 300", "out of range"),
-        ("n = f", "floating-point"),
-        ("f = f + 1.0", "floating-point"),
-        ("f = n", "cannot assign a value of type BIGINT"),
+        ("d = f", "cannot assign a value of type DOUBLE"),
+        ("d = f + 1.0", "cannot assign a value of type DOUBLE"),
+        ("f = d", "cannot assign a value of type DATE"),
+        ("d = n * 1.5", "cannot assign a value of type DECIMAL"),
         ("u = n", "cannot assign a value of type BIGINT"),
         ("n = UPPER(s)", "cannot assign a value of type TEXT"),
         ("s = n + 1", "cannot assign a value of type BIGINT"),

@@ -12,18 +12,22 @@ use crate::{
     TrimMode,
 };
 
-/// A scalar and a filter each read exactly one register back, so a program whose
-/// sinks are none, two, or a column is neither — while the register-free column
-/// copy is exactly what a map is.
+/// A filter reads exactly one register back and a scalar one or, with the
+/// value it converts, two, so a program whose sinks are none, three, or a column
+/// is neither — while the register-free column copy is exactly what a map is.
 #[test]
 fn a_program_whose_sinks_do_not_fit_its_role_is_refused() {
     let schema = schema_pk_ints(1, true);
-    for sinks in [vec![], vec![Sink::Reg(Reg(0)), Sink::Reg(Reg(0))], vec![Sink::Col(1)]] {
-        let prog = LogicalProgram::new(vec![LogicalInstr::LoadCol { col: 1 }], sinks.clone(), vec![]).unwrap();
-        let refused = Some(ExprValidateErr::OutputRoleMismatch);
-        assert_eq!(prog.resolve_scalar(&schema).err(), refused, "scalar over {sinks:?}");
-        assert_eq!(prog.resolve_filter(&schema).err(), refused, "filter over {sinks:?}");
+    let prog = |sinks: Vec<Sink>| LogicalProgram::new(vec![LogicalInstr::LoadCol { col: 1 }], sinks, vec![]).unwrap();
+    let refused = Some(ExprValidateErr::OutputRoleMismatch);
+    for sinks in [vec![], vec![Sink::Reg(Reg(0)); 3], vec![Sink::Col(1)]] {
+        let p = prog(sinks.clone());
+        assert_eq!(p.resolve_scalar(&schema).err(), refused, "scalar over {sinks:?}");
+        assert_eq!(p.resolve_filter(&schema).err(), refused, "filter over {sinks:?}");
     }
+    let pair = prog(vec![Sink::Reg(Reg(0)); 2]);
+    assert!(pair.resolve_scalar(&schema).is_ok());
+    assert_eq!(pair.resolve_filter(&schema).err(), refused);
     assert!(LogicalProgram::copy_cols(&[1]).resolve_map(&schema, &schema).is_ok());
 }
 

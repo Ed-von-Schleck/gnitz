@@ -22,6 +22,7 @@ from _read import bag, rows, scanned
 TC = gnitz.TypeCode
 I64, U64, F64, STR = (TC.I64, 0), (TC.U64, 0), (TC.F64, 0), (TC.STRING, 0)
 I8, I16, I32 = (TC.I8, 0), (TC.I16, 0), (TC.I32, 0)
+U8, U16, U32 = (TC.U8, 0), (TC.U16, 0), (TC.U32, 0)
 U64_HIGH, U64_MAX = 2**63 + 5, 2**64 - 1  # past the signed boundary; the top
 I64_MIN, I64_MAX = -(2**63), 2**63 - 1
 F32_2_7 = struct.unpack("f", struct.pack("f", 2.7))[0]
@@ -45,8 +46,8 @@ _CONVERSIONS = {
     # domain.
     "CAST(i AS BIGINT UNSIGNED)": (U64, [100, 300, None, None, I64_MAX]),
     "CAST(u AS BIGINT)": (I64, [5, None, 0, None, 3]),
-    # float -> int truncates toward zero.
-    "CAST(f AS INT)": (I32, [2, None, 0, 1, 0]),
+    # float -> int rounds to nearest, ties to even.
+    "CAST(f AS INT)": (I32, [3, None, 0, 2, 0]),
     # A value really goes through f32 precision; a finite overflow of f32's
     # range is NULL, and underflow flushes to zero rather than being a domain
     # error.
@@ -98,6 +99,48 @@ def test_a_conversion_lands_on_its_declared_type_or_a_null_never_a_dropped_row(
         "u BIGINT UNSIGNED NOT NULL, f DOUBLE NOT NULL, g FLOAT NOT NULL, "
         "w INT UNSIGNED NOT NULL, s TEXT NOT NULL)")
     projected(client, _SEED, _CONVERSIONS)
+
+
+# `(f DOUBLE, g FLOAT)` by id: the ties either side of zero, values off a tie,
+# and each end of a narrow range, a tie past it rounding out. Every value is
+# exact in F32, so `g` holds what `f` does; `1e30` is past every integer type.
+_HALVES = [0.5, 1.5, 2.5, -0.5, -1.5, -2.5, 2.7, -2.7, 127.5, -128.5, 254.5, 255.5,
+           32766.5, -32768.5, 1e30, -1e30]
+_HALVES_SEED = "INSERT INTO t VALUES " + ", ".join(
+    f"({i}, {v!r}, {v!r})" for i, v in enumerate(_HALVES, 1))
+
+
+def _rint(v, lo, hi):
+    """PostgreSQL's float -> integer cast, `rint` then a range check, with an
+    out-of-range value NULL."""
+    r = round(v) if abs(v) < 2**53 else int(v)  # Python rounds half to even
+    return r if lo <= r <= hi else None
+
+
+_WIDTHS = {"TINYINT": (I8, -128, 127), "TINYINT UNSIGNED": (U8, 0, 255),
+           "SMALLINT": (I16, -2**15, 2**15 - 1), "INT UNSIGNED": (U32, 0, 2**32 - 1),
+           "BIGINT": (I64, I64_MIN, I64_MAX), "BIGINT UNSIGNED": (U64, 0, U64_MAX)}
+
+
+def test_a_float_casts_to_an_integer_rounded_half_to_even(client):
+    """CAST, TRY_CAST and SAFE_CAST of a DOUBLE and a FLOAT to every integer
+    width round to the nearest integer, a tie to the even one — 2.5 is 2 and
+    -2.5 is -2 — and a value that rounds outside the target, NaN and an infinity
+    are NULL. A tie at a range end rounds in or out of it by its parity: -128.5
+    is a TINYINT, 127.5 is not."""
+    client.execute_sql(
+        "CREATE TABLE t (id BIGINT NOT NULL PRIMARY KEY, f DOUBLE NOT NULL, g FLOAT NOT NULL)")
+    exprs = {}
+    for sql, (ty, lo, hi) in _WIDTHS.items():
+        want = (ty, [_rint(v, lo, hi) for v in _HALVES])
+        exprs[f"CAST(f AS {sql})"] = want
+        exprs[f"CAST(g AS {sql})"] = want
+    exprs["TRY_CAST(f AS SMALLINT)"] = exprs["CAST(f AS SMALLINT)"]
+    exprs["SAFE_CAST(g AS BIGINT)"] = exprs["CAST(g AS BIGINT)"]
+    # NaN and the infinities have no integer value.
+    exprs["CAST(SQRT(-1.0 - ABS(f)) AS BIGINT)"] = (I64, [None] * len(_HALVES))
+    exprs["CAST(f * 1e300 * 1e300 AS BIGINT)"] = (I64, [None] * len(_HALVES))
+    projected(client, _HALVES_SEED, exprs)
 
 
 def test_an_unsigned_value_keeps_its_domain_through_a_view_chain(client):

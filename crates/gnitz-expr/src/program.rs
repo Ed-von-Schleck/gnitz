@@ -343,8 +343,9 @@ crate::blob::expr_instrs! {
         IntToFloat = 7 { a @ A1: Reg },
         FloatUnary = 8 { op @ SEL: FloatUnaryOp, a @ A1: Reg },
         IntUnary = 9 { op @ SEL: IntUnaryOp, a @ A1: Reg },
-        /// Truncate-toward-zero float→int cast with a range check against `fi`.
-        /// NaN, ±∞ and an out-of-range truncated value all produce NULL.
+        /// Float→int cast, rounding to nearest with ties to even, with a range
+        /// check against `fi`. NaN, ±∞ and an out-of-range rounded value all
+        /// produce NULL.
         FloatToInt = 10 { a @ A1: Reg, fi @ SEL: FixedInt },
         /// Integer domain cast: the register bits pass through unchanged when the
         /// value is in `fi`'s domain, and the row is NULLed otherwise. The source is

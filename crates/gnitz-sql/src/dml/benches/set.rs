@@ -1,5 +1,6 @@
 use super::*;
 use crate::test_support::{col, parse_stmt, schema};
+use gnitz_wire::TypeCode;
 use sqlparser::ast::Statement;
 use std::hint::black_box;
 

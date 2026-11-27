@@ -55,7 +55,8 @@ fn assert_eval<'a, Ty: Into<ColType> + Copy, R: AsRef<[Cell<'a>]> + std::fmt::De
             assert_eq!(ty, T::String, "{sql}: computed a string, typed {ty}");
             texts.push(v.map(|v| String::from_utf8(v.to_vec()).unwrap()));
         }
-    });
+    })
+    .expect("a scalar with no source refuses nothing");
     got.extend(texts.iter().map(|v| v.as_deref().map_or(Null, Str)));
     assert_eq!(got, want, "{sql} over {rows:?}");
 }
@@ -225,10 +226,16 @@ fn the_numeric_forms_compute_their_values() {
                 &[Int(-1)],
                 Int(3),
             ),
-            ("CASE WHEN c1 > 0 THEN c1 ELSE 1.5 END", &[Int(2)], F64(2.0)),
+            // A fractional literal is a DECIMAL, here at scale 1.
+            ("CASE WHEN c1 > 0 THEN c1 ELSE 1.5 END", &[Int(2)], Int(20)),
+            (
+                "CASE WHEN c1 > 0 THEN c1 ELSE CAST(1.5 AS DOUBLE) END",
+                &[Int(2)],
+                F64(2.0),
+            ),
             ("CASE WHEN c1 > 0 THEN 'pos' END", &[Int(-1)], Null),
             ("CASE WHEN c1 > 0 THEN NULL END", &[Int(1)], Null),
-            ("GREATEST(c1, 1.5)", &[Int(1)], F64(1.5)),
+            ("GREATEST(c1, 1.5)", &[Int(1)], Int(15)),
             ("LEAST(c1, 3)", &[Int(5)], Int(3)),
             ("GREATEST(c1, NULL)", &[Int(1)], Int(1)),
             ("c1 IN (1, 2)", &[Int(2)], Int(1)),
@@ -274,7 +281,14 @@ fn the_numeric_forms_compute_their_values() {
             // An integer constant is the float it spells, past any register's range.
             ("c1 < 18446744073709551615", &[F64(1e19)], Int(1)),
             ("c1 < 100000000000000000000", &[F64(1e19)], Int(1)),
-            ("CAST(c1 AS INT)", &[F64(2.7)], Int(2)),
+            // A float casts to an integer rounded half to even.
+            ("CAST(c1 AS INT)", &[F64(2.7)], Int(3)),
+            ("CAST(c1 AS INT)", &[F64(2.5)], Int(2)),
+            ("CAST(c1 AS INT)", &[F64(3.5)], Int(4)),
+            ("CAST(c1 AS INT)", &[F64(-2.5)], Int(-2)),
+            ("CAST(c1 AS INT)", &[F64(-2.7)], Int(-3)),
+            ("CAST(c1 AS BIGINT UNSIGNED)", &[F64(-0.5)], Int(0)),
+            ("CAST(c1 AS TINYINT)", &[F64(127.5)], Null),
             ("CAST(c1 AS VARCHAR)", &[F64(1.5)], Str("1.5")),
             ("CAST(c1 AS DECIMAL(10, 2))", &[F64(2.675)], Int(268)),
         ],
@@ -405,6 +419,19 @@ fn the_decimal_forms_compute_their_values() {
             ("CAST(CAST(c3 AS DECIMAL(12, 2)) AS TEXT)", row, Str("3.00")),
             ("CAST(1.005 AS DECIMAL(10, 2))", row, Int(101)),
             ("CAST('2.5' AS DECIMAL(10, 2))", row, Int(250)),
+            // A fractional literal is a DECIMAL at its written scale, exact
+            // against an integer and rounded half away from zero into one; a
+            // quotient and a float operand are a float.
+            ("c3 * 0.1", row, Int(3)),
+            ("c3 + 0.10", row, Int(310)),
+            ("c3 * 1e3", row, Int(3000)),
+            ("CAST(2.5 AS INT)", row, Int(3)),
+            ("CAST(-2.5 AS INT)", row, Int(-3)),
+            ("CAST(c3 * 0.5 AS INT)", row, Int(2)),
+            ("CAST(0.1 AS DOUBLE)", row, F64(0.1)),
+            ("CAST(0.1 AS DOUBLE) * c3", row, F64(0.30000000000000004)),
+            ("c3 / 3.0", row, F64(1.0)),
+            ("CAST(0.10 AS TEXT)", row, Str("0.10")),
         ],
     );
     for (sql, v, want) in [
@@ -793,7 +820,7 @@ fn each_refused_form_names_its_rule() {
         (
             "CASE WHEN TRUE THEN c1 ELSE 1.5 END",
             vec![t(T::Date)],
-            "cannot mix DATE with DOUBLE",
+            "cannot mix DATE with DECIMAL(18, 1)",
         ),
         (
             "CAST(c1 AS DATE)",

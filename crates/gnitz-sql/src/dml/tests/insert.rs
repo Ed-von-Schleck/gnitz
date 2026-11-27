@@ -6,7 +6,7 @@ use crate::test_support::{
     TestCatalog, assert_rejects, batch_of, bind_where, catalog, col, keyed_batch, ncol, parse_stmt, pk_schema, rel,
     rows_of, table,
 };
-use gnitz_wire::{ReadBound, RelClass, TypeCode};
+use gnitz_wire::{ColType, ReadBound, RelClass, TypeCode};
 use std::sync::Arc;
 
 /// | name | shape |
@@ -19,6 +19,7 @@ use std::sync::Arc;
 /// | `st` | a stream `(id PK, v)` |
 /// | `vw` | a view `(id PK, v)` |
 /// | `sys` | a system table `(id PK, v)` |
+/// | `n` | `(id PK, i TINYINT, d DECIMAL(18, 2))` |
 fn cat() -> TestCatalog {
     let i = TypeCode::I64;
     let idv = || vec![col("id", i), ncol("v", i)];
@@ -50,6 +51,14 @@ fn cat() -> TestCatalog {
         ("st", rel(6, RelClass::Stream, idv(), vec![0], vec![])),
         ("vw", rel(7, RelClass::View, idv(), vec![0], vec![])),
         ("sys", rel(8, RelClass::Catalog, idv(), vec![0], vec![])),
+        (
+            "n",
+            table(
+                9,
+                vec![col("id", i), ncol("i", TypeCode::I8), ncol("d", ColType::decimal(2))],
+                vec![0],
+            ),
+        ),
     ])
 }
 
@@ -119,6 +128,46 @@ fn values_land_in_the_columns_the_list_names() {
         let plan = insert(&cat, sql).unwrap_or_else(|e| panic!("`{sql}`: {e:?}"));
         assert_eq!(keys(rows(&plan)), want_keys, "`{sql}`");
         assert_eq!(rows_of(rows(&plan)), want_rows, "`{sql}`");
+    }
+}
+
+/// A cast of a constant is assigned into its column as a computed value is, so
+/// INSERT and UPDATE SET store one value for it: a float rounded half to even
+/// into an integer, into a DECIMAL at its scale, and refused where the column's
+/// type holds no value of it.
+#[test]
+fn a_cast_constant_is_assigned_as_a_computed_value_is() {
+    let cat = cat();
+    for (cells, want) in [
+        ("CAST(2.5 AS DOUBLE), NULL", Ok([Int(2), Null])),
+        ("CAST(3.5 AS DOUBLE), NULL", Ok([Int(4), Null])),
+        ("CAST(-2.5 AS DOUBLE), CAST(2.5 AS DOUBLE)", Ok([Int(-2), Int(250)])),
+        (
+            "CAST(300 AS SMALLINT), NULL",
+            Err("column 'i': TINYINT value out of range: 300"),
+        ),
+        (
+            "CAST(127.5 AS DOUBLE), NULL",
+            Err("column 'i': TINYINT value out of range: 127.5"),
+        ),
+        (
+            "CAST('NaN' AS DOUBLE), NULL",
+            Err("column 'i': TINYINT value out of range: NaN"),
+        ),
+        (
+            "NULL, CAST('NaN' AS DOUBLE)",
+            Err("column 'd': DECIMAL(18, 2) value out of range: NaN"),
+        ),
+    ] {
+        let sql = format!("INSERT INTO n VALUES (1, {cells})");
+        match (insert(&cat, &sql), want) {
+            (Ok(plan), Ok(want)) => assert_eq!(rows_of(rows(&plan)), vec![(want.to_vec(), 1)], "`{sql}`"),
+            (Err(e), Err(want)) => assert!(e.to_string().contains(want), "`{sql}`: {e}"),
+            (got, want) => panic!(
+                "`{sql}`: {:?} where {want:?} was due",
+                got.map(|p| format!("{:?}", rows_of(rows(&p))))
+            ),
+        }
     }
 }
 

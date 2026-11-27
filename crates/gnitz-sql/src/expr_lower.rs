@@ -5,16 +5,19 @@
 //! (`RelExpr` → DBSP circuit) and calls into this one for every filter, map and
 //! projection expression it emits.
 
+use std::convert::Infallible;
+use std::sync::Arc;
+
 use crate::error::GnitzSqlError;
 use crate::ir::{
-    BExpr, BOOL, BinOp, BoundExpr, NumFunc, RangeStep, RegClass, STRING, StrArg, StrFunc, bin_types, blended,
-    case_results, check_decimal_scale, operand_ty_pair, range_step, reads_unsigned,
+    BExpr, BOOL, BinOp, BoundExpr, F64Bits, NumFunc, NumLit, RangeStep, RegClass, STRING, StrArg, StrFunc, bin_types,
+    blended, case_results, check_decimal_scale, operand_ty_pair, range_step, reads_unsigned,
 };
 use crate::literal::{Compared, Placed, assign, invalid_literal, place};
-use gnitz_core::Schema;
+use gnitz_core::{Schema, ZSetBatch};
 use gnitz_expr::{
     CalendarOp, CmpOp, ExprBuilder, FloatArithOp, FloatUnaryOp, IntArithOp, IntUnaryOp, LikePattern, LikeShape,
-    LogicalInstr as L, LogicalProgram, Reg, ScalarEval, Sink,
+    LogicalInstr as L, LogicalProgram, Reg, ScalarCell, ScalarEval, Sink,
 };
 use gnitz_wire::{ColType, ColumnDef, FixedInt, TypeCode};
 
@@ -39,6 +42,7 @@ impl Lowering<'_> {
                 self.eb.emit(L::LoadConst { val: *v, unsigned: false })
             }
             BoundExpr::LitBool(b) => self.eb.emit(L::LoadConst { val: i64::from(*b), unsigned: false }),
+            BoundExpr::LitDec { v, .. } => self.eb.emit(L::LoadConst { val: *v, unsigned: false }),
             BoundExpr::LitFloat { v, .. } => self.eb.const_f64(v.0),
             BoundExpr::LitStr(s) => {
                 let const_idx = self.eb.add_const_bytes(s.as_bytes());
@@ -219,8 +223,9 @@ impl Lowering<'_> {
             (RegClass::Dec(s), RegClass::Dec(t)) => self.round_div(r, s - t),
             (RegClass::Float, RegClass::Dec(s)) => {
                 let scale = self.eb.const_f64(pow10(s) as f64);
+                // `FloatToInt` rounds half to even, as PostgreSQL rounds a float
+                // into a NUMERIC.
                 let v = self.eb.emit(L::FloatArith { op: FloatArithOp::Mul, a: r, b: scale });
-                let v = self.eb.emit(L::FloatUnary { op: FloatUnaryOp::Round, a: v });
                 self.eb.emit(L::FloatToInt { a: v, fi: FixedInt::I64 })
             }
         })
@@ -846,6 +851,104 @@ pub(crate) fn compile_wire_conjuncts<'a>(
 /// A scalar (non-predicate) expression as a resolved evaluator.
 pub(crate) fn compile_scalar_evaluator(expr: &BoundExpr, schema: &Schema) -> Result<ScalarEval, GnitzSqlError> {
     Ok(compile_bound_expr_to_program(expr, schema.columns())?.resolve_scalar(schema.layout())?)
+}
+
+/// `expr` assigned into column `col`: the CAST of it to the column's type,
+/// resolved with `expr` as the value it converts, so the evaluator refuses a
+/// value the cast makes NULL — one with no value of the column's type. A string
+/// and a BOOLEAN are assigned only to a column of their own class, and a number
+/// to a float column and to any column stored as an integer; a DATE or
+/// TIMESTAMP and a fraction are not converted into one another.
+pub(crate) fn compile_assignment(
+    expr: &BoundExpr,
+    col: &ColumnDef,
+    schema: &Schema,
+) -> Result<ScalarEval, GnitzSqlError> {
+    let (cols, ty) = (schema.columns(), col.ty);
+    let src = expr.infer_ty(cols);
+    let (from, to) = (RegClass::of(src), RegClass::of(ty));
+    let admits = match (from, to) {
+        (RegClass::Str | RegClass::Bool, _) | (_, RegClass::Str | RegClass::Bool) => from == to,
+        (_, RegClass::Float) => !src.tc.is_temporal(),
+        (RegClass::Float | RegClass::Dec(_), _) if ty.tc.is_temporal() => false,
+        _ => FixedInt::from_type_code(ty.tc).is_some(),
+    };
+    if !admits {
+        return Err(GnitzSqlError::rejected(format!(
+            "cannot assign a value of type {src} to column '{}' ({ty})",
+            col.name
+        )));
+    }
+    let mut eb = ExprBuilder::new();
+    let cast = compile_bound_expr(&BoundExpr::Cast { expr: Box::new(expr.clone()), to: ty }, cols, &mut eb)?;
+    // A string is cast to nothing but a string, which refuses no value.
+    let mut sinks = vec![Sink::Reg(cast)];
+    if from != RegClass::Str {
+        sinks.push(Sink::Reg(compile_bound_expr(expr, cols, &mut eb)?));
+    }
+    Ok(eb.build(sinks)?.resolve_scalar(schema.layout())?)
+}
+
+/// The refusal of a value of type `src`, `v` as its register reads, that has no
+/// value of column `col`'s type.
+pub(crate) fn out_of_range(col: &ColumnDef, src: ColType, v: i128) -> GnitzSqlError {
+    let text = literal_of(ScalarCell::Int(Some(v)), src)
+        .expect("a number spells a literal")
+        .literal_text();
+    GnitzSqlError::rejected(format!("column '{}': {} value out of range: {text}", col.name, col.ty))
+}
+
+/// The literal a constant expression — literals under casts and signs, no
+/// column — evaluates to: a value of its own type, or with `into` the value
+/// assigned into that column, as [`compile_assignment`] assigns a computed one.
+/// It is lowered and run as a computed value is, over one row, so a written
+/// constant casts exactly as a column's value does. A float is its binary64
+/// value with no decimal spelling, a DECIMAL the exact decimal it holds.
+pub(crate) fn fold_constant(
+    e: &BExpr<Infallible>,
+    into: Option<&ColumnDef>,
+) -> Result<BExpr<Infallible>, GnitzSqlError> {
+    let schema = Arc::new(
+        Schema::from_parts(vec![ColumnDef::new("k", TypeCode::U64, false)], &[0]).expect("a one-key schema is valid"),
+    );
+    let expr: BoundExpr = e.rebuild(&mut |r: &Infallible| match *r {});
+    let src = expr.infer_ty(schema.columns());
+    let (ty, mut ev) = match into {
+        Some(col) => (col.ty, compile_assignment(&expr, col, &schema)?),
+        None => (src, compile_scalar_evaluator(&expr, &schema)?),
+    };
+    let mut row = ZSetBatch::with_capacity(&schema, 1);
+    row.builder().begin_row_natives(&[0], 1);
+    let mut lit = None;
+    ev.for_each(&row.view(), |cell| lit = Some(literal_of(cell, ty)))
+        .map_err(|v| out_of_range(into.expect("only an assignment refuses a value"), src, v))?;
+    lit.expect("one row is evaluated")
+}
+
+/// One evaluated value of type `ty` as the literal that spells it.
+fn literal_of(cell: ScalarCell<'_>, ty: ColType) -> Result<BExpr<Infallible>, GnitzSqlError> {
+    let v = match cell {
+        ScalarCell::Int(None) | ScalarCell::Str(None) => return Ok(BExpr::LitNull),
+        ScalarCell::Str(Some(b)) => {
+            return std::str::from_utf8(b)
+                .map(|s| BExpr::LitStr(s.to_owned()))
+                .map_err(|_| GnitzSqlError::rejected(format!("a constant {ty} is not text")));
+        }
+        ScalarCell::Int(Some(v)) => v,
+    };
+    Ok(match RegClass::of(ty) {
+        RegClass::Bool => BExpr::LitBool(v != 0),
+        _ if ty.tc.is_temporal() => BExpr::LitTemporal { tc: ty.tc, v: v as i64 },
+        RegClass::Float => BExpr::LitFloat {
+            v: F64Bits(f64::from_bits(v as i64 as u64)),
+            dec: None,
+        },
+        RegClass::Dec(scale) => BExpr::LitDec { v: v as i64, scale },
+        _ => match i64::try_from(v) {
+            Ok(v) => BExpr::LitInt(v),
+            Err(_) => BExpr::LitWide(NumLit { mag: v.unsigned_abs(), neg: v < 0 }),
+        },
+    })
 }
 
 /// `10^scale`, for `scale <= MAX_DECIMAL_SCALE`.

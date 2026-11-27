@@ -394,7 +394,8 @@ fn row_values(ev: &mut ScalarEval, mb: &dyn BatchView) -> Vec<Option<i128>> {
             panic!("row_values over a string-valued program")
         };
         vals.push(v);
-    });
+    })
+    .expect("a scalar with no source refuses nothing");
     vals
 }
 

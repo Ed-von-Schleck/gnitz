@@ -203,8 +203,9 @@ pub(crate) fn place<R>(lit: &BExpr<R>, ty: ColType) -> Option<Placed> {
 }
 
 /// The decimal a SQL numeric literal spells, exponent included, as
-/// `(unscaled, scale)` at its smallest exact scale — `1.50` is `(15, 1)`.
-/// `None` past `i128` or [`MAX_DECIMAL_TEXT_SCALE`] fractional digits.
+/// `(unscaled, scale)` at its written scale, the exponent applied — `1.50` is
+/// `(150, 2)`, `1.5e-3` is `(15, 4)`, `1e3` is `(1000, 0)`. `None` past `i128`
+/// or [`MAX_DECIMAL_TEXT_SCALE`] fractional digits.
 pub(crate) fn decimal_of_number_text(s: &str) -> Option<(i128, u8)> {
     let (mantissa, exp) = match s.split_once(['e', 'E']) {
         Some((m, e)) => (m, e.parse::<i32>().ok()?),
@@ -215,10 +216,6 @@ pub(crate) fn decimal_of_number_text(s: &str) -> Option<(i128, u8)> {
     if scale < 0 {
         v = v.checked_mul(10i128.checked_pow(scale.unsigned_abs())?)?;
         scale = 0;
-    }
-    while scale > 0 && v % 10 == 0 {
-        v /= 10;
-        scale -= 1;
     }
     Some((v, u8::try_from(scale).ok().filter(|s| *s <= MAX_DECIMAL_TEXT_SCALE)?))
 }

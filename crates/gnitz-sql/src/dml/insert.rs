@@ -9,7 +9,7 @@ use super::colwrite::{check_not_null, native_value, write_value_cell};
 use super::set::{SetClause, SetCol, apply_set, bind_set_list};
 use super::write::{Write, WritePlan};
 use crate::ast_util::single_part_ident;
-use crate::bind::bind_constant;
+use crate::bind::bind_constant_into;
 use crate::catalog::Catalog;
 use crate::error::{GnitzSqlError, reject_if, unsupported_clause};
 use crate::exec::client_map::ClientMap;
@@ -257,6 +257,13 @@ fn values_batch(
         }
     }
     let expected = slot_of.iter().flatten().count();
+    // VALUES slot → the column it is assigned into.
+    let mut col_of = vec![0; expected];
+    for (ci, slot) in slot_of.iter().enumerate() {
+        if let Some(s) = slot {
+            col_of[*s] = ci;
+        }
+    }
     // The PK columns a row writes, in PK-list order.
     let written_key: &[u32] = if serial_ci.is_some() { &[] } else { schema.pk_cols() };
     if let Some(&pi) = written_key.iter().find(|&&pi| slot_of[pi as usize].is_none()) {
@@ -290,8 +297,8 @@ fn values_batch(
             )));
         }
         cells.clear();
-        for e in row.iter() {
-            cells.push(bind_constant(e)?);
+        for (e, &ci) in row.iter().zip(&col_of) {
+            cells.push(bind_constant_into(e, Some(&schema.columns()[ci]))?);
         }
         // Read off the *bound* constant, so `+NULL` is the NULL it spells.
         let cell_of = |ci: usize| slot_of[ci].map_or(&null, |s| &cells[s]);

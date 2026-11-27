@@ -45,6 +45,11 @@ SELECT * FROM payments;
   has at most one.
 - **Literals.** Dates, timestamps and UUIDs are written as strings
   (`'2026-11-26'`, `'2026-11-26 10:30:00'`); `TRUE` and `FALSE` are booleans.
+  A number with a decimal point or an exponent is a `DECIMAL` at the scale it
+  is written with, as in PostgreSQL: `0.1` has scale 1, `1.50` scale 2,
+  `1.5e-3` scale 4 and `1e3` scale 0, so `3 * 0.1` is exactly `0.3`. A number
+  with more than 18 fractional digits, or too large for 64 bits at its scale,
+  is a `DOUBLE`, and so is `CAST(0.1 AS DOUBLE)`.
 - **128-bit types.** `UUID`, `HUGEINT` and `UHUGEINT` columns can be stored,
   selected, keyed, indexed, grouped by and joined on, but not used in an
   expression; see [Limitations](limitations.md#expressions).

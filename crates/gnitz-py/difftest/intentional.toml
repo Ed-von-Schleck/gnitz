@@ -30,68 +30,18 @@ witness.query = "SELECT id, a / b AS q, a % b AS m, CAST(f AS BIGINT) AS c FROM 
 witness.expect_gnitz = "[[1, null, null, 2], [2, 3, 1, null], [3, 3, 1, 2]]"
 
 [[divergence]]
-id = "cast-double-to-int-truncates"
-status = "open"
-construct = "CAST of a DOUBLE to an integer type"
-gnitz = "truncates toward zero: 1.5 -> 1 (functions.md)"
-postgres = "rounds half to even: 1.5 -> 2"
+id = "quotient-is-double"
+status = "intentional"
+approved_on = "2026-11-26"
+construct = "an exact quotient: DECIMAL / DECIMAL, an integer and a DECIMAL divided, AVG over an integer or DECIMAL"
+gnitz = "DOUBLE; AVG is CAST(SUM(x) AS DOUBLE) / COUNT(x). DECIMAL is a 64-bit integer at a fixed scale, which cannot hold a quotient to Postgres's 16 significant digits at a value-dependent scale"
+postgres = "NUMERIC, to at least 16 significant digits"
 witness.setup = [
-    "CREATE TABLE w (id BIGINT PRIMARY KEY, f DOUBLE PRECISION)",
-    "INSERT INTO w VALUES (1, 1.5), (2, -1.5), (3, 2.75)",
+    "CREATE TABLE w (id BIGINT PRIMARY KEY, a BIGINT, d DECIMAL(12, 2))",
+    "INSERT INTO w VALUES (1, 1, 1.00), (2, 2, 2.00), (3, 2, 2.00)",
 ]
-witness.query = "SELECT id, CAST(f AS BIGINT) AS c FROM w"
-witness.expect_gnitz = "[[1, 1], [2, -1], [3, 2]]"
-
-[[divergence]]
-id = "decimal-literal-is-double"
-status = "open"
-construct = "an unadorned decimal literal such as 0.1"
-gnitz = "typed DOUBLE: 3 * 0.1 = 0.30000000000000004"
-postgres = "typed NUMERIC: 3 * 0.1 = 0.3"
-witness.setup = [
-    "CREATE TABLE w (id BIGINT PRIMARY KEY, a BIGINT)",
-    "INSERT INTO w VALUES (1, 3)",
-]
-witness.query = "SELECT id, a * 0.1 AS x FROM w"
-witness.expect_gnitz = "[[1, 0.30000000000000004]]"
-
-[[divergence]]
-id = "avg-is-double"
-status = "open"
-construct = "AVG over an integer or DECIMAL argument"
-gnitz = "DOUBLE: AVG(1, 2, 2) = 1.6666666666666667"
-postgres = "NUMERIC: AVG(1, 2, 2) = 1.6666666666666667 to 20 digits"
-witness.setup = [
-    "CREATE TABLE w (id BIGINT PRIMARY KEY, a BIGINT)",
-    "INSERT INTO w VALUES (1, 1), (2, 2), (3, 2)",
-]
-witness.query = "SELECT AVG(a) AS v FROM w"
-witness.expect_gnitz = "[[1.6666666666666667]]"
-
-[[divergence]]
-id = "values-decimal-cast-refused"
-status = "open"
-construct = "a string cast to DECIMAL as an INSERT ... VALUES cell"
-gnitz = "refused: expected a constant (functions.md says a string casts to DECIMAL as a literal)"
-postgres = "inserts the value"
-witness.setup = [
-    "CREATE TABLE w (id BIGINT PRIMARY KEY, d DECIMAL(12, 2))",
-]
-witness.query = "INSERT INTO w VALUES (1, CAST('0.50' AS DECIMAL(12, 2)))"
-witness.expect_gnitz_error = "expected a constant"
-
-[[divergence]]
-id = "update-set-float-expression-refused"
-status = "open"
-construct = "UPDATE ... SET of a DOUBLE column to a computed expression"
-gnitz = "refused: SET from a floating-point expression is not supported (a literal or a column is taken)"
-postgres = "updates the rows"
-witness.setup = [
-    "CREATE TABLE w (id BIGINT PRIMARY KEY, d DOUBLE PRECISION)",
-    "INSERT INTO w VALUES (1, 0.5)",
-]
-witness.query = "UPDATE w SET d = d + 1.0"
-witness.expect_gnitz_error = "SET from a floating-point expression is not supported"
+witness.query = "SELECT AVG(a) AS x, AVG(d) AS y, SUM(d) / COUNT(*) AS z FROM w"
+witness.expect_gnitz = "[[1.6666666666666667, 1.6666666666666667, 1.6666666666666667]]"
 
 # Refusals the documentation states. A refusal matching none of these is
 # listed in the run's report as undocumented: a documentation finding.

@@ -35,9 +35,17 @@ fn each_node_types_as_the_value_it_computes() {
     let s = typed();
     for (sql, want) in [
         // Literals. NULL is the blend's neutral I64; a wide literal a U64 register
-        // holds is U64.
+        // holds is U64; a fraction or an exponent a DECIMAL at its written scale
+        // while one holds it, else a DOUBLE.
         ("NULL", t(I64)),
-        ("1.5", t(F64)),
+        ("1.5", dec(1)),
+        ("1.50", dec(2)),
+        ("1.5e-3", dec(4)),
+        ("1e3", dec(0)),
+        ("-0.5", dec(1)),
+        ("0.1234567890123456789", t(F64)),
+        ("92233720368547758.08", t(F64)),
+        ("CAST(0.5 AS DOUBLE)", t(F64)),
         ("'x'", t(String)),
         ("DATE '2020-01-01'", t(Date)),
         ("18446744073709551615", t(U64)),
@@ -96,8 +104,8 @@ fn each_node_types_as_the_value_it_computes() {
         ("CAST(i AS SMALLINT)", t(I16)),
         ("CAST(i AS DECIMAL(10, 3))", dec(3)),
         // DECIMAL: `*` adds scales, `+`/`-`/`%` take the wider, `/` and a float
-        // operand lift to F64; a float literal beside a DECIMAL is the decimal it
-        // spells, unless no register holds it.
+        // operand lift to F64. A fractional literal is a DECIMAL operand, unless
+        // no DECIMAL holds it.
         ("p + q", dec(3)),
         ("p - i", dec(2)),
         ("p * q", dec(5)),
@@ -109,7 +117,10 @@ fn each_node_types_as_the_value_it_computes() {
         ("p > q", t(Bool)),
         ("p * 1.1", dec(3)),
         ("p + 1.255", dec(3)),
-        ("i * 1.1", t(F64)),
+        ("i * 1.1", dec(1)),
+        ("i + 1.25", dec(2)),
+        ("f * 1.1", t(F64)),
+        ("1 / 3.0", t(F64)),
         ("p * 0.1234567890123456789", t(F64)),
         ("ROUND(q, 1)", dec(1)),
         ("ROUND(q, 5)", dec(3)),
@@ -313,7 +324,8 @@ fn never_null_follows_the_kernels_that_make_a_null() {
         let mut nulls = 0;
         ev.for_each(&batch.view(), |cell| {
             nulls += matches!(cell, ScalarCell::Int(None) | ScalarCell::Str(None)) as usize;
-        });
+        })
+        .expect("a scalar with no source refuses nothing");
         assert_eq!(nulls, 0, "{sql} is proven never NULL");
     }
 }

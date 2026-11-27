@@ -8,9 +8,9 @@ use std::convert::Infallible;
 use crate::agg::{AggArg, AggFunc};
 use crate::ast_util::{CallSurface, PlainCall, classify_agg_call, col_ref_parts, peel_nested, single_part_ident};
 use crate::error::{GnitzSqlError, reject_if, unsupported_clause};
+use crate::expr_lower::fold_constant;
 use crate::ir::{
-    BExpr, BOOL, BinOp, BoundExpr, F64Bits, FloatUnaryOp, LeafTyping, NumFunc, NumLit, STR_FUNC_NAMES, StrArg, StrFunc,
-    TrimMode,
+    BExpr, BOOL, BinOp, BoundExpr, FloatUnaryOp, LeafTyping, NumFunc, NumLit, STR_FUNC_NAMES, StrArg, StrFunc, TrimMode,
 };
 use crate::literal::{decimal_of_number_text, invalid_literal, parse_bool, parse_temporal};
 use crate::rules::single_relation_col_idx;
@@ -91,7 +91,8 @@ pub(crate) fn unsupported_subquery(e: &Expr) -> GnitzSqlError {
 
 /// SQL literal → `BExpr`. Leaf-free (no `ColRef` produced), so it is generic
 /// over `R` without a `Clone` bound. An integer past `i64` binds to `LitWide`
-/// up to `u128::MAX`; a fraction, an exponent or a longer integer to `LitFloat`.
+/// up to `u128::MAX`; a fraction, an exponent or a longer integer to
+/// [`BExpr::fraction`]'s DECIMAL or DOUBLE literal.
 fn bind_literal<R>(v: &Value) -> Result<BExpr<R>, GnitzSqlError> {
     match v {
         Value::Null => Ok(BExpr::LitNull),
@@ -105,10 +106,7 @@ fn bind_literal<R>(v: &Value) -> Result<BExpr<R>, GnitzSqlError> {
                 return Ok(BExpr::LitWide(NumLit { mag, neg: false }));
             }
             n.parse::<f64>()
-                .map(|v| BExpr::LitFloat {
-                    v: F64Bits(v),
-                    dec: decimal_of_number_text(n),
-                })
+                .map(|v| BExpr::fraction(v, decimal_of_number_text(n)))
                 .map_err(|_| GnitzSqlError::rejected(format!("invalid number literal: {n}")))
         }
         Value::SingleQuotedString(s) => Ok(BExpr::LitStr(s.clone())),
@@ -188,7 +186,11 @@ fn bind_unary<R>(op: &UnaryOperator, inner: BExpr<R>) -> Result<BExpr<R>, GnitzS
         (UnaryOperator::Not, inner) => Ok(BExpr::Not(Box::new(inner))),
         (
             UnaryOperator::Plus,
-            inner @ (BExpr::LitInt(_) | BExpr::LitFloat { .. } | BExpr::LitWide(_) | BExpr::LitNull),
+            inner @ (BExpr::LitInt(_)
+            | BExpr::LitDec { .. }
+            | BExpr::LitFloat { .. }
+            | BExpr::LitWide(_)
+            | BExpr::LitNull),
         ) => Ok(inner),
         (o, _) => Err(GnitzSqlError::rejected(format!("unary operator {o} not supported"))),
     }
@@ -478,20 +480,40 @@ fn literal_expr_string(e: &Expr) -> Option<String> {
 
 /// The one decoder for a constant position: a literal, parenthesized, signed and
 /// cast as written, read by the binder's own literal rules, so a VALUES cell and
-/// a WHERE operand cannot disagree on one.
+/// a WHERE operand cannot disagree on one. A cast or sign the binder does not
+/// fold to a literal is evaluated by [`fold_constant`], as the same expression
+/// over a column would be.
 pub(crate) fn bind_constant(e: &Expr) -> Result<BExpr<Infallible>, GnitzSqlError> {
-    let not_constant = || GnitzSqlError::rejected(format!("expected a constant, got the expression: {e}"));
-    let lit = match peel_nested(e) {
-        Expr::Value(v) => bind_literal(&v.value)?,
-        Expr::TypedString(ts) => bind_typed_string(ts)?,
+    bind_constant_into(e, None)
+}
+
+/// [`bind_constant`] of a value assigned into column `into` (a VALUES cell): a
+/// cast or sign over a literal folds to the column's value, assigned as a
+/// computed value is.
+pub(crate) fn bind_constant_into(e: &Expr, into: Option<&ColumnDef>) -> Result<BExpr<Infallible>, GnitzSqlError> {
+    let tree = constant_tree(e, e)?;
+    if tree.is_literal() {
+        Ok(tree)
+    } else {
+        fold_constant(&tree, into)
+    }
+}
+
+/// The bound form of `e`, a constant expression inside `whole`: literals under
+/// signs and casts.
+fn constant_tree(e: &Expr, whole: &Expr) -> Result<BExpr<Infallible>, GnitzSqlError> {
+    match peel_nested(e) {
+        Expr::Value(v) => bind_literal(&v.value),
+        Expr::TypedString(ts) => bind_typed_string(ts),
         Expr::UnaryOp {
             op: op @ (UnaryOperator::Minus | UnaryOperator::Plus),
             expr,
-        } => bind_unary(op, bind_constant(expr)?)?,
-        Expr::Cast { expr, data_type, format: None, kind: _ } => bind_cast(bind_constant(expr)?, data_type)?,
-        _ => return Err(not_constant()),
-    };
-    lit.is_literal().then_some(lit).ok_or_else(not_constant)
+        } => bind_unary(op, constant_tree(expr, whole)?),
+        Expr::Cast { expr, data_type, format: None, kind: _ } => bind_cast(constant_tree(expr, whole)?, data_type),
+        _ => Err(GnitzSqlError::rejected(format!(
+            "expected a constant, got the expression: {whole}"
+        ))),
+    }
 }
 
 /// A string literal only, so `s LIKE NULL` is rejected where PostgreSQL

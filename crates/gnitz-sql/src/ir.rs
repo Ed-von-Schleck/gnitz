@@ -2,7 +2,8 @@ use std::convert::Infallible;
 
 use gnitz_expr::CalendarOp;
 use gnitz_wire::{
-    ColType, ColumnDef, FixedInt, FloatText, MAX_DECIMAL_SCALE, TypeCode, VALUE_TEXT_MAX, write_date, write_timestamp,
+    ColType, ColumnDef, FixedInt, FloatText, MAX_DECIMAL_SCALE, TypeCode, VALUE_TEXT_MAX, write_date, write_decimal,
+    write_timestamp,
 };
 
 /// Every SQL spelling of a [`StrFunc`] the binder matches, case-insensitively.
@@ -51,9 +52,20 @@ impl PartialEq for F64Bits {
 pub(crate) enum BExpr<R> {
     ColRef(R),
     LitInt(i64),
-    /// A fractional or exponent literal: the float it reads as, and the decimal
-    /// its text spells at its smallest exact scale — `None` past `i128` or
-    /// [`gnitz_wire::MAX_DECIMAL_TEXT_SCALE`] fractional digits. A DECIMAL consumer reads `dec`, never `v`.
+    /// A fractional or exponent literal that is a DECIMAL value, typed DECIMAL
+    /// at its written scale as PostgreSQL types it NUMERIC: `v · 10^-scale`,
+    /// `scale <= MAX_DECIMAL_SCALE`. [`BExpr::fraction`] decides which literal
+    /// is one; a DECIMAL constant folds to one too.
+    LitDec {
+        v: i64,
+        scale: u8,
+    },
+    /// A DOUBLE literal: a fractional or exponent literal that is no DECIMAL
+    /// value, or a constant folded to a float. `v` is the float it reads as,
+    /// `dec` the decimal its text spells at its written scale — `None` past
+    /// `i128` or [`gnitz_wire::MAX_DECIMAL_TEXT_SCALE`] fractional digits, and
+    /// for a folded float, which spells no decimal. A DECIMAL consumer reads
+    /// `dec`, never `v`.
     LitFloat {
         v: F64Bits,
         dec: Option<(i128, u8)>,
@@ -343,6 +355,11 @@ impl std::fmt::Display for NumLit {
     }
 }
 
+/// `10^s` for every DECIMAL scale `s`, each exact in f64.
+const POW10_F64: [f64; MAX_DECIMAL_SCALE as usize + 1] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18,
+];
+
 /// `unscaled · 10^-scale` as plain decimal text with exactly `scale` fractional
 /// digits. Unlike [`gnitz_wire::write_decimal`], it takes an `i128` and a scale
 /// past [`MAX_DECIMAL_SCALE`], as a literal's decimal may have.
@@ -589,18 +606,15 @@ pub(crate) fn check_decimal_scale(scale: u8) -> Result<(), crate::error::GnitzSq
 }
 
 /// The types of a node's operands as it combines them, and the type they
-/// blend to. Each operand's type is its own, except a float literal beside a
-/// DECIMAL operand, which is read as the exact decimal it spells — so
-/// `price * 1.1` stays exact over a DECIMAL column where it stays a float over
-/// a DOUBLE one. The blend is [`unify_blend_type`] over each, seeded with I64 —
-/// so a one-item list types as its own register image. `LitNull` types as that
-/// neutral I64, so a NULL item never drags a U64/float sibling down.
+/// blend to. Each operand's type is its own; the blend is [`unify_blend_type`]
+/// over each, seeded with I64 — so a one-item list types as its own register
+/// image. `LitNull` types as that neutral I64, so a NULL item never drags a
+/// U64/float sibling down.
 pub(crate) fn blended<'e, R: 'e>(
-    items: impl Iterator<Item = &'e BExpr<R>> + Clone,
+    items: impl Iterator<Item = &'e BExpr<R>>,
     t: &(impl LeafTyping<R> + ?Sized),
 ) -> (Vec<ColType>, ColType) {
-    let mut tys: Vec<ColType> = items.clone().map(|e| e.infer_ty(t)).collect();
-    adopt_decimal_literals(items, &mut tys);
+    let tys: Vec<ColType> = items.map(|e| e.infer_ty(t)).collect();
     let blend = tys.iter().copied().fold(ColType::of(TypeCode::I64), unify_blend_type);
     (tys, blend)
 }
@@ -613,13 +627,12 @@ pub(crate) fn case_results<'e, R>(
     branches.iter().map(|(_, r)| r).chain([else_])
 }
 
-/// [`blended`]'s operand types for a binary node's two operands. A NULL literal beside a
-/// string is a string NULL here, and one beside a BOOLEAN a BOOLEAN NULL: a
-/// blend needs no such rule, its neutral I64 yielding to either sibling, but a
-/// comparison takes two operands of one class.
+/// A binary node's two operand types. A NULL literal beside a string is a
+/// string NULL here, and one beside a BOOLEAN a BOOLEAN NULL: a blend needs no
+/// such rule, its neutral I64 yielding to either sibling, but a comparison
+/// takes two operands of one class.
 pub(crate) fn operand_ty_pair<R>(l: &BExpr<R>, r: &BExpr<R>, t: &(impl LeafTyping<R> + ?Sized)) -> (ColType, ColType) {
     let mut tys = [l.infer_ty(t), r.infer_ty(t)];
-    adopt_decimal_literals([l, r], &mut tys);
     let adopts = |t: ColType| t == STRING || t == BOOL;
     match (l, r) {
         (BExpr::LitNull, _) if adopts(tys[1]) => tys[0] = tys[1],
@@ -627,24 +640,6 @@ pub(crate) fn operand_ty_pair<R>(l: &BExpr<R>, r: &BExpr<R>, t: &(impl LeafTypin
         _ => {}
     }
     (tys[0], tys[1])
-}
-
-/// Re-read each float literal of `items` as the exact decimal it spells, where
-/// any operand is a DECIMAL and the literal is itself a DECIMAL value — a scale
-/// a register holds and an unscaled value in `i64`. A literal past that keeps
-/// its float type.
-fn adopt_decimal_literals<'e, R: 'e>(items: impl IntoIterator<Item = &'e BExpr<R>>, tys: &mut [ColType]) {
-    if !tys.iter().any(|t| t.is_decimal()) {
-        return;
-    }
-    for (e, ty) in items.into_iter().zip(tys) {
-        if let BExpr::LitFloat { dec: Some((v, s)), .. } = e
-            && *s <= MAX_DECIMAL_SCALE
-            && i64::try_from(*v).is_ok()
-        {
-            *ty = ColType::decimal(*s);
-        }
-    }
 }
 
 impl<R: Copy> BExpr<R> {
@@ -696,14 +691,31 @@ impl<R> BExpr<R> {
         }
     }
 
+    /// A fractional or exponent literal reading as the float `v` and spelling
+    /// the decimal `dec`: a [`BExpr::LitDec`] where `dec` is a DECIMAL value — a
+    /// scale a DECIMAL holds and an unscaled value in `i64` — else the DOUBLE
+    /// [`BExpr::LitFloat`].
+    pub(crate) fn fraction(v: f64, dec: Option<(i128, u8)>) -> Self {
+        match dec {
+            Some((u, scale))
+                if scale <= MAX_DECIMAL_SCALE
+                    && let Ok(v) = i64::try_from(u) =>
+            {
+                BExpr::LitDec { v, scale }
+            }
+            _ => BExpr::LitFloat { v: F64Bits(v), dec },
+        }
+    }
+
     /// The decimal a numeric literal spells, as `(unscaled, scale)` — an integer
-    /// at scale 0, a fractional literal at its smallest exact scale. The consumer
+    /// at scale 0, a fractional literal at its written scale. The consumer
     /// re-expresses it at a column's scale, exactly or by rounding as its own
     /// contract says.
     pub(crate) fn decimal_literal(&self) -> Option<(i128, u8)> {
         match self {
             BExpr::LitInt(v) => Some((i128::from(*v), 0)),
             BExpr::LitWide(n) => n.to_i128().map(|v| (v, 0)),
+            BExpr::LitDec { v, scale } => Some((i128::from(*v), *scale)),
             BExpr::LitFloat { dec, .. } => *dec,
             _ => None,
         }
@@ -715,6 +727,13 @@ impl<R> BExpr<R> {
         match self {
             BExpr::LitInt(v) | BExpr::LitTemporal { v, .. } => Some(*v as f64),
             BExpr::LitFloat { v, .. } => Some(v.0),
+            // Both operands exact up to 2^53, so the quotient rounds once; past
+            // that, parsed from its text, which rounds once where `v / 10^scale`
+            // would twice.
+            BExpr::LitDec { v, scale } if v.unsigned_abs() <= 1 << 53 => {
+                Some(*v as f64 / POW10_F64[usize::from(*scale)])
+            }
+            BExpr::LitDec { v, scale } => scaled_text(i128::from(*v), *scale).parse().ok(),
             BExpr::LitWide(n) if n.is_negative() => Some(-(n.mag as f64)),
             BExpr::LitWide(n) => Some(n.mag as f64),
             _ => None,
@@ -727,6 +746,7 @@ impl<R> BExpr<R> {
             self,
             BExpr::LitInt(_)
                 | BExpr::LitWide(_)
+                | BExpr::LitDec { .. }
                 | BExpr::LitFloat { .. }
                 | BExpr::LitStr(_)
                 | BExpr::LitTemporal { .. }
@@ -741,6 +761,7 @@ impl<R> BExpr<R> {
         let buf = &mut [0; VALUE_TEXT_MAX];
         match self {
             BExpr::LitInt(v) => v.to_string(),
+            BExpr::LitDec { v, scale } => write_decimal(*v, *scale, buf).to_string(),
             BExpr::LitFloat { dec: Some((u, scale)), .. } => scaled_text(*u, *scale),
             BExpr::LitFloat { v, dec: None } => FloatText(v.0).to_string(),
             BExpr::LitWide(n) => n.to_string(),
@@ -759,10 +780,12 @@ impl<R> BExpr<R> {
             BExpr::LitInt(v) => v
                 .checked_neg()
                 .map_or(BExpr::LitWide(NumLit { mag: 1 << 63, neg: false }), BExpr::LitInt),
-            BExpr::LitFloat { v, dec } => BExpr::LitFloat {
-                v: F64Bits(-v.0),
-                dec: dec.map(|(u, s)| (-u, s)),
-            },
+            // Typed again once negated: `-922337203685477.5808` is a DECIMAL
+            // value where its magnitude is not.
+            fraction @ (BExpr::LitDec { .. } | BExpr::LitFloat { .. }) => BExpr::fraction(
+                -fraction.float_literal().expect("a fraction reads as a float"),
+                fraction.decimal_literal().map(|(u, s)| (-u, s)),
+            ),
             // A negated wide literal that fits i64 is the LitInt it is.
             BExpr::LitWide(n) => {
                 let n = NumLit { mag: n.mag, neg: !n.neg };
@@ -786,6 +809,7 @@ impl<R> BExpr<R> {
             BExpr::ColRef(r) => t.decl(r).0,
             BExpr::LitWide(n) if n.to_u64().is_some() => ColType::of(TypeCode::U64),
             BExpr::LitInt(_) | BExpr::LitWide(_) | BExpr::LitNull => int,
+            BExpr::LitDec { scale, .. } => ColType::decimal(*scale),
             BExpr::LitFloat { .. } => ColType::of(TypeCode::F64),
             BExpr::LitStr(_) => STRING,
             BExpr::LitTemporal { tc, .. } => ColType::of(*tc),
@@ -872,6 +896,7 @@ impl<R> BExpr<R> {
         match self {
             BExpr::ColRef(r) => !t.decl(r).1,
             BExpr::LitInt(_)
+            | BExpr::LitDec { .. }
             | BExpr::LitFloat { .. }
             | BExpr::LitStr(_)
             | BExpr::LitWide(_)
@@ -932,6 +957,7 @@ impl<R> BExpr<R> {
                 want_null: *want_null,
             },
             BExpr::LitInt(v) => BExpr::LitInt(*v),
+            BExpr::LitDec { v, scale } => BExpr::LitDec { v: *v, scale: *scale },
             BExpr::LitFloat { v, dec } => BExpr::LitFloat { v: *v, dec: *dec },
             BExpr::LitStr(s) => BExpr::LitStr(s.clone()),
             BExpr::LitWide(n) => BExpr::LitWide(*n),
@@ -998,6 +1024,7 @@ impl<R> BExpr<R> {
         match self {
             BExpr::ColRef(_)
             | BExpr::LitInt(_)
+            | BExpr::LitDec { .. }
             | BExpr::LitFloat { .. }
             | BExpr::LitStr(_)
             | BExpr::LitWide(_)

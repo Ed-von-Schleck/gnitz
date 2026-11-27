@@ -6,13 +6,13 @@ use super::colwrite::{check_not_null, write_value_cell};
 use crate::ast_util::{col_ref_parts, expr_any, single_part_ident};
 use crate::bind::bind_single_table;
 use crate::error::GnitzSqlError;
-use crate::expr_lower::compile_scalar_evaluator;
-use crate::ir::{BoundExpr, RegClass};
+use crate::expr_lower::{compile_assignment, out_of_range};
+use crate::ir::BoundExpr;
 use crate::rules::require_column;
 
 use gnitz_core::{Schema, ZSetBatch};
 use gnitz_expr::ScalarEval;
-use gnitz_wire::{ColType, FixedInt, Heap, TypeCode, null_word_get};
+use gnitz_wire::{ColType, Heap, null_word_get};
 use gnitz_zset::repr::{StringDest, relocated_cell};
 use sqlparser::ast::{Assignment, AssignmentTarget, Expr};
 
@@ -35,8 +35,12 @@ enum SetRhs {
     Const { cell: Vec<u8>, spill: Vec<u8>, null: bool },
     /// Payload slot `src` of the scope's row, of exactly the target's column type.
     Copy { scope: Scope, src: usize },
-    /// A computed value.
-    Expr { scope: Scope, ev: Box<ScalarEval> },
+    /// A computed value of type `src`, assigned through its cast to the column.
+    Expr {
+        scope: Scope,
+        ev: Box<ScalarEval>,
+        src: ColType,
+    },
 }
 
 /// Which statement a SET list belongs to: what its error messages name, and
@@ -139,43 +143,8 @@ fn classify_set_rhs(expr: BoundExpr, scope: Scope, target: usize, schema: &Schem
     {
         return Ok(SetRhs::Copy { scope, src: slot });
     }
-    // An f64 register has no computed destination but a DECIMAL's cast: nothing
-    // downstream can tell its bit pattern from an integer's.
-    let (from, to) = (RegClass::of(src), RegClass::of(ty));
-    if from == RegClass::Float && !ty.is_decimal() {
-        return Err(GnitzSqlError::rejected(
-            "SET from a floating-point expression is not supported",
-        ));
-    }
-    // A string and a BOOLEAN are assigned only to a column of their own class,
-    // and a number to any column stored as an integer.
-    let admits = match (from, to) {
-        (RegClass::Str | RegClass::Bool, _) | (_, RegClass::Str | RegClass::Bool) => from == to,
-        _ => FixedInt::from_type_code(ty.tc).is_some(),
-    };
-    if !admits {
-        return Err(GnitzSqlError::rejected(format!(
-            "cannot assign a value of type {src} to column '{}' ({ty})",
-            col.name
-        )));
-    }
-    // A DECIMAL source into a non-DECIMAL target casts to I64, not the target, so
-    // a narrow target's range is checked per row rather than NULLed by the cast.
-    let cast_to = if ty.is_decimal() {
-        (src != ty).then_some(ty)
-    } else if src.is_decimal() {
-        Some(ColType::of(TypeCode::I64))
-    } else if src.tc.is_temporal() && ty.tc.is_temporal() && src.tc != ty.tc {
-        Some(ty)
-    } else {
-        None
-    };
-    let expr = match cast_to {
-        Some(to) => BoundExpr::Cast { expr: Box::new(expr), to },
-        None => expr,
-    };
-    let ev = compile_scalar_evaluator(&expr, schema)?;
-    Ok(SetRhs::Expr { scope, ev: Box::new(ev) })
+    let ev = compile_assignment(&expr, col, schema)?;
+    Ok(SetRhs::Expr { scope, ev: Box::new(ev), src })
 }
 
 /// `rows` with every assigned column rewritten and every row at weight +1. Every
@@ -235,12 +204,11 @@ pub(super) fn apply_set(
                     w.set_null_bits(pi, (0..w.rows()).map(|r| (r, null_word_get(b.get_null_word(r), *src))));
                 });
             }
-            SetRhs::Expr { scope, ev } => new.rewrite(|w| {
+            SetRhs::Expr { scope, ev, src } => new.rewrite(|w| {
                 w.col_mut(pi).fill(0);
                 w.set_null_bits(pi, (0..w.rows()).map(|r| (r, false)));
-                ev.write_slot(&scoped(*scope).view(), w, pi, def.ty.tc).map_err(|v| {
-                    GnitzSqlError::rejected(format!("column '{}': {} value out of range: {v}", def.name, def.ty))
-                })
+                ev.write_slot(&scoped(*scope).view(), w, pi, def.ty.tc)
+                    .map_err(|v| out_of_range(def, *src, v))
             })?,
         }
     }

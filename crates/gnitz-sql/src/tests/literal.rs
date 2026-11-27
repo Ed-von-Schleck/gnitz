@@ -120,11 +120,16 @@ fn an_assignment_stores_the_nearest_value_or_names_the_refusal() {
         (I64, "2.5", Ok(3)),
         (I8, "127.5", Err("TINYINT value out of range: 127.5")),
         (F64, "5", Ok(f64_bits(5.0))),
-        (F64, "-0.0", Ok(f64_bits(-0.0))),
+        // A DECIMAL has no negative zero, so `-0.0` is the 0 it spells; a
+        // float has one.
+        (F64, "-0.0", Ok(f64_bits(0.0))),
+        (F64, "-CAST(0.0 AS DOUBLE)", Ok(f64_bits(-0.0))),
+        (F64, "0.1", Ok(f64_bits(0.1))),
         (F64, "DATE '2020-01-02'", Ok(f64_bits(18263.0))),
         (F64, "-18446744073709551616", Ok(f64_bits(-18446744073709551616.0))),
         (F64, U128_MAX, Ok(f64_bits(340282366920938463463374607431768211455.0))),
-        (F32, "-0.0", Ok(f32_bits(-0.0))),
+        (F32, "-0.0", Ok(f32_bits(0.0))),
+        (F32, "-CAST(0.0 AS DOUBLE)", Ok(f32_bits(-0.0))),
         (F32, "3.4028234e38", Ok(f32_bits(f32::MAX))),
         // Through binary64: parsed straight to f32 this would be the float above 1.0.
         (F32, "1.00000005960464477539063", Ok(f32_bits(1.0))),
@@ -219,14 +224,17 @@ fn a_scale_gap_at_i128s_edge_still_places() {
 }
 
 /// A numeric literal's text is the decimal it spells, exponent applied, at its
-/// smallest exact scale — digits no float print could carry included.
+/// written scale — digits no float print could carry included.
 #[test]
 fn a_number_text_is_the_decimal_it_spells() {
     for (text, want) in [
-        ("1.10", Some((11, 1))),
-        ("1.0", Some((1, 0))),
-        ("0.0000000100", Some((1, 8))),
+        ("1.10", Some((110, 2))),
+        ("1.0", Some((10, 1))),
+        ("0.0000000100", Some((100, 10))),
         ("1.5e3", Some((1500, 0))),
+        ("1.50e1", Some((150, 1))),
+        ("1.5e-3", Some((15, 4))),
+        ("1e3", Some((1000, 0))),
         ("25e-1", Some((25, 1))),
         ("1234567890123456.78", Some((123456789012345678, 2))),
         ("0.1234567890123456789", Some((1234567890123456789, 19))),

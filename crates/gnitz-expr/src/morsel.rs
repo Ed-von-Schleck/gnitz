@@ -32,6 +32,25 @@ fn int_cast_bounds(fi: FixedInt) -> (i64, i64, u64) {
     (lo as i64, hi.min(i64::MAX as i128) as i64, hi as u64)
 }
 
+/// The half-open window `[lo, hi)` a whole-valued f64 must lie in to be a
+/// value of `fi`. Half-open at every width: a whole `t < 2^k` is exactly
+/// `t <= 2^k - 1`, and it avoids naming `2^63-1`/`2^64-1`, neither of which
+/// is representable in f64. Both bounds are powers of two, so they are exact.
+fn float_int_window(fi: FixedInt) -> (f64, f64) {
+    let (lo, hi) = fi.range();
+    (lo as f64, (hi + 1) as f64)
+}
+
+/// The float→integer cast: `x` rounded to the nearest integer, ties to even, as
+/// PostgreSQL's `rint` does, then range-checked in f64 against `window` (from
+/// [`float_int_window`]). NaN fails every comparison and so the check, as ±∞
+/// and an out-of-range value do. `unsigned` reads the value as a U64's bits.
+#[inline(always)]
+fn float_to_int(x: f64, (lo, hi): (f64, f64), unsigned: bool) -> Option<i64> {
+    let t = x.round_ties_even();
+    (t >= lo && t < hi).then_some(if unsigned { t as u64 as i64 } else { t as i64 })
+}
+
 pub(crate) const MORSEL: usize = 256;
 const _: () = assert!(MORSEL.is_multiple_of(64), "a morsel owns whole bitmap words");
 const NULL_WORDS_PER_REG: usize = MORSEL / 64;
@@ -238,23 +257,17 @@ impl MorselOut<'_> {
         }
     }
 
-    /// The first non-NULL value of integer register `reg` in this morsel outside
-    /// `fi`'s range, read as unsigned under `unsigned`; the bounds are the ones
-    /// `IntCast` tests.
-    pub(crate) fn first_outside(&self, reg: usize, fi: FixedInt, unsigned: bool) -> Option<i128> {
-        let (lo, hi, hi_u) = int_cast_bounds(fi);
-        let outside = |x: i64| if unsigned { x as u64 > hi_u } else { x < lo || x > hi };
-        let vals = self.reg_values(reg);
-        // A fold rather than `any`: with no early exit it vectorizes, and the
-        // usual morsel holds no value outside.
-        if !vals.iter().fold(false, |acc, &x| acc | outside(x)) {
-            return None;
-        }
-        let i = (0..self.m).find(|&i| outside(vals[i]) && !self.is_null(reg, i))?;
-        Some(if unsigned {
-            i128::from(vals[i] as u64)
-        } else {
-            i128::from(vals[i])
+    /// The first row of this morsel where register `reg` is NULL and register
+    /// `src` is not.
+    pub(crate) fn first_nulled(&self, reg: usize, src: usize) -> Option<usize> {
+        let words = self.m.div_ceil(64);
+        let (r, s) = (
+            &self.scratch.regs[reg].nulls[..words],
+            &self.scratch.regs[src].nulls[..words],
+        );
+        r.iter().zip(s).enumerate().find_map(|(w, (&r, &s))| {
+            let nulled = r & !s & low_bits_mask(self.m - w * 64);
+            (nulled != 0).then(|| w * 64 + nulled.trailing_zeros() as usize)
         })
     }
 
@@ -278,6 +291,7 @@ impl MorselOut<'_> {
             EmitStore::W2 => Self::narrow_cells(win, self.reg_values(e.reg), |v| (v as u16).to_le_bytes()),
             EmitStore::W1 => Self::narrow_cells(win, self.reg_values(e.reg), |v| (v as u8).to_le_bytes()),
             EmitStore::Truth => Self::narrow_cells(win, self.reg_values(e.reg), |v| [u8::from(v != 0)]),
+            EmitStore::F32 => Self::narrow_cells(win, self.reg_values(e.reg), |v| (decode_f64(v) as f32).to_le_bytes()),
         }
         self.write_null_rows(e.reg, win, w, nb, row0, e.slot);
     }
@@ -1421,26 +1435,15 @@ fn eval_morsel(morsel: &Morsel<'_>, scratch: &mut EvalScratch) {
                     k.lanes_or_null(dst, [a], |[x]| (x, (x as u64) > hi_u))
                 }
             }
-            // Truncate toward zero, then range-check in f64: NaN fails every
-            // comparison and so fails the check, as ±inf and out-of-range do. The
-            // window is half-open at every width: after `trunc` the value is
-            // integral, so `t < 2^k` is exactly `t <= 2^k - 1` — and it avoids
-            // naming `2^63-1`/`2^64-1`, neither of which is representable in f64.
-            // Both bounds are then powers of two, so the f64 conversion is exact.
             Logical(L::FloatToInt { a: Reg(a), fi }) => {
-                let (lo, hi) = fi.range();
-                let (flo, fhi) = (lo as f64, (hi + 1) as f64);
+                let window = float_int_window(fi);
                 if fi == FixedInt::U64 {
                     k.lanes_or_null(dst, [a], |[x]| {
-                        let t = decode_f64(x).trunc();
-                        let ok = t >= flo && t < fhi;
-                        (if ok { t as u64 as i64 } else { 0 }, !ok)
+                        float_to_int(decode_f64(x), window, true).map_or((0, true), |v| (v, false))
                     })
                 } else {
                     k.lanes_or_null(dst, [a], |[x]| {
-                        let t = decode_f64(x).trunc();
-                        let ok = t >= flo && t < fhi;
-                        (if ok { t as i64 } else { 0 }, !ok)
+                        float_to_int(decode_f64(x), window, false).map_or((0, true), |v| (v, false))
                     })
                 }
             }

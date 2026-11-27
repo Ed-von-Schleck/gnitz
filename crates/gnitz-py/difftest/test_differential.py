@@ -30,7 +30,7 @@ import gen as G
 from _serverproc import SWEEP_ENV, ServerProc
 from engines import EngineError, GnitzEngine, norm_row, run_script, runs
 from report import STATS, GnitzFinding, HarnessFinding, write_repro
-from sqlast import DOUBLE, INDEXABLE, Abstain, Relation, Write, output_columns, relations_of
+from sqlast import INDEXABLE, Abstain, Relation, Write, output_columns, relations_of
 
 MAX_TABLES = 3
 MAX_VIEWS = 8
@@ -377,8 +377,7 @@ class Differential(RuleBasedStateMachine):
         scope = [(None, c) for c in t.columns]
         g = G.Gen(data.draw, [])
         cols = [c for c in t.payload if data.draw(st.booleans())] or [t.payload[0]]
-        plain_doubles = self.reg.active("update-set-float-expression-refused")
-        sets = tuple((c.name, g.expr(scope, c.type, 0 if plain_doubles and c.type == DOUBLE else 1)) for c in cols)
+        sets = tuple((c.name, g.expr(scope, c.type, 1)) for c in cols)
         self.write(Write("update", t, set_=sets, where=g.maybe_where(scope)))
 
     @precondition(lambda self: self.of_kind("table"))
