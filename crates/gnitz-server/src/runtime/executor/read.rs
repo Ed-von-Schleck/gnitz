@@ -5,6 +5,7 @@ use super::{Access, Shared, cork_ack, cork_msg, cork_train, decode_fault, forwar
 use crate::runtime::frame::WireMsg;
 use crate::runtime::reactor::{Peer, TrainLease};
 use crate::runtime::sal::Read;
+use gnitz_store::read::OnEvalError;
 use gnitz_store::relation::RelationKind;
 use gnitz_wire::{ControlHeader, ReadSpec, WireFault, WireStatus};
 use gnitz_zset::repr::Batch;
@@ -77,7 +78,9 @@ pub(super) async fn handle_scan(shared: &Shared, peer: &mut Peer, body: &[u8]) -
         let (local, lsn) = match kind {
             RelationKind::SystemCatalog => {
                 let spec = ReadSpec::decode(scan.spec).map_err(decode_fault)?;
-                let rows = cat.registry.scan_spec(scan.target.tid, spec, scan.reply_layout, None)?;
+                let rows =
+                    cat.registry
+                        .scan_spec(scan.target.tid, spec, scan.reply_layout, None, OnEvalError::Refuse)?;
                 // Read off the master's own copy, under no SAL hold. The
                 // master applies every zone in the step that publishes it, so
                 // every zone at or below the SAL watermark is in this copy.

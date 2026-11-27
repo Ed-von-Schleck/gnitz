@@ -168,7 +168,7 @@ pub(crate) fn plan_read(query: &Query, cat: &dyn Catalog) -> Result<ReadPlan, Gn
             // global ground row. One row sorts to itself, so its order is dropped.
             let mut ground_row = ZSetBatch::with_capacity(&src, 1);
             ground_row.builder().begin_row(gnitz_wire::global_group_key(), 1);
-            let row = ClientMap::new(program, src, Arc::clone(&schema))?.apply(ground_row);
+            let row = ClientMap::new(program, src, Arc::clone(&schema))?.apply(ground_row)?;
             return Ok(ReadPlan {
                 cut: ResultCut::new(&schema, &[], slice)?,
                 schema,
@@ -267,7 +267,7 @@ pub(crate) async fn execute_select(client: &mut GnitzClient, plan: ReadPlan) -> 
             let partial = client
                 .scan_spec(&*read.desc, read.spec, finish.partial_schema())
                 .await?;
-            (finish.finish(partial.batch), partial.lsn)
+            (finish.finish(partial.batch)?, partial.lsn)
         }
     };
     Ok(SqlResult::Rows(ScanReply { batch: cut.apply(batch), lsn }))

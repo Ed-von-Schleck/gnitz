@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use gnitz_core::{Schema, ZSetBatch};
-use gnitz_expr::LogicalProgram;
+use gnitz_expr::{LogicalProgram, OnEvalError};
 use gnitz_zset::algebra::MapPlan;
 
 use crate::error::GnitzSqlError;
@@ -33,8 +33,9 @@ impl ClientMap {
             src.layout().same_key_types(out_schema.layout()),
             "a client map keeps its source's key"
         );
+        // Run for the client that asked, which an evaluation error is refused to.
         let plan = program
-            .map(|p| MapPlan::inheriting(p, src.layout(), *out_schema.layout()))
+            .map(|p| MapPlan::inheriting(p, src.layout(), *out_schema.layout(), OnEvalError::Refuse))
             .transpose()?;
         // Each copy keeps its source's width: only a set operation's common type widens a
         // column, and an ad-hoc read has none.
@@ -50,11 +51,29 @@ impl ClientMap {
         &self.src
     }
 
-    /// The map over every row of `src`, each row keeping its PK and weight.
-    pub(crate) fn apply(&mut self, src: ZSetBatch) -> ZSetBatch {
-        match &mut self.plan {
-            None => src.with_schema(Arc::clone(&self.out_schema)),
-            Some(plan) => ZSetBatch::of(&self.out_schema, plan.evaluate_map_batch(&src.view())),
+    /// The map over every row of `src`, each row keeping its PK and weight;
+    /// refused where an evaluation error reaches a computed value.
+    pub(crate) fn apply(&mut self, src: ZSetBatch) -> Result<ZSetBatch, GnitzSqlError> {
+        Ok(match self.compute(&src)? {
+            Some(out) => out,
+            None => self.passthrough(src),
+        })
+    }
+
+    /// [`Self::apply`] of a map [`Self::compute`] answered `None` for: `src`'s
+    /// own regions under the output schema.
+    pub(crate) fn passthrough(&self, src: ZSetBatch) -> ZSetBatch {
+        src.with_schema(Arc::clone(&self.out_schema))
+    }
+
+    /// [`Self::apply`] where the map computes its output, read off `src` in place;
+    /// `None` where it ships no program, the output being `src`'s own regions.
+    pub(crate) fn compute(&mut self, src: &ZSetBatch) -> Result<Option<ZSetBatch>, GnitzSqlError> {
+        let Some(plan) = &mut self.plan else { return Ok(None) };
+        let out = plan.evaluate_map_batch(&src.view());
+        match plan.failure() {
+            Some(e) => Err(e.into()),
+            None => Ok(Some(ZSetBatch::of(&self.out_schema, out))),
         }
     }
 }

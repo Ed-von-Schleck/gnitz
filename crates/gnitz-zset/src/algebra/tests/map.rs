@@ -17,7 +17,12 @@ pub(super) fn make_schema(payload: &[TypeCode]) -> SchemaDescriptor {
 
 /// A computed map of `program` over `in_schema` into the payload slots `out_cols`.
 pub(super) fn compute(in_schema: &SchemaDescriptor, program: LogicalProgram, out_cols: &[(TypeCode, bool)]) -> MapPlan {
-    MapPlan::from_compute_map(in_schema, &program.to_map(out_cols.to_vec())).unwrap()
+    MapPlan::from_compute_map(
+        in_schema,
+        &program.to_map(out_cols.to_vec()),
+        gnitz_expr::OnEvalError::Null,
+    )
+    .unwrap()
 }
 
 /// A copy of `in_schema`'s columns `cols`, each slot at its source column's
@@ -526,7 +531,7 @@ fn a_map_is_an_identity_only_as_an_in_order_copy_under_the_inherited_pk() {
     use TypeCode::{I32, I64, U32, U64, U128};
     let copy = LogicalProgram::copy_cols;
     let inherit = |p: LogicalProgram, a: &SchemaDescriptor, b: &SchemaDescriptor| {
-        MapPlan::inheriting(p, a, *b).expect("the map resolves")
+        MapPlan::inheriting(p, a, *b, gnitz_expr::OnEvalError::Null).expect("the map resolves")
     };
     let hash_row = |s: &SchemaDescriptor, tc: TypeCode| {
         MapPlan::from_wire(s, &MapKind::HashRow { cols: vec![(1, tc)] }).expect("a well-formed hash-row map")

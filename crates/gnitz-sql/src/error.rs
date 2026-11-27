@@ -72,6 +72,13 @@ impl From<gnitz_expr::ExprValidateErr> for GnitzSqlError {
     }
 }
 
+/// A row's evaluation error, refused as the server refuses one.
+impl From<gnitz_expr::EvalError> for GnitzSqlError {
+    fn from(e: gnitz_expr::EvalError) -> Self {
+        GnitzSqlError::Client(e.into())
+    }
+}
+
 /// The rejection for a clause a statement does not honor: "{context}: {clause} is not supported".
 pub(crate) fn unsupported_clause(context: &str, clause: &str) -> GnitzSqlError {
     GnitzSqlError::rejected(format!("{context}: {clause} is not supported"))

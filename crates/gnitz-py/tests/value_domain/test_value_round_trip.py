@@ -256,7 +256,6 @@ _CAST_CELLS = [
     ("BIGINT", "CAST(2.5 AS DOUBLE)", 2),
     ("BIGINT", "CAST(-2.5 AS DOUBLE)", -2),
     ("SMALLINT", "CAST(CAST('2.5' AS DECIMAL(10, 1)) AS INT)", 3),
-    ("TINYINT", "TRY_CAST(300 AS TINYINT)", None),
     ("BIGINT UNSIGNED", "CAST('18446744073709551615' AS BIGINT UNSIGNED)", U64_MAX),
     ("DOUBLE", "CAST('2.5' AS DOUBLE)", 2.5),
     ("DOUBLE", "CAST(CAST('0.25' AS DECIMAL(4, 2)) AS DOUBLE)", 0.25),
@@ -283,3 +282,9 @@ def test_a_cast_of_a_constant_is_a_values_cell(client):
     assert bag(scanned(client, "t")) == bag(scanned(client, "v")) == want
     got = scanned(client, "t")[0]
     assert [type(x) for x in list(got)[1:]] == [type(v) for _, _, v in _CAST_CELLS]
+    # A cast with no value of its target refuses the row, as PostgreSQL does;
+    # TRY_CAST is CAST.
+    for cast in ("CAST", "TRY_CAST"):
+        with pytest.raises(gnitz.GnitzRefusedError, match="out of range"):
+            client.execute_sql(f"INSERT INTO t (pk, c0) VALUES (2, {cast}(300 AS TINYINT))")
+    assert bag(scanned(client, "t")) == want

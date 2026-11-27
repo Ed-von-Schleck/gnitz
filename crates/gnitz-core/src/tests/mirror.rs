@@ -129,7 +129,7 @@ impl MirrorStore for StubStore {
         _tid: u64,
         _spec: gnitz_wire::ReadSpec,
         reply_schema: &Arc<Schema>,
-    ) -> Result<ZSetBatch, String> {
+    ) -> Result<ZSetBatch, gnitz_wire::WireFault> {
         Ok(ZSetBatch::new(reply_schema))
     }
 

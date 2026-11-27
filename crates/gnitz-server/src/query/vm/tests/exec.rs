@@ -219,7 +219,7 @@ fn a_union_sums_its_operands_in_every_epoch() {
     let mut p = ProgramBuilder::default();
     let a = p.seed(schema);
     let filter = cmp_all(&[(gnitz_expr::CmpOp::Gt, 1, 15)])
-        .resolve_filter(&schema)
+        .resolve_filter(&schema, gnitz_expr::OnEvalError::Null)
         .unwrap();
     let b = p.push(a, schema, Op::Filter(Box::new(filter)));
     let out = p.push(a, schema, Op::Union { in_b: b });

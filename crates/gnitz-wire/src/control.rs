@@ -701,6 +701,10 @@ wire_enum! {
         /// answers a RESOLVE with. Nothing was read or written, so the request
         /// is retryable once it is built again from a fresh RESOLVE.
         StaleCatalog = 8,
+        /// A value the request computes has none: an evaluation error, such as
+        /// a division by zero or an integer out of range. Nothing was written.
+        /// The text is the error's alone, whichever worker raised it.
+        DataError = 9,
     }
 }
 
@@ -723,11 +727,15 @@ impl<S: Into<String>> From<S> for WireFault {
 }
 
 impl WireFault {
-    /// Prefix the text with what the caller was doing; the status is kept.
+    /// Prefix the text with what the caller was doing; the status is kept. A
+    /// [`WireStatus::DataError`]'s text is the error's alone, so it is kept too.
     pub fn in_context(self, what: impl std::fmt::Display) -> Self {
-        WireFault {
-            text: format!("{what}: {}", self.text),
-            status: self.status,
+        match self.status {
+            WireStatus::DataError => self,
+            status => WireFault {
+                text: format!("{what}: {}", self.text),
+                status,
+            },
         }
     }
 }

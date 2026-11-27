@@ -6,6 +6,7 @@ use std::rc::Rc;
 use crate::schema::{DerivedSchema, SchemaColumn, SchemaDescriptor};
 
 use super::agg::Agg;
+use super::agg::check_narrow_sums;
 use crate::algebra::group_key::GroupOutKey;
 use gnitz_wire::AggDescriptor;
 
@@ -58,10 +59,11 @@ pub fn resolve_aggs(
     let output_schema = prefix.finish().map_err(|e| format!("aggregate output {e}"))?;
     // The aggregates are the trailing output columns.
     let cbase = output_schema.num_columns() - aggs.len();
-    let aggs = aggs
+    let aggs: Vec<Agg> = aggs
         .iter()
         .zip(cbase..)
         .map(|(d, c)| Agg::new(d.agg_op, input.locate(d.col_idx as usize), output_schema.locate(c)))
         .collect();
-    Ok((output_schema, aggs))
+    check_narrow_sums(&aggs)?;
+    Ok((output_schema, aggs.into()))
 }

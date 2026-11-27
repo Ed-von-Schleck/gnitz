@@ -1,4 +1,5 @@
 use super::*;
+use crate::read::OnEvalError;
 use crate::relation::{RelationKind, RelationSpec, StoreConfig};
 use crate::test_support::{
     RelationFixture, TID, batch_rows, between, chunked, col_range, cut, img, make_batch, make_schema_u64_i64, map_of,
@@ -38,12 +39,13 @@ fn view_with(
 /// `spec` over `TID`, replying in the layout its sink produces.
 fn run(r: &RelationRegistry, spec: ReadSpec) -> Result<Rc<Batch>, String> {
     let layout = layout_of(&r.relation(TID).unwrap().schema(), &spec.sink);
-    r.scan_spec(TID, spec, layout, None)
+    r.scan_spec(TID, spec, layout, None, OnEvalError::Refuse)
+        .map_err(|f| f.text)
 }
 
 /// The layout `sink` replies in over `schema`.
 pub(super) fn layout_of(schema: &SchemaDescriptor, sink: &ReadSink) -> u64 {
-    SinkPlan::from_wire(schema, sink, usize::MAX)
+    SinkPlan::from_wire(schema, sink, usize::MAX, gnitz_expr::OnEvalError::Null)
         .unwrap()
         .output_schema()
         .layout_digest()
@@ -249,10 +251,10 @@ fn a_malformed_request_is_refused() {
         (fold.clone(), layout_of(&schema, &fold.sink) ^ 1, other_layout),
     ];
     for (spec, layout, why) in cases {
-        let Err(err) = r.scan_spec(TID, spec.clone(), layout, None) else {
+        let Err(err) = r.scan_spec(TID, spec.clone(), layout, None, OnEvalError::Refuse) else {
             panic!("{spec:?} must be refused");
         };
-        assert!(err.contains(why), "{spec:?}: {err}");
+        assert!(err.text.contains(why), "{spec:?}: {err}");
     }
 }
 
@@ -409,7 +411,13 @@ fn every_read_over_a_skeleton_store_answers_the_ingested_rows() {
         (pk_set(&[1, 4, 102]), vec![1, 4, 102]),
     ];
     for (bound, ids) in reads {
-        let got = r.scan_spec(TID, ReadSpec::all_rows(bound.clone()), layout, Some(&mut |k| h.call(k)));
+        let got = r.scan_spec(
+            TID,
+            ReadSpec::all_rows(bound.clone()),
+            layout,
+            Some(&mut |k| h.call(k)),
+            OnEvalError::Refuse,
+        );
         assert_eq!(batch_rows(&got.unwrap()), ingested(ids), "{bound:?}");
     }
 
@@ -417,13 +425,17 @@ fn every_read_over_a_skeleton_store_answers_the_ingested_rows() {
         predicate: between(1, 0, 5),
         ..rows_spec(None, None)
     };
-    let got = r.scan_spec(TID, filtered, layout, Some(&mut |k| h.call(k))).unwrap();
+    let got = r
+        .scan_spec(TID, filtered, layout, Some(&mut |k| h.call(k)), OnEvalError::Refuse)
+        .unwrap();
     let want: Vec<_> = ingested(0..5).into_iter().filter(|&(_, _, val)| val < 5).collect();
     assert_eq!(batch_rows(&got), want, "a predicate over hydrated and live rows");
 
     h.calls.clear();
     let range = ReadSpec::all_rows(col_range(0, 0, 104));
-    let got = r.scan_spec(TID, range, layout, Some(&mut |k| h.call(k))).unwrap();
+    let got = r
+        .scan_spec(TID, range, layout, Some(&mut |k| h.call(k)), OnEvalError::Refuse)
+        .unwrap();
     assert_eq!(batch_rows(&got), ingested(0..105));
     assert_eq!(h.calls, [vec![0, 1], vec![2, 3], vec![4]], "one hydration per chunk");
 
@@ -438,7 +450,9 @@ fn every_read_over_a_skeleton_store_answers_the_ingested_rows() {
         bound: pk_set(&[2]),
         ..rows_spec(None, cut(1, vec![]))
     };
-    let got = r.scan_spec(TID, first, layout, Some(&mut |k| h.call(k))).unwrap();
+    let got = r
+        .scan_spec(TID, first, layout, Some(&mut |k| h.call(k)), OnEvalError::Refuse)
+        .unwrap();
     assert_eq!(batch_rows(&got), [(2, 1, 2)]);
 }
 
@@ -476,4 +490,42 @@ fn drain_ramp_doubles_onto_the_chunk_grid() {
         drain_ramp(chunk, chunk).take(4).all(|rows| rows == chunk),
         "an unwindowed drain stays flat"
     );
+}
+
+/// A predicate raising an evaluation error refuses a read over a row the store
+/// holds, and nothing over a row whose weights cancel across its runs: here an
+/// in-memory retraction of a row spilled to a shard.
+#[test]
+fn an_evaluation_error_refuses_only_a_held_row() {
+    use gnitz_expr::{CmpOp, IntArithOp, LogicalInstr as L, Reg, Sink};
+    let schema = make_schema_u64_i64();
+    // 100 / val > 0
+    let predicate = LogicalProgram::new(
+        vec![
+            L::LoadConst { val: 100, unsigned: false },
+            L::LoadCol { col: 1 },
+            L::IntArith {
+                op: IntArithOp::Div,
+                a: Reg(0),
+                b: Reg(1),
+            },
+            L::LoadConst { val: 0, unsigned: false },
+            L::Cmp { op: CmpOp::Gt, a: Reg(2), b: Reg(3) },
+        ],
+        vec![Sink::Reg(Reg(4))],
+        vec![],
+    )
+    .unwrap()
+    .to_blob_bytes();
+    let read = || ReadSpec {
+        predicate: predicate.clone(),
+        ..rows_spec(None, None)
+    };
+    let rows: Vec<_> = (0..64).map(|id| (id, 1, if id == 2 { 0 } else { 5 })).collect();
+    let held = || make_batch(&schema, &rows);
+    let r = view_with(spilling(), schema, [held()]);
+    assert_eq!(run(&r, read()).err().as_deref(), Some("division by zero"));
+    let r = view_with(spilling(), schema, [held(), make_batch(&schema, &[(2, -1, 0)])]);
+    let want: Vec<_> = rows.iter().copied().filter(|&(id, ..)| id != 2).collect();
+    assert_eq!(batch_rows(&run(&r, read()).unwrap()), want);
 }

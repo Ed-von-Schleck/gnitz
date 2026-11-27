@@ -315,14 +315,16 @@ def test_a_plain_aggregate_beside_a_distinct_one_folds_per_distinct_value(client
     value, and the reduce above counts those values and folds the partials. A
     NULL group key is one group at both levels, a NULL `x` one partial the
     DISTINCT aggregate skips, and the ungrouped form over no rows is the one row
-    of zero counts."""
+    of zero counts. Grouped by the key, each `(group cols, x)` is one row
+    already, and the two SUMs share one reduce."""
     client.execute_sql(
         "CREATE TABLE ev (pk BIGINT NOT NULL PRIMARY KEY, k BIGINT, u BIGINT, f DOUBLE); "
         "CREATE VIEW mixed AS SELECT k, COUNT(DISTINCT u) AS d, COUNT(*) AS c, COUNT(u) AS cu, "
         "SUM(u) AS su, SUM(DISTINCT u) AS sd, MIN(u) AS lo, MAX(f) AS hf FROM ev GROUP BY k; "
         "CREATE VIEW overall AS SELECT COUNT(DISTINCT u) AS d, COUNT(*) AS c, SUM(u) AS su FROM ev; "
         "CREATE VIEW in_having AS SELECT k, COUNT(DISTINCT u) AS d FROM ev GROUP BY k "
-        "HAVING SUM(u) > 10")
+        "HAVING SUM(u) > 10; "
+        "CREATE VIEW keyed AS SELECT pk, SUM(DISTINCT u) AS sd, SUM(u) AS su FROM ev GROUP BY pk")
     assert bag(scanned(client, "overall"), "d", "c", "su") == {(0, 0, None): 1}
 
     rows = {}
@@ -346,6 +348,8 @@ def test_a_plain_aggregate_beside_a_distinct_one_folds_per_distinct_value(client
         us = [r[1] for r in rows.values() if r[1] is not None]
         assert bag(scanned(client, "overall"), "d", "c", "su") == {
             (len(set(us)), len(rows), sum(us) if us else None): 1}, sql
+        assert bag(scanned(client, "keyed"), "pk", "sd", "su") == {
+            (pk, r[1], r[1]): 1 for pk, r in rows.items()}, sql
         assert bag(scanned(client, "in_having"), "k", "d") == {
             (k, len({r[1] for r in rs} - {None})): 1 for k, rs in by_k.items()
             if sum(r[1] for r in rs if r[1] is not None) > 10}, sql

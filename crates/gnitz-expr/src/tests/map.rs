@@ -92,7 +92,11 @@ fn each_map_sink_is_held_to_its_output_slot() {
     }
     for (input, prog, output, want) in cases {
         let label = format!("{:?} into {output:?}: {:?}", prog.instrs(), prog.sinks());
-        let got = prog.resolve_map(&schema_pk(&input, true), &schema_pk(&output, true));
+        let got = prog.resolve_map(
+            &schema_pk(&input, true),
+            &schema_pk(&output, true),
+            crate::OnEvalError::Null,
+        );
         assert_eq!(got.map(drop), want, "{label}");
     }
 }

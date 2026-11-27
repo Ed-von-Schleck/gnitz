@@ -237,7 +237,7 @@ fn explain_names_every_decision() {
                 "read table t",
                 "access: full scan",
                 "predicate: none",
-                "fold: group by (v): SUM(w), COUNT(*)",
+                "fold: group by (v): WIDE_SUM(w), SUM(w), COUNT(*)",
                 "order/limit: none",
             ],
         ),
@@ -1088,7 +1088,7 @@ fn a_grouped_guard_refuses_a_read_as_it_does_a_view() {
         ),
         (
             "SELECT g FROM t GROUP BY g HAVING SUM(g)",
-            "column \"_agg\" is BIGINT; a condition must be BOOLEAN",
+            "is BIGINT; a condition must be BOOLEAN",
         ),
         (
             "SELECT g FROM t GROUP BY g HAVING -(SUM(g) * 0.0)",

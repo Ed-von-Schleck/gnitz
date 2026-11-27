@@ -48,8 +48,16 @@ fn adhoc_fold_bench() {
         SchemaColumn::new(TypeCode::F64, false),
     ]);
     let agg = |col_idx: u32, agg_op: AggFunc| AggDescriptor { col_idx, agg_op };
-    let agg_sets: [(&str, Vec<AggDescriptor>); 10] = [
+    let agg_sets: [(&str, Vec<AggDescriptor>); 13] = [
         ("count", vec![AggDescriptor::COUNT_STAR]),
+        // A 64-bit sum whole, wide, and wide and narrowed, as the planner
+        // emits a SUM.
+        ("sum i64", vec![agg(2, AggFunc::Sum)]),
+        ("sum i64 wide", vec![agg(2, AggFunc::WideSum)]),
+        (
+            "sum i64 exact",
+            vec![agg(2, AggFunc::WideSum), agg(2, AggFunc::NarrowSum)],
+        ),
         ("sum i32n", vec![agg(3, AggFunc::Sum)]),
         ("sum f64", vec![agg(4, AggFunc::Sum)]),
         ("cnn i32n", vec![agg(3, AggFunc::CountNonNull)]),

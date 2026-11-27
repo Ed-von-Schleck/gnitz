@@ -184,6 +184,7 @@ fn unify_blend_type_rule() {
 fn never_null_follows_the_kernels_that_make_a_null() {
     // Each operand type as its NOT NULL and its nullable column.
     const INT: (&str, &str) = ("n", "c");
+    const INT32: (&str, &str) = ("i", "ni");
     const STR: (&str, &str) = ("s", "ns");
     const BOOL: (&str, &str) = ("b", "nb");
     const DATE: (&str, &str) = ("d", "nd");
@@ -203,16 +204,26 @@ fn never_null_follows_the_kernels_that_make_a_null() {
             col("b", Bool),
             ncol("nb", Bool),
             ncol("nd", Date),
+            col("i", I32),
+            ncol("ni", I32),
         ],
         &[0],
     );
     let never_null = |sql: &str| bind_sql(sql, &s).never_null(s.columns());
     let mut proven = Vec::new();
     for (shape, over_not_null, (x, nx)) in [
-        ("{x} + 1", true, INT),
+        // A result outside the 64-bit register is NULL: a sum over two 32-bit
+        // values never is, one over a 64-bit value can be.
+        ("{x} + 1", true, INT32),
+        ("{x} * {x} - {x}", true, INT32),
+        ("{x} + 1", false, INT),
         ("POWER({x}, 2)", true, INT),
         ("NOT {x}", true, BOOL),
-        ("ABS({x})", true, INT),
+        ("ABS({x})", true, INT32),
+        ("ABS({x})", false, INT),
+        ("-{x}", false, INT),
+        ("{x} / -1", true, INT32),
+        ("{x} / -1", false, INT),
         ("{x} LIKE 'a%'", true, STR),
         ("TRIM({x})", true, STR),
         ("UPPER({x})", true, STR),
@@ -273,11 +284,13 @@ fn never_null_follows_the_kernels_that_make_a_null() {
         // GREATEST skips the DATE it NULLed, so another argument must hold.
         ("GREATEST(d, ts)", true),
         ("GREATEST(d, nts)", false),
-        // A DECIMAL is an `i64`, so an unsigned operand brought to one is range-cast.
-        ("p + n", true),
+        // A DECIMAL is an `i64`, so an unsigned operand brought to one is
+        // range-cast, and an integer one is scaled up, which can leave `i64`;
+        // a comparison brings neither to the other's scale.
+        ("p + n", false),
         ("p = n", true),
         ("p + pk", false),
-        ("p = pk", false),
+        ("p = pk", true),
         ("pk IN (p, p)", false),
         ("CASE WHEN n = 1 THEN p ELSE pk END", false),
         ("GREATEST(p, pk)", true),
@@ -290,6 +303,7 @@ fn never_null_follows_the_kernels_that_make_a_null() {
     // Each NOT NULL column cycles through its edges, each nullable one is NULL on
     // every other row.
     let i64s = [0, 1, -1, i128::from(i64::MIN), i128::from(i64::MAX)];
+    let i32s = [0, 1, -1, i128::from(i32::MIN), i128::from(i32::MAX)];
     let days = [0, i128::from(i32::MIN), i128::from(i32::MAX)];
     let strs = ["", "a", " é "];
     let rows: Vec<Vec<Cell>> = (0..30)
@@ -315,6 +329,8 @@ fn never_null_follows_the_kernels_that_make_a_null() {
                 bit,
                 maybe(bit),
                 maybe(day),
+                Int(i32s[r % 5]),
+                maybe(Int(i32s[r % 5])),
             ]
         })
         .collect();

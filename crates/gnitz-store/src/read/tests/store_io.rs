@@ -1,4 +1,5 @@
 use super::*;
+use crate::read::OnEvalError;
 use crate::relation::{IndexClaim, Landing, PkRule, RelationKind};
 use crate::test_support::{
     RelationFixture, TID, assert_skips_as_zeroes, batch_rows, col_range, img, leading_pk_fixture, make_batch,
@@ -361,7 +362,13 @@ fn a_composite_range_reads_exactly_the_rows_its_bounds_admit() {
                 true => walked += usize::from(!admitted.is_empty()),
                 false => scanned += 1,
             }
-            let got = r.scan_spec(TID, ReadSpec::all_rows(bound), schema.layout_digest(), None);
+            let got = r.scan_spec(
+                TID,
+                ReadSpec::all_rows(bound),
+                schema.layout_digest(),
+                None,
+                OnEvalError::Refuse,
+            );
             assert_eq!(
                 zset_of(&got.unwrap(), &schema),
                 zset_of(&batch(&admitted), &schema),
@@ -561,8 +568,10 @@ fn a_read_the_relation_cannot_answer_is_refused() {
                     ReadSpec::all_rows(ReadBound::None),
                     make_schema_u64_i64().layout_digest(),
                     None,
+                    OnEvalError::Refuse,
                 )
-                .map(drop),
+                .map(drop)
+                .map_err(|f| f.text),
             "holds no rows and cannot be read",
         ),
     ];

@@ -63,6 +63,7 @@ exceptions! {
     GnitzNotFoundError(GnitzRefusedError): "The named relation or schema does not exist.";
     GnitzIntegrityError(GnitzRefusedError):
         "The write would break a primary key, unique index or foreign key; nothing was written.";
+    GnitzDataError(GnitzRefusedError): "A value the request computes has none, such as a division by zero; nothing was written.";
 }
 
 /// Wrap any `Display` error as a plain `GnitzError`.
@@ -82,6 +83,7 @@ pub(crate) fn client_err(e: ClientError) -> PyErr {
             WireStatus::SalFull => GnitzSalFullError::new_err(f.text),
             WireStatus::NotFound => GnitzNotFoundError::new_err(f.text),
             WireStatus::IntegrityViolation => GnitzIntegrityError::new_err(f.text),
+            WireStatus::DataError => GnitzDataError::new_err(f.text),
             WireStatus::Ok | WireStatus::Error => GnitzRefusedError::new_err(f.text),
         },
         ClientError::Protocol(_) | ClientError::ConnectionLost(_) | ClientError::Closed => {

@@ -22,13 +22,25 @@ fn a_program_whose_sinks_do_not_fit_its_role_is_refused() {
     let refused = Some(ExprValidateErr::OutputRoleMismatch);
     for sinks in [vec![], vec![Sink::Reg(Reg(0)); 3], vec![Sink::Col(1)]] {
         let p = prog(sinks.clone());
-        assert_eq!(p.resolve_scalar(&schema).err(), refused, "scalar over {sinks:?}");
-        assert_eq!(p.resolve_filter(&schema).err(), refused, "filter over {sinks:?}");
+        assert_eq!(
+            p.resolve_scalar(&schema, crate::OnEvalError::Null).err(),
+            refused,
+            "scalar over {sinks:?}"
+        );
+        assert_eq!(
+            p.resolve_filter(&schema, crate::OnEvalError::Null).err(),
+            refused,
+            "filter over {sinks:?}"
+        );
     }
     let pair = prog(vec![Sink::Reg(Reg(0)); 2]);
-    assert!(pair.resolve_scalar(&schema).is_ok());
-    assert_eq!(pair.resolve_filter(&schema).err(), refused);
-    assert!(LogicalProgram::copy_cols(&[1]).resolve_map(&schema, &schema).is_ok());
+    assert!(pair.resolve_scalar(&schema, crate::OnEvalError::Null).is_ok());
+    assert_eq!(pair.resolve_filter(&schema, crate::OnEvalError::Null).err(), refused);
+    assert!(
+        LogicalProgram::copy_cols(&[1])
+            .resolve_map(&schema, &schema, crate::OnEvalError::Null)
+            .is_ok()
+    );
 }
 
 /// A program resolves no register that tracks NULLs exactly when nothing in it
@@ -74,10 +86,17 @@ fn no_register_tracks_nulls_exactly_when_nothing_can_produce_one() {
             vec![col, k(1), L::LoadNull, select],
             false,
         ),
+        // `ABS(i64::MIN)` has no value; a sign always has one.
         (
             "ABS",
             ints(false),
             vec![col, L::IntUnary { op: IntUnaryOp::Abs, a: Reg(0) }],
+            false,
+        ),
+        (
+            "SIGN",
+            ints(false),
+            vec![col, L::IntUnary { op: IntUnaryOp::Sign, a: Reg(0) }],
             true,
         ),
         (
@@ -191,18 +210,18 @@ fn null_regs_holds_exactly_the_registers_that_can_be_null() {
     use LogicalInstr as L;
     let ints = schema_pk_ints(2, true);
     let (col, not_null_col) = (L::LoadCol { col: 1 }, L::LoadCol { col: 0 });
-    let neg = |a| L::IntUnary { op: IntUnaryOp::Neg, a: Reg(a) };
-    let cases: Vec<(&str, Vec<LogicalInstr>, u64)> = vec![
-        ("a nullable operand", vec![col, neg(0)], 0b11),
-        ("a NOT NULL operand", vec![not_null_col, neg(0), col], 0b100),
+    let sign = |a| L::IntUnary { op: IntUnaryOp::Sign, a: Reg(a) };
+    let cases: Vec<(&str, Vec<LogicalInstr>, u128)> = vec![
+        ("a nullable operand", vec![col, sign(0)], 0b11),
+        ("a NOT NULL operand", vec![not_null_col, sign(0), col], 0b100),
         (
             "a null test of a nullable register",
-            vec![col, L::IsNullReg { a: Reg(0), invert: false }, neg(1)],
+            vec![col, L::IsNullReg { a: Reg(0), invert: false }, sign(1)],
             0b001,
         ),
         (
             "a NULL its kernel makes",
-            vec![not_null_col, L::IntCast { a: Reg(0), fi: FixedInt::I8 }, neg(1)],
+            vec![not_null_col, L::IntCast { a: Reg(0), fi: FixedInt::I8 }, sign(1)],
             0b110,
         ),
     ];
@@ -327,7 +346,7 @@ fn each_column_opcode_admits_exactly_its_column_kinds() {
         let schema = schema_pk(&[tc, T::String], true);
         LogicalProgram::new(vec![instr], vec![], vec![b"x".to_vec()])
             .unwrap()
-            .resolve_program(&schema, ReadAs::Value)
+            .resolve_program(&schema, ReadAs::Value, crate::OnEvalError::Null)
             .map(drop)
     };
     for rule in rules {
@@ -519,7 +538,12 @@ fn int_to_text_refuses_a_scale_past_the_decimal_maximum() {
         LogicalProgram::new(instrs, vec![Sink::Reg(Reg(1))], vec![])
     };
     let max = gnitz_wire::MAX_DECIMAL_SCALE;
-    assert!(to_text(max).unwrap().resolve_scalar(&schema).is_ok());
+    assert!(
+        to_text(max)
+            .unwrap()
+            .resolve_scalar(&schema, crate::OnEvalError::Null)
+            .is_ok()
+    );
     assert_eq!(
         to_text(max + 1).err(),
         Some(ExprValidateErr::BadSelector {
@@ -537,10 +561,10 @@ fn a_string_result_register_resolves_as_a_scalar_but_not_as_a_filter() {
     let schema = schema_pk_strings(1, true);
     let prog = result_prog(vec![LogicalInstr::LoadColStr { col: 1 }], vec![]);
     assert_eq!(
-        prog.resolve_filter(&schema).err(),
+        prog.resolve_filter(&schema, crate::OnEvalError::Null).err(),
         Some(ExprValidateErr::RegClassMismatch { reg: 0 })
     );
-    assert!(prog.resolve_scalar(&schema).is_ok());
+    assert!(prog.resolve_scalar(&schema, crate::OnEvalError::Null).is_ok());
 }
 
 /// A matcher is compiled per instruction, not per pool index: the same pattern
@@ -579,7 +603,9 @@ fn two_in_sets_over_one_pool_index_read_its_canonical_entry() {
 
     let rows = [[3i64, 0], [0, 2], [0, 0], [9, 1]];
     let view = fill(&schema, rows.len(), |r, c| rows[r][c], |_, _| false);
-    let mut ev = prog.resolve_filter(&schema).expect("resolves");
+    let mut ev = prog
+        .resolve_filter(&schema, crate::OnEvalError::Null)
+        .expect("resolves");
     assert_eq!(passing_rows(&mut ev, &view), [true, true, false, true]);
 }
 

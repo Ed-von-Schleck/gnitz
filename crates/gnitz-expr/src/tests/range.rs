@@ -45,7 +45,7 @@ fn every_walk_admits_exactly_the_rows_within_its_bounds() {
             for &first in &cands {
                 for &last in &cands {
                     let range = KeyRange::new(cols, &[over_wide_pin], first, last);
-                    let mut f = RowFilter::for_read(&[], Some(&range), &schema).unwrap();
+                    let mut f = RowFilter::for_read(&[], Some(&range), &schema, crate::OnEvalError::Null).unwrap();
                     let want: Vec<bool> = (0..N)
                         .map(|row| {
                             !null(row, pin_col)
@@ -74,7 +74,7 @@ fn a_malformed_walk_is_refused() {
     let schema = schema_pk(&[TypeCode::F64, TypeCode::U64], true);
     let walk = |col| {
         let range = KeyRange::point(PkColList::from_slice(&[col]), &[0]);
-        RowFilter::for_read(&[], Some(&range), &schema).err()
+        RowFilter::for_read(&[], Some(&range), &schema, crate::OnEvalError::Null).err()
     };
     assert!(matches!(walk(1), Some(ExprValidateErr::BadWalk(_))));
     assert!(matches!(walk(3), Some(ExprValidateErr::BadWalk(_))));
@@ -103,7 +103,7 @@ fn a_walk_of_several_intervals_admits_their_union() {
         let cols = PkColList::from_slice(&[col]);
         let spans = [(3, 3), (10, 12), (40, 41)];
         let range = KeyRange::with_spans(cols, &[], spans).unwrap();
-        let mut f = RowFilter::for_read(&[], Some(&range), &schema).unwrap();
+        let mut f = RowFilter::for_read(&[], Some(&range), &schema, crate::OnEvalError::Null).unwrap();
         let want: Vec<bool> = (0..N)
             .map(|row| (col == 0 || !null(row)) && spans.iter().any(|&(a, b)| (a..=b).contains(&img(row))))
             .collect();

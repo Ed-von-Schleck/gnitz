@@ -118,7 +118,11 @@ fn a_slot_sink_resolves_into_its_slot_from_any_integer_source() {
             let sink = b.slot_sink(reg, tc);
             let added = b.instrs.len() - before;
             let prog = b.build(vec![sink]).expect("a well-formed program");
-            let got = prog.resolve_map(&schema_pk(&[input], true), &schema_pk(&[tc], true));
+            let got = prog.resolve_map(
+                &schema_pk(&[input], true),
+                &schema_pk(&[tc], true),
+                crate::OnEvalError::Null,
+            );
             assert!(got.is_ok(), "{input:?} through {cast:?} into {tc:?}: {:?}", got.err());
             let narrow = fi.width() < 8 && tc != TypeCode::Bool;
             if cast == Some(fi) {

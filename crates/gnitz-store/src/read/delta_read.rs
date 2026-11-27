@@ -1,7 +1,7 @@
 //! The worker half of a delta read: the rounds of a fed view's feed past a
 //! cursor, under the `ReadSpec` the subscriber reads the view by.
 
-use gnitz_expr::RowFilter;
+use gnitz_expr::{OnEvalError, RowFilter};
 use gnitz_wire::{ReadBound, ReadSpec, SinkKind, WireFault, WireStatus};
 
 use std::borrow::Cow;
@@ -34,13 +34,15 @@ impl RelationRegistry {
                 .into());
         }
         if after_tick == 0 {
-            return Ok(self.scan_spec(id, spec, reply_layout, None)?);
+            // A feed's subscription is maintained as its view is, so a value it
+            // computes with none is NULL from its first read on.
+            return self.scan_spec(id, spec, reply_layout, None, OnEvalError::Null);
         }
         let view = entry.schema();
         let whole = spec.is_whole();
         let ReadSpec { bound, predicate, sink } = spec;
-        let mut plan =
-            SinkPlan::from_wire(&view, &sink, self.config.adhoc_group_cap).map_err(|e| format!("delta_read: {e}"))?;
+        let mut plan = SinkPlan::from_wire(&view, &sink, self.config.adhoc_group_cap, OnEvalError::Null)
+            .map_err(|e| format!("delta_read: {e}"))?;
         // Before the floor: a layout no cursor could have been handed is a bad
         // request, not an expired one.
         check_layout(reply_layout, plan.output_schema())?;
@@ -61,8 +63,8 @@ impl RelationRegistry {
                 _ => Rc::new(Batch::concat(&view, rounds.map(|round| round.as_mem_batch()))),
             });
         }
-        let mut filter =
-            RowFilter::for_read(&predicate, bound.range(), &view).map_err(|e| format!("delta_read: {e}"))?;
+        let mut filter = RowFilter::for_read(&predicate, bound.range(), &view, OnEvalError::Null)
+            .map_err(|e| format!("delta_read: {e}"))?;
         let chunk_rows = self.config.scan_chunk_rows;
         let mut read = |rows: Cow<'_, Batch>| plan.push(rows, &mut filter).map(drop);
         if let ReadBound::PkSet(keys) = &bound {

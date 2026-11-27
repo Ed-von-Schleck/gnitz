@@ -7,6 +7,7 @@ use gnitz_core::{MirrorStore, RelDescriptor, RelName, Schema, ZSetBatch};
 use gnitz_foundation::env::env_num;
 use gnitz_foundation::fault::Switch;
 use gnitz_foundation::{gnitz_debug, gnitz_error};
+use gnitz_store::read::OnEvalError;
 use gnitz_store::relation::{
     DirLock, IndexClaim, RelationKind, RelationRegistry, RelationSpec, STORE_FORMAT, StateLayout, StoreConfig,
     lock_data_dir, reset_data_dir,
@@ -359,13 +360,17 @@ impl MirrorStore for Mirror {
         tid: u64,
         spec: gnitz_wire::ReadSpec,
         reply_schema: &Arc<Schema>,
-    ) -> Result<ZSetBatch, String> {
+    ) -> Result<ZSetBatch, gnitz_wire::WireFault> {
         // No copy holds a skeleton row, so no hydrator is needed.
         // The reply is the copy's own batch, in the regions `reply_schema` lays out: its
         // cells were checked when the copy ingested them.
-        let batch = self
-            .registry
-            .scan_spec(tid, spec, reply_schema.layout().layout_digest(), None)?;
+        let batch = self.registry.scan_spec(
+            tid,
+            spec,
+            reply_schema.layout().layout_digest(),
+            None,
+            OnEvalError::Refuse,
+        )?;
         Ok(ZSetBatch::of(reply_schema, Rc::unwrap_or_clone(batch)))
     }
 

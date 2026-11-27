@@ -17,6 +17,7 @@ form is test_outer_join.py's.
 from operator import itemgetter
 
 import gnitz
+import pytest
 from _exprs import declared
 from _read import bag, rows, scanned
 from _shapes import grouped, groups
@@ -128,7 +129,8 @@ def test_a_computed_group_input_is_declared_as_the_value_it_computes(client):
     negation of a narrow integer lives in a 64-bit register (`-(-2^31)` leaves
     INT, `-q` over an unsigned column goes negative), a cast to REAL computes a
     double, and a narrowing cast is its target. Each view equals its ad-hoc
-    SELECT, which reads the register directly."""
+    SELECT, which reads the register directly — but where a narrowing cast has
+    no value, which the view reads as NULL and the SELECT is refused."""
     client.execute_sql(
         "CREATE TABLE n (id BIGINT NOT NULL PRIMARY KEY, g BIGINT NOT NULL, q INT UNSIGNED NOT NULL, "
         "i INT NOT NULL, x BIGINT NOT NULL)")
@@ -150,8 +152,12 @@ def test_a_computed_group_input_is_declared_as_the_value_it_computes(client):
     def check(expected):
         for view, (body, cols) in bodies.items():
             got = bag(scanned(client, view), *cols)
-            assert got == bag(rows(client, body), *cols), view
             assert got == expected[view], view
+            if view == "narrow_key":
+                with pytest.raises(gnitz.GnitzRefusedError, match="value out of range"):
+                    rows(client, body)
+            else:
+                assert got == bag(rows(client, body), *cols), view
 
     client.execute_sql(
         "INSERT INTO n VALUES (1, 1, 4000000000, -2147483648, 5), (2, 1, 3, 7, 70000), "

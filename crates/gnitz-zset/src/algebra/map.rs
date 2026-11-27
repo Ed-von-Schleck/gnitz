@@ -5,7 +5,7 @@
 //! the PK, weight and column copies around the computed columns
 //! `gnitz_expr::MapEval` writes.
 
-use gnitz_expr::{ColCopy, ColumnLocator, ExprValidateErr, LogicalProgram, MapEval};
+use gnitz_expr::{ColCopy, ColumnLocator, ExprValidateErr, LogicalProgram, MapEval, OnEvalError};
 
 use super::copy::{ColMoves, copy_window, rebase_copied_strings};
 use super::key_pack::{FoldCols, IDENTITY_CHUNK, KeyPacker, locate_key_col, pk_run};
@@ -90,10 +90,12 @@ impl MapPlan {
     /// The plan for a circuit's MAP node: one derivation of its `(output schema,
     /// map program, PK source)` triple, and the trust boundary each kind's
     /// client-supplied column list clears. Every kind ends in the same
-    /// [`Self::from_map`], so an elided map is validated like any other.
+    /// [`Self::from_map`], so an elided map is validated like any other. A
+    /// circuit runs after the write that fed it was acknowledged, so an
+    /// evaluation error is NULL.
     pub fn from_wire(in_schema: &SchemaDescriptor, mk: &gnitz_wire::MapKind) -> Result<Self, String> {
         let (out_schema, prog, pk_source) = match mk {
-            gnitz_wire::MapKind::Compute(map) => return Self::from_compute_map(in_schema, map),
+            gnitz_wire::MapKind::Compute(map) => return Self::from_compute_map(in_schema, map, OnEvalError::Null),
 
             gnitz_wire::MapKind::Reindex { keep, key, nulls } => {
                 let packer = KeyPacker::new(in_schema, key)?;
@@ -125,13 +127,17 @@ impl MapPlan {
                 (out_schema, LogicalProgram::copy_cols(&proj), PkSource::HashRow(fold))
             }
         };
-        Self::from_map(prog, in_schema, out_schema, pk_source).map_err(map_mismatch)
+        Self::from_map(prog, in_schema, out_schema, pk_source, OnEvalError::Null).map_err(map_mismatch)
     }
 
     /// A computed projection: [`gnitz_wire::MapKind::Compute`]'s whole body, and
     /// also a read spec's pre-map. The PK region is the input's, copied verbatim
     /// ([`PkSource::Inherit`]); the payload slots are the declared `out_cols`.
-    pub(crate) fn from_compute_map(in_schema: &SchemaDescriptor, map: &gnitz_wire::ComputeMap) -> Result<Self, String> {
+    pub(crate) fn from_compute_map(
+        in_schema: &SchemaDescriptor,
+        map: &gnitz_wire::ComputeMap,
+        on_error: OnEvalError,
+    ) -> Result<Self, String> {
         // The input's PK region, then one payload column per declared
         // `(type_code, nullable)` slot. The declared slots are the layout;
         // `from_map` catches a program disagreeing with them.
@@ -144,7 +150,7 @@ impl MapPlan {
         // The only map whose program is client bytes; every other kind builds
         // one from a column list.
         let prog = LogicalProgram::from_blob(&map.program).map_err(|e| format!("map: invalid program: {e}"))?;
-        Self::from_map(prog, in_schema, out_schema, PkSource::Inherit).map_err(map_mismatch)
+        Self::from_map(prog, in_schema, out_schema, PkSource::Inherit, on_error).map_err(map_mismatch)
     }
 
     /// The map `prog` from `in_schema` onto `output_schema`, every row keeping
@@ -153,8 +159,9 @@ impl MapPlan {
         prog: LogicalProgram,
         in_schema: &SchemaDescriptor,
         output_schema: SchemaDescriptor,
+        on_error: OnEvalError,
     ) -> Result<Self, ExprValidateErr> {
-        Self::from_map(prog, in_schema, output_schema, PkSource::Inherit)
+        Self::from_map(prog, in_schema, output_schema, PkSource::Inherit, on_error)
     }
 
     /// Map plan from a logical expression program. A pure projection is the
@@ -166,8 +173,9 @@ impl MapPlan {
         in_schema: &SchemaDescriptor,
         output_schema: SchemaDescriptor,
         pk_source: PkSource,
+        on_error: OnEvalError,
     ) -> Result<Self, ExprValidateErr> {
-        let (ev, copies) = logical.resolve_map(in_schema, &output_schema)?;
+        let (ev, copies) = logical.resolve_map(in_schema, &output_schema, on_error)?;
         // One layout on both sides, which fixes equal payload counts and types,
         // and every slot copied from its own input slot. With no emits copy `i`
         // writes slot `i`, and the program is never run, so instructions no
@@ -213,6 +221,12 @@ impl MapPlan {
     /// The input columns this map copies into output payload slots.
     pub fn copies(&self) -> &[ColCopy] {
         self.moves.copies()
+    }
+
+    /// The first evaluation error a computed value of a mapped row met; see
+    /// [`MapEval::failure`].
+    pub fn failure(&self) -> Option<gnitz_expr::EvalError> {
+        self.ev.failure()
     }
 
     /// The output columns holding the bytes input column `c` of `in_schema`

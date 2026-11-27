@@ -18,16 +18,17 @@
 [[divergence]]
 id = "evaluation-error-is-null"
 status = "intentional"
-approved_on = "2026-11-26"
-construct = "a row whose expression cannot be evaluated: integer division or modulo by zero, a CAST out of the target type's range"
-gnitz = "NULL, in a view and in a plain SELECT alike (functions.md: dividing by zero gives NULL). A view is maintained after the write is acknowledged, so no client could receive the error"
+approved_on = "2026-11-27"
+construct = "a view's row whose expression cannot be evaluated: division or modulo by zero, an integer result out of its type's range, a CAST out of the target type's range"
+gnitz = "NULL in the view (functions.md: an expression that cannot be evaluated). A view is maintained after the write is acknowledged, so no client could receive the error. A plain SELECT and a write are refused, as Postgres refuses them"
 postgres = "error: division by zero / bigint out of range"
 witness.setup = [
     "CREATE TABLE w (id BIGINT PRIMARY KEY, a BIGINT, b BIGINT, f DOUBLE PRECISION)",
     "INSERT INTO w VALUES (1, 7, 0, 2.0), (2, 7, 2, 1e30), (3, 7, 2, 2.0)",
+    "CREATE VIEW wv AS SELECT id, a / b AS q, a % b AS m, CAST(f AS BIGINT) AS c, a * 2000000000000000000 AS o FROM w",
 ]
-witness.query = "SELECT id, a / b AS q, a % b AS m, CAST(f AS BIGINT) AS c FROM w"
-witness.expect_gnitz = "[[1, null, null, 2], [2, 3, 1, null], [3, 3, 1, 2]]"
+witness.query = "SELECT id, q, m, c, o FROM wv"
+witness.expect_gnitz = "[[1, null, null, 2, null], [2, 3, 1, null, null], [3, 3, 1, 2, null]]"
 
 [[divergence]]
 id = "quotient-is-double"

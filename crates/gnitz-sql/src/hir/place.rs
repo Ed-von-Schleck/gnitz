@@ -8,7 +8,7 @@ use super::{
 };
 use crate::error::GnitzSqlError;
 use crate::ir::BExpr;
-use crate::ir::BinOp;
+use crate::ir::{BinOp, finer_exact_type, operand_ty_pair};
 use crate::rules::{reject_arity, reject_float_keys};
 use gnitz_wire::{ColType, ColumnDef, JoinKeyRule};
 use std::rc::Rc;
@@ -173,6 +173,7 @@ fn place(
             above.push(conj);
             continue;
         }
+        let conj = rescaled_equality(conj, &lcols, &rcols);
         // A comparison of an expression over each input keys on columns the
         // inputs compute; one the join cannot key on stays a filter as written.
         // `key` changes `class` only where it keys the comparison.
@@ -191,6 +192,33 @@ fn place(
         above.extend(class.key(conj, &lcols, &rcols, origin)?);
     }
     Ok(Placed { kind, class, below, computed, above })
+}
+
+/// `conj`, an equality between an operand over each input that are two exact
+/// numbers of different types, one a DECIMAL ([`finer_exact_type`]), with
+/// each that is not a DECIMAL of the finer scale CAST to one: an equality key is the same bytes on both
+/// sides. A value with none at the finer scale is NULL there and matches
+/// nothing, which is exact: no value of that scale equals it. Any other
+/// conjunct is returned as it is — a range one too, whose bound such a NULL
+/// would move.
+fn rescaled_equality(conj: HirExpr, left: &[HirCol], right: &[HirCol]) -> HirExpr {
+    let BExpr::BinOp(a, BinOp::Eq, b) = &conj else {
+        return conj;
+    };
+    let sides = (side(a, left, right), side(b, left, right));
+    if !matches!(sides, (Side::One(0), Side::One(1)) | (Side::One(1), Side::One(0))) {
+        return conj;
+    }
+    let cols: Vec<HirCol> = left.iter().chain(right).cloned().collect();
+    let (at, bt) = operand_ty_pair(a, b, &cols[..]);
+    let Some(to) = finer_exact_type((at, bt)) else {
+        return conj;
+    };
+    let finer = |e: &HirExpr, t: ColType| match t == to {
+        true => e.clone(),
+        false => BExpr::Cast { expr: Box::new(e.clone()), to },
+    };
+    BExpr::bin(finer(a, at), BinOp::Eq, finer(b, bt))
 }
 
 /// `conj` as a key comparison between columns the inputs compute: an equality or
@@ -320,10 +348,13 @@ fn validate_join_key_pair(left: &ColumnDef, right: &ColumnDef) -> Result<ColType
                 left.name, left.ty, right.name, right.ty
             )),
         })?;
+    // An equality between scales is keyed CAST to one ([`rescaled_equality`]);
+    // a range bound is not, as a value with none at the finer scale has no
+    // place in its order there.
     if (left.ty.is_decimal() || right.ty.is_decimal()) && left.ty != right.ty {
         return Err(GnitzSqlError::rejected(format!(
-            "JOIN ON: join key columns '{}' ({}) and '{}' ({}) differ; a DECIMAL joins only a \
-             DECIMAL of the same scale",
+            "JOIN ON: range join key columns '{}' ({}) and '{}' ({}) differ; a DECIMAL range \
+             bound compares only a DECIMAL of the same scale",
             left.name, left.ty, right.name, right.ty
         )));
     }

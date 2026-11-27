@@ -38,8 +38,9 @@ mod suites;
 
 use std::rc::Rc;
 
+use gnitz_store::read::OnEvalError;
 use gnitz_store::relation::{RelationRegistry, Residency};
-use gnitz_wire::ReadSpec;
+use gnitz_wire::{ReadSpec, WireFault};
 use gnitz_zset::repr::Batch;
 use rustc_hash::FxHashSet;
 
@@ -96,13 +97,19 @@ pub(crate) struct BootVerdict {
 
 impl CatalogEngine {
     /// [`RelationRegistry::scan_spec`], hydrating.
-    pub(crate) fn scan_spec(&mut self, target_id: u64, spec: ReadSpec, reply_layout: u64) -> Result<Rc<Batch>, String> {
+    pub(crate) fn scan_spec(
+        &mut self,
+        target_id: u64,
+        spec: ReadSpec,
+        reply_layout: u64,
+    ) -> Result<Rc<Batch>, WireFault> {
         let (registry, dag) = (&self.registry, &mut self.dag);
         registry.scan_spec(
             target_id,
             spec,
             reply_layout,
             Some(&mut |k| dag.hydrate_keys(registry, target_id, k)),
+            OnEvalError::Refuse,
         )
     }
 

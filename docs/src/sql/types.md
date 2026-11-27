@@ -37,8 +37,12 @@ SELECT * FROM payments;
 - **Length limits.** `VARCHAR(n)` and `CHAR(n)` accept the length and do not
   enforce it; they are `TEXT`.
 - **`DECIMAL`.** The value is a 64-bit integer at scale `s`, so `p` is at most
-  18 and bounds nothing beyond what 64 bits hold. `DECIMAL` needs an explicit
-  precision; `DECIMAL(p)` has scale 0.
+  18 and bounds nothing beyond what 64 bits hold; arithmetic whose result they
+  cannot hold is an error ([Functions](functions.md#operators)). `DECIMAL`
+  needs an explicit precision; `DECIMAL(p)` has scale 0. `DECIMAL`s of two
+  scales, or a `DECIMAL` and an integer, compare exactly, join on an equality,
+  and meet in a `UNION`, `INTERSECT` or `EXCEPT` at the finer scale, where a
+  value the finer scale cannot hold is the error any cast's is.
 - **`TIMESTAMP`** carries no time zone; store UTC.
 - **`SERIAL`** columns are always numbered by the server: an `INSERT` leaves
   them out, and one that supplies a value is refused. A `SERIAL` column must be the table's single-column primary key, so a table

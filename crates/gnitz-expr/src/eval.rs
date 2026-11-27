@@ -9,12 +9,12 @@ use std::ops::Range;
 use gnitz_wire::{FixedInt, KeyRange, TypeCode};
 
 use crate::map::{Emit, EmitStore};
-use crate::morsel::{Evaluator, MorselOut};
+use crate::morsel::{Evaluator, MorselOut, NULL_WORDS_PER_REG};
 use crate::program::ReadAs;
 use crate::range::RangeMembership;
 #[cfg(test)]
 use crate::simd::Level;
-use crate::{BatchView, ExprValidateErr, LogicalProgram, MapTarget, SchemaDescriptor, Sink};
+use crate::{BatchView, EvalError, ExprValidateErr, LogicalProgram, MapTarget, OnEvalError, SchemaDescriptor, Sink};
 
 /// One row's result of a [`ScalarEval`], in the shape its result register's
 /// class fixes; `None` for SQL NULL.
@@ -29,14 +29,18 @@ pub enum ScalarCell<'a> {
 /// against the schemas it will run on, which is what checks it against them.
 impl LogicalProgram {
     /// A filter predicate; its result must not be a string.
-    pub fn resolve_filter(&self, schema: &SchemaDescriptor) -> Result<RowFilter, ExprValidateErr> {
+    pub fn resolve_filter(
+        &self,
+        schema: &SchemaDescriptor,
+        on_error: OnEvalError,
+    ) -> Result<RowFilter, ExprValidateErr> {
         let [Sink::Reg(r)] = self.sinks()[..] else {
             return Err(ExprValidateErr::OutputRoleMismatch);
         };
         if self.is_str(r) {
             return Err(ExprValidateErr::RegClassMismatch { reg: r.0 });
         }
-        let prog = self.resolve_program(schema, ReadAs::Bool)?;
+        let prog = self.resolve_program(schema, ReadAs::Bool, on_error)?;
         let pred = FilterEval {
             ev: Evaluator::new(prog),
             result_reg: r.0 as usize,
@@ -45,15 +49,19 @@ impl LogicalProgram {
     }
 
     /// A scalar expression, one value per row. A second sink is the value the
-    /// first converts: a row whose result is NULL where that source is not is one
-    /// the conversion refused, and the evaluator's read-backs refuse it.
-    pub fn resolve_scalar(&self, schema: &SchemaDescriptor) -> Result<ScalarEval, ExprValidateErr> {
+    /// first converts: under [`OnEvalError::Refuse`], an error the source does
+    /// not carry is the conversion's, refused with the source's value.
+    pub fn resolve_scalar(
+        &self,
+        schema: &SchemaDescriptor,
+        on_error: OnEvalError,
+    ) -> Result<ScalarEval, ExprValidateErr> {
         let (r, source) = match self.sinks()[..] {
             [Sink::Reg(r)] => (r, None),
             [Sink::Reg(r), Sink::Reg(s)] if !self.is_str(s) => (r, Some(s)),
             _ => return Err(ExprValidateErr::OutputRoleMismatch),
         };
-        let prog = self.resolve_program(schema, ReadAs::Value)?;
+        let prog = self.resolve_program(schema, ReadAs::Value, on_error)?;
         let class = match (self.is_str(r), prog.is_u64(r.0)) {
             (true, _) => ResultClass::Str,
             (false, true) => ResultClass::Unsigned,
@@ -87,6 +95,8 @@ pub struct RowFilter {
     walk: Option<RangeMembership>,
     /// One bit per row of the batch being filtered.
     words: Vec<u64>,
+    /// The first evaluation error a verdict of a row inside the walk met.
+    failure: Option<EvalError>,
     /// The runs [`Self::ranges`] returns.
     runs: Vec<(usize, usize)>,
 }
@@ -102,10 +112,11 @@ impl RowFilter {
         predicate: &[u8],
         walk: Option<&KeyRange>,
         schema: &SchemaDescriptor,
+        on_error: OnEvalError,
     ) -> Result<Self, ExprValidateErr> {
         let mut f = match predicate.is_empty() {
             true => RowFilter::default(),
-            false => LogicalProgram::from_blob(predicate)?.resolve_filter(schema)?,
+            false => LogicalProgram::from_blob(predicate)?.resolve_filter(schema, on_error)?,
         };
         f.walk = walk.map(|r| RangeMembership::new(r, schema)).transpose()?;
         Ok(f)
@@ -114,6 +125,18 @@ impl RowFilter {
     /// Whether every row survives: no predicate and no walk.
     pub fn keeps_all(&self) -> bool {
         self.pred.is_none() && self.walk.is_none()
+    }
+
+    /// Whether an evaluation error can reach a verdict, which
+    /// [`Self::failure`] then reads back: never under [`OnEvalError::Null`],
+    /// which drops each such row as it drops any NULL verdict.
+    pub fn may_refuse(&self) -> bool {
+        self.pred.as_ref().is_some_and(|p| p.ev.may_fail(p.result_reg))
+    }
+
+    /// The first evaluation error a verdict met, of a row the walk admits.
+    pub fn failure(&self) -> Option<EvalError> {
+        self.failure
     }
 
     /// The surviving rows of `mb` as maximal runs, held by the filter until its
@@ -147,19 +170,40 @@ impl RowFilter {
     /// One bit per row of `rows` of `mb`, bit `i` set when row `rows.start + i`
     /// survives; the bits of the last word at or past `rows.len()` are unspecified.
     pub fn mark(&mut self, mb: &dyn BatchView, rows: Range<usize>) -> &[u64] {
-        let RowFilter { pred, walk, words, .. } = self;
+        let RowFilter { pred, walk, words, failure, .. } = self;
         let n = rows.len();
         words.resize(n.div_ceil(64), 0);
-        match pred {
-            Some(FilterEval { ev, result_reg }) => ev.eval_morsels(mb, rows.start, n, |rel_start, mo| {
-                let first = rel_start / 64;
-                mo.filter_words(*result_reg, &mut words[first..first + mo.rows().div_ceil(64)]);
-            }),
-            None => words.fill(u64::MAX),
-        }
+        // The walk first, so a verdict is cut to it in its own morsel, while
+        // the morsel's registers can still say what reached it.
         if let Some(w) = walk {
-            w.and_into(mb, rows, words);
+            words.fill(u64::MAX);
+            w.and_into(mb, rows.clone(), words);
         }
+        let Some(FilterEval { ev, result_reg }) = pred else {
+            if walk.is_none() {
+                words.fill(u64::MAX);
+            }
+            return words;
+        };
+        let (r, walks) = (*result_reg, walk.is_some());
+        ev.eval_morsels(mb, rows.start, n, |rel_start, mo| {
+            let span = &mut words[rel_start / 64..][..mo.rows().div_ceil(64)];
+            let mut walked = [u64::MAX; NULL_WORDS_PER_REG];
+            if walks {
+                walked[..span.len()].copy_from_slice(span);
+            }
+            mo.filter_words(r, span);
+            if walks {
+                for (v, &w) in span.iter_mut().zip(&walked) {
+                    *v &= w;
+                }
+            }
+            if mo.raised() && failure.is_none() {
+                let first = (mo.fail_words(r).zip(walked).enumerate())
+                    .find_map(|(w, (f, k))| (f & k != 0).then(|| w * 64 + (f & k).trailing_zeros() as usize));
+                *failure = first.map(|i| mo.failure(r, i));
+            }
+        });
         words
     }
 }
@@ -185,19 +229,38 @@ pub struct ScalarEval {
     source: Option<(usize, bool)>,
 }
 
+/// Why a [`ScalarEval`] refused a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The conversion has no value of its target type for the source value, as
+    /// the source register reads it.
+    OutOfRange(i128),
+    /// An evaluation error reached the result.
+    Failed(EvalError),
+}
+
 impl ScalarEval {
-    /// The source value of the first row of `out` the conversion refused.
-    fn refused(source: Option<(usize, bool)>, result: usize, out: &MorselOut<'_>) -> Option<i128> {
-        let (src, unsigned) = source?;
-        let i = out.first_nulled(result, src)?;
-        let v = out.reg_values(src)[i];
-        Some(if unsigned { i128::from(v as u64) } else { i128::from(v) })
+    /// Why the first row of `out` the evaluator refuses is refused: a failure
+    /// the source does not carry is the conversion's own.
+    fn refused(source: Option<(usize, bool)>, result: usize, out: &MorselOut<'_>) -> Option<Refusal> {
+        let value = |src: usize, unsigned: bool, i: usize| {
+            let v = out.reg_values(src)[i];
+            Refusal::OutOfRange(if unsigned { i128::from(v as u64) } else { i128::from(v) })
+        };
+        if !out.raised() {
+            return None;
+        }
+        let i = out.first_failed(result)?;
+        Some(match source {
+            Some((src, unsigned)) if !out.failed(src, i) => value(src, unsigned, i),
+            _ => Refusal::Failed(out.failure(result, i)),
+        })
     }
 
     /// `f(value)` for every row of `mb`, in row order; refused with the source
     /// value of the first row the conversion refused, `f` having seen the rows
     /// of every morsel before it.
-    pub fn for_each(&mut self, mb: &dyn BatchView, mut f: impl FnMut(ScalarCell<'_>)) -> Result<(), i128> {
+    pub fn for_each(&mut self, mb: &dyn BatchView, mut f: impl FnMut(ScalarCell<'_>)) -> Result<(), Refusal> {
         let (r, class, source) = (self.result_reg, self.class, self.source);
         let mut res = Ok(());
         self.ev.eval_morsels(mb, 0, mb.row_count(), |_, out| {
@@ -241,7 +304,7 @@ impl ScalarEval {
         dst: &mut dyn MapTarget,
         slot: usize,
         tc: TypeCode,
-    ) -> Result<(), i128> {
+    ) -> Result<(), Refusal> {
         let (reg, source) = (self.result_reg, self.source);
         let store = match (self.class, tc) {
             (ResultClass::Str, _) => EmitStore::Str,
@@ -275,11 +338,11 @@ pub(crate) trait Resolved {
     fn ev(&self) -> Option<&Evaluator>;
     fn ev_mut(&mut self) -> Option<&mut Evaluator>;
 
-    fn null_regs(&self) -> u64 {
-        self.ev().map_or(0, |ev| ev.prog().null_regs)
+    fn null_regs(&self) -> crate::program::RegMask {
+        self.ev().map_or(0, |ev| ev.prog().null_regs())
     }
 
-    fn set_arm(&mut self, null_regs: u64, level: Level) {
+    fn set_arm(&mut self, null_regs: crate::program::RegMask, level: Level) {
         if let Some(ev) = self.ev_mut() {
             ev.set_arm(null_regs, level)
         }
@@ -294,7 +357,7 @@ impl Resolved for RowFilter {
     fn ev_mut(&mut self) -> Option<&mut Evaluator> {
         self.pred.as_mut().map(|p| &mut p.ev)
     }
-    fn set_arm(&mut self, null_regs: u64, level: Level) {
+    fn set_arm(&mut self, null_regs: crate::program::RegMask, level: Level) {
         if let Some(p) = &mut self.pred {
             p.ev.set_arm(null_regs, level);
         }

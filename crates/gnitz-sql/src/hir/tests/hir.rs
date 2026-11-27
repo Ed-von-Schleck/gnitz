@@ -24,10 +24,11 @@ fn set_op_common_type_admits_what_a_column_copy_widens() {
         (t(T::Date), t(T::Timestamp), None),
         (t(T::Date), t(T::I32), None),
         (t(T::I64), t(T::Timestamp), None),
-        // A DECIMAL unions only with the same DECIMAL: the stored integers of two
-        // scales, or of a scale and an integer column, never mean the same value.
-        (dec(2), dec(3), None),
-        (dec(0), t(T::I64), None),
+        // A DECIMAL meets another scale, or an integer, at the finer scale,
+        // which the coarser side is CAST to.
+        (dec(2), dec(3), Some(dec(3))),
+        (dec(0), t(T::I64), Some(dec(0))),
+        (t(T::U64), dec(2), Some(dec(2))),
     ] {
         assert_eq!(set_op_common_type(l, r), want, "{l} {r}");
     }

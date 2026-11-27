@@ -26,6 +26,19 @@ pub struct Agg {
     merge: StepKind,
 }
 
+/// Check that each narrowed sum in `aggs` follows the wide sum it derives
+/// from (a [`StepKind::Narrow`] reads it by position).
+pub fn check_narrow_sums(aggs: &[Agg]) -> Result<(), String> {
+    for (k, agg) in aggs.iter().enumerate() {
+        if matches!(agg.kind, StepKind::Narrow)
+            && !matches!(k.checked_sub(1).map(|p| aggs[p].kind), Some(StepKind::WideSum(_)))
+        {
+            return Err("a NarrowSum aggregate must follow its WideSum".to_string());
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 enum StepKind {
     Count,
@@ -38,6 +51,14 @@ enum StepKind {
     },
     /// A sum; a float one holds `f64` bits whatever its source's width.
     Sum(ScalarKind),
+    /// [`AggFunc::WideSum`], an `i128` held in `acc` (its low 64 bits) and
+    /// `hi`: over a column of 64-bit integer type `fi`, or (`None`) over an
+    /// I128 one, its own output.
+    WideSum(Option<FixedInt>),
+    /// [`AggFunc::NarrowSum`]: the wide sum right before it in its list
+    /// ([`check_narrow_sums`]), derived as a row is emitted; a row steps nothing
+    /// into it.
+    Narrow,
     /// [`AggFunc::FiniteSum`], over a source of float kind `kind`. A finite sum
     /// that overflows is ±inf, and stays so until its group empties.
     FiniteSum(ScalarKind),
@@ -62,6 +83,12 @@ impl StepKind {
                 kind: scalar(),
             },
             AggFunc::Sum => StepKind::Sum(scalar()),
+            AggFunc::NarrowSum => StepKind::Narrow,
+            AggFunc::WideSum if tc == TypeCode::I128 => StepKind::WideSum(None),
+            AggFunc::WideSum => match scalar() {
+                ScalarKind::Int(fi @ (FixedInt::I64 | FixedInt::U64)) => StepKind::WideSum(Some(fi)),
+                _ => unreachable!("AggFunc::output_type admits a wide sum only over a 64-bit integer"),
+            },
             AggFunc::FiniteSum => StepKind::FiniteSum(scalar()),
             AggFunc::Min | AggFunc::Max => StepKind::Extreme { max: op == AggFunc::Max, kind: tc.form() },
         }
@@ -71,8 +98,10 @@ impl StepKind {
 /// The running values of an aggregate list, one per aggregate per group, each
 /// aggregate's side by side.
 pub struct AggValues {
-    /// A count, a sum, or a scalar extreme's image.
+    /// A count, a sum, or a scalar extreme's image; a wide sum's low 64 bits.
     acc: Vec<i64>,
+    /// A wide sum's high 64 bits. Empty for a list without one.
+    hi: Vec<i64>,
     /// Whether an extreme holds a value. Empty for a list without one.
     has: Vec<bool>,
     /// Where in `heap` a wide extreme's native bytes start, their length, and
@@ -99,11 +128,17 @@ fn wides(aggs: &[Agg]) -> bool {
     aggs.iter().any(Agg::is_wide)
 }
 
+/// Whether a list carries a wide sum, and so a `hi` value per group.
+fn wide_sums(aggs: &[Agg]) -> bool {
+    aggs.iter().any(|a| matches!(a.kind, StepKind::WideSum(_)))
+}
+
 impl AggValues {
     /// `groups` empty groups of `aggs`.
     pub fn new(aggs: &Rc<[Agg]>, groups: usize) -> Self {
         let mut values = AggValues {
             acc: Vec::new(),
+            hi: Vec::new(),
             has: Vec::new(),
             wide: Vec::new(),
             heap: Vec::new(),
@@ -120,6 +155,9 @@ impl AggValues {
         // Laid out again at `cap = groups`: every value sits at `k * cap + g`.
         let n = self.aggs.len() * groups;
         zeroed(&mut self.acc, n);
+        if wide_sums(&self.aggs) {
+            zeroed(&mut self.hi, n);
+        }
         if extremes(&self.aggs) {
             zeroed(&mut self.has, n);
         }
@@ -133,7 +171,11 @@ impl AggValues {
 
     /// The bytes this holds allocated.
     pub fn held_bytes(&self) -> usize {
-        vec_bytes(&self.acc) + vec_bytes(&self.has) + vec_bytes(&self.wide) + vec_bytes(&self.heap)
+        vec_bytes(&self.acc)
+            + vec_bytes(&self.hi)
+            + vec_bytes(&self.has)
+            + vec_bytes(&self.wide)
+            + vec_bytes(&self.heap)
     }
 
     /// Grow to `groups` groups, each new one empty.
@@ -150,6 +192,9 @@ impl AggValues {
             let (aggs, old) = (self.aggs.len(), self.cap);
             let cap = groups.max(2 * old);
             regrow(&mut self.acc, aggs, old, cap, 0);
+            if wide_sums(&self.aggs) {
+                regrow(&mut self.hi, aggs, old, cap, 0);
+            }
             if extremes(&self.aggs) {
                 regrow(&mut self.has, aggs, old, cap, false);
             }
@@ -174,6 +219,7 @@ impl AggValues {
         let rows = k * self.cap..k * self.cap + self.groups;
         Slots {
             acc: &mut self.acc[rows.clone()],
+            hi: self.hi.get_mut(rows.clone()).unwrap_or_default(),
             has: self.has.get_mut(rows).unwrap_or_default(),
         }
     }
@@ -184,8 +230,15 @@ impl AggValues {
         let at = self.at(k, g);
         Slots {
             acc: std::slice::from_mut(&mut self.acc[at]),
+            hi: self.hi.get_mut(at..=at).unwrap_or_default(),
             has: self.has.get_mut(at..=at).unwrap_or_default(),
         }
+    }
+
+    /// A wide sum's value at `at`.
+    #[inline(always)]
+    fn wide_sum(&self, at: usize) -> i128 {
+        WideInt::join(self.acc[at], self.hi[at])
     }
 
     #[inline(always)]
@@ -240,6 +293,9 @@ impl AggValues {
 /// One aggregate's scalar values, one per group, borrowed for a kernel.
 pub struct Slots<'a> {
     acc: &'a mut [i64],
+    /// A wide sum's high 64 bits, for [`WideInt`]; empty for every other
+    /// kernel.
+    hi: &'a mut [i64],
     has: &'a mut [bool],
 }
 
@@ -285,6 +341,34 @@ impl Reg for IntSum {
     #[inline(always)]
     fn absorb(self, x: i64) -> Option<Self> {
         Some(IntSum(self.0.wrapping_add(x)))
+    }
+}
+
+/// A wide sum, wrapping: `i128` across `acc` and `hi`.
+#[derive(Clone, Copy)]
+struct WideInt(i128);
+
+impl WideInt {
+    /// The `i128` whose low 64 bits are `lo` and high 64 bits `hi`.
+    #[inline(always)]
+    fn join(lo: i64, hi: i64) -> i128 {
+        i128::from(hi) << 64 | i128::from(lo as u64)
+    }
+}
+
+impl Reg for WideInt {
+    type In = i128;
+    #[inline(always)]
+    fn load(vals: &Slots, g: usize) -> Self {
+        WideInt(WideInt::join(vals.acc[g], vals.hi[g]))
+    }
+    #[inline(always)]
+    fn store(self, vals: &mut Slots, g: usize) {
+        (vals.acc[g], vals.hi[g]) = (self.0 as i64, (self.0 >> 64) as i64);
+    }
+    #[inline(always)]
+    fn absorb(self, x: i128) -> Option<Self> {
+        Some(WideInt(self.0.wrapping_add(x)))
     }
 }
 
@@ -430,6 +514,7 @@ impl Agg {
 
     /// `op` over rows that are its own partials, each read and written at `out`: one
     /// group's values from several reduces, merged as a reduce merges its own output.
+    /// A list of them is held to [`check_narrow_sums`].
     pub fn merging(op: AggFunc, out: ColumnLocator) -> Self {
         Agg::new(op.merge_op(), out, out)
     }
@@ -447,7 +532,12 @@ impl Agg {
     pub fn is_exact_linear(&self) -> bool {
         matches!(
             self.kind,
-            StepKind::Count | StepKind::CountNonNull | StepKind::CountInf { .. } | StepKind::Sum(ScalarKind::Int(_))
+            StepKind::Count
+                | StepKind::CountNonNull
+                | StepKind::CountInf { .. }
+                | StepKind::Sum(ScalarKind::Int(_))
+                | StepKind::WideSum(_)
+                | StepKind::Narrow
         )
     }
 
@@ -537,6 +627,15 @@ impl AggValues {
                 0,
                 loc.decode_i64(rows, row, fi).wrapping_mul(weight),
             ),
+            StepKind::WideSum(Some(fi)) => {
+                let v = widened(loc.decode_i64(rows, row, fi), fi);
+                WideInt::step(&mut self.slot(k, g), 0, v * i128::from(weight))
+            }
+            StepKind::WideSum(None) => {
+                let v = i128::from_le_bytes(loc.bytes(rows, row).try_into().unwrap());
+                WideInt::step(&mut self.slot(k, g), 0, v.wrapping_mul(i128::from(weight)))
+            }
+            StepKind::Narrow => {}
             StepKind::Sum(kind) => {
                 let v = float_cell(kind, loc.bytes(rows, row));
                 FloatSum::step(&mut self.slot(k, g), 0, v * weight as f64)
@@ -717,6 +816,35 @@ impl AggValues {
                     }
                 )
             }),
+            // A 64-bit value times a weight is exact in `i128`.
+            StepKind::WideSum(Some(fi)) => {
+                macro_rules! wide_sum {
+                    ($fi:expr) => {
+                        fold_int_cells!(
+                            (&mut self.column(k), mb, src, ranges, groups),
+                            8,
+                            WideInt,
+                            |OPK| |v, w, null| {
+                                Some(match null {
+                                    true => 0,
+                                    false => widened(int_cell::<OPK>($fi, &v), $fi) * i128::from(w),
+                                })
+                            }
+                        )
+                    };
+                }
+                match fi {
+                    FixedInt::U64 => wide_sum!(FixedInt::U64),
+                    _ => wide_sum!(FixedInt::I64),
+                }
+            }
+            StepKind::WideSum(None) => fold!(16, false, WideInt, |v, w, null| {
+                Some(match null {
+                    true => 0,
+                    false => i128::from_le_bytes(v).wrapping_mul(i128::from(w)),
+                })
+            }),
+            StepKind::Narrow => {}
             StepKind::CountInf { neg, kind } => fold_float!(kind, IntSum, |v, w, null| {
                 Some(w * (!null && counts_inf(v, neg)) as i64)
             }),
@@ -748,6 +876,9 @@ impl AggValues {
         for k in 0..self.aggs.len() {
             let at = self.at(k, g);
             self.acc[at] = 0;
+            if let Some(hi) = self.hi.get_mut(at) {
+                *hi = 0;
+            }
             if let Some(has) = self.has.get_mut(at) {
                 *has = false;
             }
@@ -759,6 +890,9 @@ impl AggValues {
         for k in 0..self.aggs.len() {
             let (from, to) = (self.at(k, from), self.at(k, to));
             self.acc[to] = self.acc[from];
+            if let StepKind::WideSum(_) = self.aggs[k].kind {
+                self.hi[to] = self.hi[from];
+            }
             if let StepKind::Extreme { kind, .. } = self.aggs[k].kind {
                 self.has[to] = self.has[from];
                 if matches!(kind, ValueForm::Wide(_)) && self.has[from] {
@@ -772,9 +906,9 @@ impl AggValues {
 
     /// Whether groups `a` and `b` hold the same values.
     #[inline]
-    pub fn same(&self, a: usize, b: usize) -> bool {
+    pub fn same(&self, ga: usize, gb: usize) -> bool {
         self.aggs.iter().enumerate().all(|(k, agg)| {
-            let (a, b) = (self.at(k, a), self.at(k, b));
+            let (a, b) = (self.at(k, ga), self.at(k, gb));
             match agg.kind {
                 StepKind::Extreme { kind, .. } => {
                     self.has[a] == self.has[b]
@@ -784,6 +918,9 @@ impl AggValues {
                                 ValueForm::Wide(_) => self.wide(a) == self.wide(b),
                             })
                 }
+                StepKind::WideSum(_) => self.acc[a] == self.acc[b] && self.hi[a] == self.hi[b],
+                // Equal wide sums narrow to an equal sum.
+                StepKind::Narrow => true,
                 _ => self.acc[a] == self.acc[b],
             }
         })
@@ -833,6 +970,18 @@ impl AggValues {
         output.commit_row();
     }
 
+    /// Group `g`'s value of [`StepKind::Narrow`] aggregate `k`: the wide sum
+    /// before it, as its column's type holds it — `None` for one it holds none
+    /// of.
+    #[inline(never)]
+    fn narrowed(&self, k: usize, g: usize) -> Option<u64> {
+        let v = self.wide_sum(self.at(k - 1, g));
+        match self.aggs[k].out.type_code() {
+            TypeCode::U64 => u64::try_from(v).ok(),
+            _ => i64::try_from(v).ok().map(|v| v as u64),
+        }
+    }
+
     /// Write group `g`'s value of every aggregate into its column of the row
     /// `out` has open; an extreme with no value renders NULL.
     #[inline(always)]
@@ -856,6 +1005,11 @@ impl AggValues {
                     let bits = scalar_native_of_image(kind, max, self.acc[at] as u64);
                     out.extend_col(pi, &bits.to_le_bytes()[..size])
                 }
+                StepKind::WideSum(_) => out.extend_col(pi, &self.wide_sum(at).to_le_bytes()),
+                StepKind::Narrow => match self.narrowed(k, g) {
+                    Some(v) => out.extend_col(pi, &v.to_le_bytes()[..size]),
+                    None => out.put_null(pi),
+                },
                 _ => out.extend_col(pi, &(self.acc[at] as u64).to_le_bytes()[..size]),
             }
         }
@@ -872,13 +1026,31 @@ impl AggValues {
             };
             let (pi, size) = (slot as usize, size as usize);
             let at = |g: usize| self.at(k, g);
-            let StepKind::Extreme { kind, max } = agg.kind else {
-                put_cells_at(
-                    w.col_mut(pi),
-                    size,
-                    rows.clone().map(|(row, g)| (row, self.acc[at(g)] as u64)),
-                );
-                continue;
+            let (kind, max) = match agg.kind {
+                StepKind::Extreme { kind, max } => (kind, max),
+                // Only a narrowed sum can hold none; a count or a sum leaves its
+                // bit as it was.
+                StepKind::Narrow => {
+                    let vals: Vec<_> = rows.clone().map(|(row, g)| (row, self.narrowed(k, g))).collect();
+                    put_cells_at(w.col_mut(pi), size, vals.iter().map(|&(row, v)| (row, v.unwrap_or(0))));
+                    w.set_null_bits(pi, vals.iter().map(|&(row, v)| (row, v.is_none())));
+                    continue;
+                }
+                StepKind::WideSum(_) => {
+                    let cells = w.col_mut(pi).as_chunks_mut::<16>().0;
+                    for (row, g) in rows.clone() {
+                        cells[row] = self.wide_sum(at(g)).to_le_bytes();
+                    }
+                    continue;
+                }
+                _ => {
+                    put_cells_at(
+                        w.col_mut(pi),
+                        size,
+                        rows.clone().map(|(row, g)| (row, self.acc[at(g)] as u64)),
+                    );
+                    continue;
+                }
             };
             match kind {
                 ValueForm::Scalar(kind) => {
@@ -948,7 +1120,7 @@ impl AggValues {
                     let native = scalar_native_of_image(kind, max, self.acc[at] as u64);
                     cmp_int8(native, stored.get_col_ptr(row, slot as usize, 8), type_code)
                 }
-                _ => self.cmp_stored_cell(k, at, stored, row, nulls),
+                _ => self.cmp_stored_cell(k, g, stored, row, nulls),
             };
             if ord.is_ne() {
                 return ord;
@@ -957,10 +1129,10 @@ impl AggValues {
         Ordering::Equal
     }
 
-    /// [`Self::cmp_stored`] of aggregate `k`'s value `at` alone.
+    /// [`Self::cmp_stored`] of group `g`'s value of aggregate `k` alone.
     #[inline(never)]
-    fn cmp_stored_cell(&self, k: usize, at: usize, stored: &impl RowSource, row: usize, nulls: u64) -> Ordering {
-        let agg = &self.aggs[k];
+    fn cmp_stored_cell(&self, k: usize, g: usize, stored: &impl RowSource, row: usize, nulls: u64) -> Ordering {
+        let (agg, at) = (&self.aggs[k], self.at(k, g));
         let ColumnLocator::Payload { slot, size, type_code } = agg.out else {
             unreachable!("an aggregate is a payload column")
         };
@@ -971,6 +1143,8 @@ impl AggValues {
                 true => Ordering::Equal,
                 false => Ordering::Less,
             },
+            // The wide sum right before it compared equal, which it narrows.
+            StepKind::Narrow => Ordering::Equal,
             _ if null => Ordering::Greater,
             StepKind::Extreme {
                 kind: ValueForm::Wide(WideForm::German), ..
@@ -987,12 +1161,26 @@ impl AggValues {
                     type_code,
                 )
             }
+            StepKind::WideSum(_) => gnitz_wire::cmp_col_window(
+                &self.wide_sum(at).to_le_bytes(),
+                stored.get_col_ptr(row, pi, size),
+                type_code,
+            ),
             _ => gnitz_wire::cmp_col_window(
                 &(self.acc[at] as u64).to_le_bytes()[..size],
                 stored.get_col_ptr(row, pi, size),
                 type_code,
             ),
         }
+    }
+}
+
+/// `v`, the i64 image of a 64-bit integer of `fi`, as the `i128` it holds.
+#[inline(always)]
+fn widened(v: i64, fi: FixedInt) -> i128 {
+    match fi {
+        FixedInt::U64 => i128::from(v as u64),
+        _ => i128::from(v),
     }
 }
 

@@ -37,12 +37,11 @@ def caps(module_client):
     sql("CREATE TABLE ts (pk BIGINT NOT NULL PRIMARY KEY, s TEXT NOT NULL)")
     insert(module_client, "ts", [(i, f"a{i}") for i in range(5)])
 
-    # 16 NULLABLE BIGINTs: a nullable SUM finalizes as `sum / (cnt != 0)`, five
-    # registers each, so this is the register cap reached by ordinary SQL rather
-    # than by a hand-written predicate.
+    # 32 NULLABLE BIGINTs: a nullable SUM keeps its wide sum, the sum narrowed
+    # and its count, so this is the reduce output width reached by ordinary SQL.
     sql("CREATE TABLE wn (pk BIGINT NOT NULL PRIMARY KEY, "
-        + ", ".join(f"c{i} BIGINT" for i in range(16)) + ")")
-    insert(module_client, "wn", [(pk, *range(16)) for pk in (1, 2)])
+        + ", ".join(f"c{i} BIGINT" for i in range(32)) + ")")
+    insert(module_client, "wn", [(pk, *range(32)) for pk in (1, 2)])
 
     # 64 NOT NULL BIGINTs + pk = 65 columns: the reduce-output width cap.
     sql("CREATE TABLE w (pk BIGINT NOT NULL PRIMARY KEY, "
@@ -60,26 +59,26 @@ def _strings(n):
 _SWEEPS = {
     # N equality conjuncts in HAVING; the answer is the single cat=1 group.
     "having_conjunct": (
-        range(10, 16), lambda n: "SELECT cat FROM hg GROUP BY cat HAVING " + conjunct_ladder("cat", n),
+        range(20, 30), lambda n: "SELECT cat FROM hg GROUP BY cat HAVING " + conjunct_ladder("cat", n),
         lambda n: [(1,)]),
     # An N-item string IN inside a view's WHERE.
     "in_list": (
-        range(30, 37), lambda n: f"SELECT pk, s FROM ts WHERE s IN ({_strings(n)})",
+        range(60, 70), lambda n: f"SELECT pk, s FROM ts WHERE s IN ({_strings(n)})",
         lambda n: [(i, f"a{i}") for i in range(5)]),
     # N computed projection items: one shared column load, then a constant and
     # an add apiece.
     "computed_projection": (
-        range(29, 35), lambda n: "SELECT pk, " + ", ".join(f"a+{i} AS c{i}" for i in range(n)) + " FROM t",
+        range(58, 70), lambda n: "SELECT pk, " + ", ".join(f"a+{i} AS c{i}" for i in range(n)) + " FROM t",
         lambda n: [(pk, *(a + i for i in range(n))) for pk, a in [(1, 10), (2, 20), (3, 30)]]),
-    # N nullable SUMs grouped by pk — the register cap reached by plain SQL.
+    # N nullable SUMs grouped by pk — the output width reached by plain SQL.
     "nullable_sum": (
-        range(10, 17), lambda n: "SELECT pk, " + ", ".join(f"SUM(c{i})" for i in range(n)) + " FROM wn GROUP BY pk",
+        range(16, 26), lambda n: "SELECT pk, " + ", ".join(f"SUM(c{i})" for i in range(n)) + " FROM wn GROUP BY pk",
         lambda n: [(pk, *range(n)) for pk in (1, 2)]),
-    # N SUMs over a 65-column NOT NULL table: the reduce output width, which is
-    # not an expression program at all, so no amount of expression validation
-    # would have caught it.
+    # N SUMs over a 65-column NOT NULL table, a wide sum and the sum narrowed
+    # each: the reduce output width, which is not an expression program at
+    # all, so no amount of expression validation would have caught it.
     "wide_grouped_aggregate": (
-        range(61, 65), lambda n: "SELECT pk, " + ", ".join(f"SUM(c{i})" for i in range(n)) + " FROM w GROUP BY pk",
+        range(26, 36), lambda n: "SELECT pk, " + ", ".join(f"SUM(c{i})" for i in range(n)) + " FROM w GROUP BY pk",
         lambda n: [(1, *range(n)), (2, *range(100, 100 + n))]),
     # N group-by columns plus one aggregate. The two seeded rows differ in every
     # column, so each N yields two groups.
@@ -87,10 +86,10 @@ _SWEEPS = {
         range(60, 65), lambda n: "SELECT " + ", ".join(f"c{i}" for i in range(n)) + ", SUM(c63) FROM w GROUP BY "
         + ", ".join(f"c{i}" for i in range(n)),
         lambda n: [(*range(n), 63), (*range(100, 100 + n), 163)]),
-    # N ungrouped SUMs, each gated on the shared COUNT(*): the finalize's
-    # register cap.
+    # N ungrouped SUMs, each gated on the shared COUNT(*): the reduce output
+    # width again, two columns a SUM.
     "ungrouped_wide_aggregate": (
-        range(28, 34), lambda n: "SELECT " + ", ".join(f"SUM(c{i})" for i in range(n)) + " FROM w",
+        range(26, 36), lambda n: "SELECT " + ", ".join(f"SUM(c{i})" for i in range(n)) + " FROM w",
         lambda n: [tuple(2 * i + 100 for i in range(n))]),
 }
 
@@ -111,8 +110,8 @@ def test_a_view_never_compiles_to_silently_empty(caps, ns, sql_for, want):
 # `name: (table, range spanning the limit, an identity UPDATE for n, the rows it
 # matches)`.
 _RESIDUALS = {
-    "conjuncts": ("hg", range(12, 20), lambda n: f"UPDATE hg SET cat = 1 WHERE {conjunct_ladder('cat', n)}", 2),
-    "in_list": ("ts", range(28, 40), lambda n: f"UPDATE ts SET s = s WHERE s IN ({_strings(n)})", 5),
+    "conjuncts": ("hg", range(20, 30), lambda n: f"UPDATE hg SET cat = 1 WHERE {conjunct_ladder('cat', n)}", 2),
+    "in_list": ("ts", range(60, 70), lambda n: f"UPDATE ts SET s = s WHERE s IN ({_strings(n)})", 5),
 }
 
 

@@ -4,10 +4,11 @@
 
 use gnitz_wire::{FixedInt, TypeCode};
 
-use crate::morsel::Evaluator;
+use crate::morsel::{Evaluator, MorselOut};
 use crate::program::{ReadAs, locate_col};
 use crate::{
-    BatchView, ColKind, ColumnLocator, ExprValidateErr, LogicalInstr, LogicalProgram, MapTarget, SchemaDescriptor, Sink,
+    BatchView, ColKind, ColumnLocator, EvalError, ExprValidateErr, LogicalInstr, LogicalProgram, MapTarget,
+    OnEvalError, SchemaDescriptor, Sink,
 };
 
 /// A column copied verbatim into another row layout.
@@ -101,8 +102,9 @@ impl LogicalProgram {
         &self,
         in_schema: &SchemaDescriptor,
         out_schema: &SchemaDescriptor,
+        on_error: OnEvalError,
     ) -> Result<(MapEval, Vec<ColCopy>), ExprValidateErr> {
-        let prog = self.resolve_program(in_schema, ReadAs::Value)?;
+        let prog = self.resolve_program(in_schema, ReadAs::Value, on_error)?;
         use ExprValidateErr as E;
         let num_payload_cols = out_schema.num_payload_cols();
         if self.sinks().len() != num_payload_cols {
@@ -140,7 +142,14 @@ impl LogicalProgram {
                 }
             }
         }
-        Ok((MapEval { ev: Evaluator::new(prog), emits }, copies))
+        Ok((
+            MapEval {
+                ev: Evaluator::new(prog),
+                emits,
+                failure: None,
+            },
+            copies,
+        ))
     }
 }
 
@@ -151,12 +160,20 @@ pub struct MapEval {
     ev: Evaluator,
     /// The computed slots, in slot order.
     emits: Vec<Emit>,
+    /// The first evaluation error a computed value of a written row met.
+    failure: Option<EvalError>,
 }
 
 impl MapEval {
     /// True iff some output slot is computed rather than copied.
     pub fn emits_anything(&self) -> bool {
         !self.emits.is_empty()
+    }
+
+    /// The first evaluation error a computed value of a written row met; none
+    /// under [`OnEvalError::Null`], which writes each such value as NULL.
+    pub fn failure(&self) -> Option<EvalError> {
+        self.failure
     }
 
     /// Write the computed columns of source rows `src_start..src_start + n` into
@@ -170,7 +187,7 @@ impl MapEval {
         dst: &mut dyn MapTarget,
         dst_start: usize,
     ) {
-        let MapEval { ev, emits, .. } = self;
+        let MapEval { ev, emits, failure } = self;
         if emits.is_empty() {
             return;
         }
@@ -179,8 +196,19 @@ impl MapEval {
             for e in &*emits {
                 out.emit(e, dst.slot_mut(e.slot), row0);
             }
+            if out.raised() && failure.is_none() {
+                *failure = first_failure(out, emits);
+            }
         });
     }
+}
+
+/// The first evaluation error that reaches an emit of `out`, in slot order.
+#[inline(never)]
+fn first_failure(out: &MorselOut<'_>, emits: &[Emit]) -> Option<EvalError> {
+    emits
+        .iter()
+        .find_map(|e| out.first_failed(e.reg).map(|i| out.failure(e.reg, i)))
 }
 
 #[cfg(test)]

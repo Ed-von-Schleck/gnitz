@@ -25,6 +25,15 @@ wire_enum! {
         /// once added, would outlast its retraction, so `CountPosInf` and
         /// `CountNegInf` carry them instead.
         FiniteSum = 8,
+        /// The sum of a column stored as a 64-bit integer — a DECIMAL's raw
+        /// integers, at its storage scale — as an I128: the sum a 64-bit `Sum`
+        /// wraps, exact while a group's rows, counted by weight, number fewer
+        /// than `2^63`. Over its own I128 output it merges as itself.
+        WideSum = 9,
+        /// The [`AggFunc::WideSum`] right before it in one list, as the
+        /// column's type holds it: NULL where it holds none. Derived from it as
+        /// a reduce emits a row, so it folds and merges nothing of its own.
+        NarrowSum = 10,
     }
 }
 
@@ -38,7 +47,9 @@ impl AggFunc {
             | AggFunc::CountPosInf
             | AggFunc::CountNegInf
             | AggFunc::Sum
-            | AggFunc::FiniteSum => true,
+            | AggFunc::FiniteSum
+            | AggFunc::WideSum
+            | AggFunc::NarrowSum => true,
             AggFunc::Min | AggFunc::Max => false,
         }
     }
@@ -46,12 +57,17 @@ impl AggFunc {
     /// The op a reduce folds this aggregate's own output with: linear partials add,
     /// extremes compete.
     pub const fn merge_op(self) -> AggFunc {
-        if self.is_linear() { AggFunc::Sum } else { self }
+        match self {
+            // An I128 sum adds as one; a narrowed one is derived again.
+            AggFunc::WideSum | AggFunc::NarrowSum => self,
+            _ if self.is_linear() => AggFunc::Sum,
+            _ => self,
+        }
     }
 
     /// True iff a reduce's raw output column for this aggregate can hold NULL.
     pub const fn raw_output_nullable(self, src_nullable: bool, ungrouped: bool) -> bool {
-        !self.is_linear() && (src_nullable || ungrouped)
+        matches!(self, AggFunc::NarrowSum) || (!self.is_linear() && (src_nullable || ungrouped))
     }
 
     /// Output type code of this aggregate over a source column of type `src_tc`,
@@ -77,6 +93,16 @@ impl AggFunc {
                     None
                 }
             }
+            // An exact sum over a column stored as a 64-bit integer, or over
+            // its own I128 output; narrowed, the column's own type.
+            AggFunc::WideSum if matches!(src_tc, TypeCode::I128) => Some(TypeCode::I128),
+            AggFunc::WideSum | AggFunc::NarrowSum => match AggFunc::Sum.output_type(src_tc) {
+                Some(tc) if !src_tc.is_float() && src_tc.wire_stride() == 8 => Some(match self {
+                    AggFunc::NarrowSum => tc,
+                    _ => TypeCode::I128,
+                }),
+                _ => None,
+            },
             AggFunc::Min | AggFunc::Max => Some(src_tc),
         }
     }

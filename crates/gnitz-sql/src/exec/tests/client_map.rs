@@ -71,7 +71,7 @@ fn a_map_keeps_key_and_weight_and_fills_each_slot() {
         );
         let pks = b.view().pk().to_vec();
         let mut map = map_of(&src, items);
-        let out = map.apply(b);
+        let out = map.apply(b).expect("the map refuses nothing");
         assert_eq!(out.view().pk(), pks, "{items:?}");
         let want: Vec<_> = want.into_iter().map(Vec::from).zip([1, 2]).collect();
         assert_eq!(rows_of(&out), want, "{items:?}");

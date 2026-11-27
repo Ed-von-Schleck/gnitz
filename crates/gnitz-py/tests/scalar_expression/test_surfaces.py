@@ -41,15 +41,16 @@ def surf(client):
 # ones.
 _PREDICATES = {
     "ABS(i) > 5": {1},
-    # pk 3 divides by zero: NULL, which a predicate does not keep.
+    # pk 3 divides by zero: NULL in the view, which a predicate does not keep,
+    # and an error a plain read and a DELETE are refused with.
     "100 / (i + 1) > 1": {2, 4},
     # The binder const-folds a null test on a NOT NULL column to a true literal,
     # which the compiler reports as "no filter" — every row must still go.
     "i IS NOT NULL": {1, 2, 3, 4},
     "f > 1.0": {2, 3, 4},
-    # A failed conversion is an ordinary NULL: 1e300 has no INT image, and
-    # U64_HIGH no SMALLINT one, so neither row passes either spelling. 1.5
-    # rounds half to even, to 2, and 2.7 to 3.
+    # A failed conversion is NULL in the view and an error elsewhere: 1e300 has
+    # no INT image, and U64_HIGH no SMALLINT one, so neither row passes either
+    # spelling. 1.5 rounds half to even, to 2, and 2.7 to 3.
     "CAST(f AS INT) = 2": {2},
     "CAST(u AS SMALLINT) <> 7": {1, 3, 4},
     # U64_HIGH reads negative under a signed compare.
@@ -60,16 +61,24 @@ _PREDICATES = {
     "s IN ('beta', 'x')": {2},
     "s NOT IN ('beta', 'x')": {1, 3},
 }
+# The predicates a row of `t` has no value for.
+_REFUSED = {"100 / (i + 1) > 1", "CAST(f AS INT) = 2", "CAST(u AS SMALLINT) <> 7"}
 
 
 def test_every_surface_selects_the_same_rows(client, surf):
     """For each predicate: what the filter view holds, the ad-hoc WHERE returns
     and the DELETE residual removes — after which the view retracts exactly
-    those rows, and re-admits them when they return."""
+    those rows, and re-admits them when they return. A predicate a row has no
+    value for refuses the ad-hoc WHERE and the DELETE, which removes nothing."""
     held = filtered(client, _PREDICATES, key="pk")
     assert held() == _PREDICATES
 
     for p, want in _PREDICATES.items():
+        if p in _REFUSED:
+            with pytest.raises(gnitz.GnitzRefusedError):
+                client.execute_sql(f"DELETE FROM t WHERE {p}")
+            assert bag(scanned(client, "t")) == {r: 1 for r in _ROWS.values()}, p
+            continue
         client.execute_sql(f"DELETE FROM t WHERE {p}")
         assert bag(scanned(client, "t")) == {_ROWS[k]: 1 for k in _ROWS.keys() - want}, p
         assert held(p) == {p: set()}

@@ -11,6 +11,7 @@ fn agg_ops_picks_the_value_op_and_the_count_its_nullness_needs() {
     use AggFunc::*;
     let nullable = ncol("x", TypeCode::I64);
     let not_null = col("y", TypeCode::I64);
+    let narrow = col("z", TypeCode::I32);
     let float = col("f", TypeCode::F32);
     let (blob, uuid, string) = (
         ncol("b", TypeCode::Blob),
@@ -22,12 +23,16 @@ fn agg_ops_picks_the_value_op_and_the_count_its_nullness_needs() {
         (Count, Some(&nullable), false, (W::CountNonNull, None)),
         (Count, Some(&not_null), false, (W::Count, None)),
         (Count, Some(&blob), false, (W::CountNonNull, None)),
-        (Avg, Some(&not_null), false, (W::Sum, Some(W::Count))),
-        (Avg, Some(&nullable), false, (W::Sum, Some(W::CountNonNull))),
-        (Sum, Some(&nullable), false, (W::Sum, Some(W::CountNonNull))),
-        (Sum, Some(&not_null), false, (W::Sum, None)),
-        (Sum, Some(&not_null), true, (W::Sum, Some(W::Count))),
-        (Sum, Some(&nullable), true, (W::Sum, Some(W::CountNonNull))),
+        // A sum over a 64-bit integer is carried wide: a SUM reads it
+        // narrowed, an AVG as it is.
+        (Avg, Some(&not_null), false, (W::WideSum, Some(W::Count))),
+        (Avg, Some(&nullable), false, (W::WideSum, Some(W::CountNonNull))),
+        (Sum, Some(&nullable), false, (W::NarrowSum, Some(W::CountNonNull))),
+        (Sum, Some(&not_null), false, (W::NarrowSum, None)),
+        (Sum, Some(&not_null), true, (W::NarrowSum, Some(W::Count))),
+        (Sum, Some(&nullable), true, (W::NarrowSum, Some(W::CountNonNull))),
+        (Sum, Some(&narrow), false, (W::Sum, None)),
+        (Avg, Some(&narrow), false, (W::Sum, Some(W::Count))),
         (Sum, Some(&float), false, (W::FiniteSum, None)),
         (Avg, Some(&float), false, (W::FiniteSum, Some(W::Count))),
         (Min, Some(&float), false, (W::Min, None)),

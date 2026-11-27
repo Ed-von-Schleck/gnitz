@@ -182,6 +182,24 @@ pub fn agg_of(agg: AggDescriptor, rows: &[(Cells, i64)]) -> Option<Vec<u8>> {
             let int = FixedInt::from_type_code(tc).expect("an integer sum reads a narrow integer");
             i64_cell(live().fold(0, |a, (c, w)| a.wrapping_add(int.decode_le_i64(c).wrapping_mul(w))))
         }
+        // The exact sum, and narrowed where the column's type holds it.
+        AggFunc::WideSum | AggFunc::NarrowSum => {
+            let int = FixedInt::from_type_code(tc).expect("a wide sum reads a 64-bit integer");
+            let exact = live().fold(0i128, |a, (c, w)| {
+                let v = int.decode_le_i64(c);
+                let v = if int == FixedInt::U64 {
+                    i128::from(v as u64)
+                } else {
+                    i128::from(v)
+                };
+                a + v * i128::from(w)
+            });
+            match (agg.agg_op, int) {
+                (AggFunc::WideSum, _) => Some(exact.to_le_bytes().to_vec()),
+                (_, FixedInt::U64) => u64::try_from(exact).ok().and_then(|v| i64_cell(v as i64)),
+                _ => i64::try_from(exact).ok().and_then(i64_cell),
+            }
+        }
         AggFunc::Min | AggFunc::Max => {
             let mut present: Vec<&[u8]> = live().map(|(c, _)| c).collect();
             present.sort_by(|a, b| cmp_cells(tc, a, b));

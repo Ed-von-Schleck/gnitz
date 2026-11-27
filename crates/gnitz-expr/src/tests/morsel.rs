@@ -198,19 +198,20 @@ fn canonical_bits(x: f64) -> u64 {
     if x.is_nan() { f64::NAN.to_bits() } else { x.to_bits() }
 }
 
-/// Every integer op is the wrapping Rust op, and `/` `%` NULL a zero divisor.
+/// Every integer op is the checked Rust op, NULL where it has no `i64` value,
+/// and `/` `%` NULL a zero divisor; `i64::MIN % -1` is 0.
 #[test]
-fn int_arithmetic_is_the_wrapping_rust_op() {
+fn int_arithmetic_is_the_checked_rust_op() {
     let corpus = [i64::MIN, -7, -1, 0, 1, 3, i64::MAX];
     let (a, b) = pairs(&corpus);
     let a_col = || i64s(a.iter().copied().chain([1]));
     let b_col = i64s(b.iter().map(|&y| Some(y)).chain([None]));
     for op in IntArithOp::ALL.iter().copied() {
         let f: fn(i64, i64) -> Option<i64> = match op {
-            IntArithOp::Add => |x, y| Some(x.wrapping_add(y)),
-            IntArithOp::Sub => |x, y| Some(x.wrapping_sub(y)),
-            IntArithOp::Mul => |x, y| Some(x.wrapping_mul(y)),
-            IntArithOp::Div => |x, y| (y != 0).then(|| x.wrapping_div(y)),
+            IntArithOp::Add => i64::checked_add,
+            IntArithOp::Sub => i64::checked_sub,
+            IntArithOp::Mul => i64::checked_mul,
+            IntArithOp::Div => i64::checked_div,
             IntArithOp::Mod => |x, y| (y != 0).then(|| x.wrapping_rem(y)),
         };
         let want: Vec<Option<i64>> = a.iter().zip(&b).map(|(&x, &y)| f(x, y)).chain([None]).collect();
@@ -222,12 +223,12 @@ fn int_arithmetic_is_the_wrapping_rust_op() {
 
     let vals = i64s(corpus.iter().map(|&x| Some(x)).chain([None]));
     for op in IntUnaryOp::ALL.iter().copied() {
-        let f: fn(i64) -> i64 = match op {
-            IntUnaryOp::Neg => i64::wrapping_neg,
-            IntUnaryOp::Abs => i64::wrapping_abs,
-            IntUnaryOp::Sign => i64::signum,
+        let f: fn(i64) -> Option<i64> = match op {
+            IntUnaryOp::Neg => i64::checked_neg,
+            IntUnaryOp::Abs => i64::checked_abs,
+            IntUnaryOp::Sign => |x| Some(x.signum()),
         };
-        let want: Vec<Option<i64>> = corpus.iter().map(|&x| Some(f(x))).chain([None]).collect();
+        let want: Vec<Option<i64>> = corpus.iter().map(|&x| f(x)).chain([None]).collect();
         assert_eq!(
             ints(std::slice::from_ref(&vals), |r| vec![LogicalInstr::IntUnary {
                 op,
@@ -237,13 +238,33 @@ fn int_arithmetic_is_the_wrapping_rust_op() {
             "{op:?}"
         );
     }
-    // SIGN over an unsigned register reads it as never negative.
-    assert_eq!(
-        ints(&[int(TypeCode::U64, [u64::MAX as i64, 0])], |r| vec![
-            LogicalInstr::IntUnary { op: IntUnaryOp::Sign, a: r[0] }
-        ]),
-        [Some(1), Some(0)]
-    );
+    // SIGN over an unsigned register reads it as never negative; only zero
+    // negates into one, and ABS keeps it.
+    let u64s = || int(TypeCode::U64, [u64::MAX as i64, 0]);
+    for (op, want) in [
+        (IntUnaryOp::Sign, [Some(1), Some(0)]),
+        (IntUnaryOp::Neg, [None, Some(0)]),
+        (IntUnaryOp::Abs, [Some(u64::MAX as i64), Some(0)]),
+    ] {
+        assert_eq!(
+            ints(&[u64s()], |r| vec![LogicalInstr::IntUnary { op, a: r[0] }]),
+            want,
+            "{op:?}"
+        );
+    }
+}
+
+/// A U64 operand or destination makes the arithmetic exact over both
+/// signednesses, NULL where the result has no value of the destination's.
+#[test]
+fn int_arithmetic_over_a_u64_is_exact() {
+    let max = u64::MAX as i64;
+    let u = || int(TypeCode::U64, [max, 1, 0, 5]);
+    let s = || int(TypeCode::I64, [1, -1, -1, 3]);
+    let case = |op| ints(&[u(), s()], |r| vec![LogicalInstr::IntArith { op, a: r[0], b: r[1] }]);
+    assert_eq!(case(IntArithOp::Add), [None, Some(0), None, Some(8)]);
+    assert_eq!(case(IntArithOp::Sub), [Some(max - 1), Some(2), Some(1), Some(2)]);
+    assert_eq!(case(IntArithOp::Mul), [Some(max), None, Some(0), Some(15)]);
 }
 
 /// Every float op is the IEEE op, and `/` NULLs a zero divisor.

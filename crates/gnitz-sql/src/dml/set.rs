@@ -6,7 +6,7 @@ use super::colwrite::{check_not_null, write_value_cell};
 use crate::ast_util::{col_ref_parts, expr_any, single_part_ident};
 use crate::bind::bind_single_table;
 use crate::error::GnitzSqlError;
-use crate::expr_lower::{compile_assignment, out_of_range};
+use crate::expr_lower::{compile_assignment, refused};
 use crate::ir::BoundExpr;
 use crate::rules::require_column;
 
@@ -208,7 +208,7 @@ pub(super) fn apply_set(
                 w.col_mut(pi).fill(0);
                 w.set_null_bits(pi, (0..w.rows()).map(|r| (r, false)));
                 ev.write_slot(&scoped(*scope).view(), w, pi, def.ty.tc)
-                    .map_err(|v| out_of_range(def, *src, v))
+                    .map_err(|r| refused(def, *src, r))
             })?,
         }
     }

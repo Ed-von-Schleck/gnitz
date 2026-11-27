@@ -567,6 +567,25 @@ pub(crate) fn bin_types(op: BinOp, lt: ColType, rt: ColType) -> Result<BinTypes,
     })
 }
 
+/// The DECIMAL scale of an exact number — an integer's is 0 — or `None` for
+/// any other type.
+pub(crate) fn exact_scale(t: ColType) -> Option<u8> {
+    match RegClass::of(t) {
+        RegClass::Dec(s) => Some(s),
+        RegClass::Int if !t.tc.is_temporal() => Some(0),
+        _ => None,
+    }
+}
+
+/// Where `(l, r)` are two exact numbers of different types, one a DECIMAL,
+/// the DECIMAL of the finer one's scale: an equality key or a set operation
+/// brings both to it, and a comparison takes each as it is
+/// ([`crate::expr_lower`]'s `scaled_cmp`). `None` for any other pair.
+pub(crate) fn finer_exact_type((l, r): (ColType, ColType)) -> Option<ColType> {
+    let (ls, rs) = (exact_scale(l)?, exact_scale(r)?);
+    ((l.is_decimal() || r.is_decimal()) && l != r).then(|| ColType::decimal(ls.max(rs)))
+}
+
 /// The range check that brings an operand of type `from` to `to`, where the
 /// integer it holds needs one. Each makes a NULL of a value `to` cannot hold.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -868,7 +887,14 @@ impl<R> BExpr<R> {
             BExpr::Cast { to, .. } => FixedInt::from_type_code(to.tc),
             BExpr::BinOp(l, op, r) if !matches!(op, BinOp::And | BinOp::Or) => {
                 let (lt, rt) = operand_ty_pair(l, r, t);
-                bin_types(*op, lt, rt).ok().and_then(|b| b.result_check())
+                match bin_types(*op, lt, rt) {
+                    Ok(b) if b.result_check().is_some() => b.result_check(),
+                    // What the register holds of the exact result: an overflow is NULL.
+                    _ => match self.arith_interval(t) {
+                        Some(((lo, hi), (min, max))) => return (lo.max(min), hi.min(max)),
+                        None => None,
+                    },
+                }
             }
             _ => None,
         };
@@ -883,15 +909,65 @@ impl<R> BExpr<R> {
         stored.unwrap_or(register).range()
     }
 
+    /// The interval this value's register holds brought to `by` more decimal
+    /// places, as lowering scales an operand up to a finer DECIMAL scale.
+    fn scaled_range(&self, by: u8, t: &(impl LeafTyping<R> + ?Sized)) -> (i128, i128) {
+        let (lo, hi) = self.int_range(t);
+        let q = 10i128.pow(u32::from(by));
+        (lo * q, hi * q)
+    }
+
+    /// For `+`, `-` and `*` over integer-stored operands — integers, DECIMALs,
+    /// a date or timestamp shifted — the exact interval of the result, each
+    /// operand at the scale lowering brings it to, and the range of the
+    /// register the kernel writes, outside which the result is NULL. `None`
+    /// for any other value.
+    fn arith_interval(&self, t: &(impl LeafTyping<R> + ?Sized)) -> Option<((i128, i128), (i128, i128))> {
+        let BExpr::BinOp(l, op @ (BinOp::Add | BinOp::Sub | BinOp::Mul), r) = self else {
+            return None;
+        };
+        let (lt, rt) = operand_ty_pair(l, r, t);
+        let b = bin_types(*op, lt, rt).ok()?;
+        let int = |ty: ColType| matches!(RegClass::of(ty), RegClass::Int | RegClass::Dec(_));
+        if !(int(b.l) && int(b.r)) {
+            return None;
+        }
+        let up = |e: &BExpr<R>, from: ColType, to: ColType| e.scaled_range(to.scale.saturating_sub(from.scale), t);
+        let ((ll, lh), (rl, rh)) = (up(l, lt, b.l), up(r, rt, b.r));
+        let interval = match op {
+            BinOp::Add => (ll + rl, lh + rh),
+            BinOp::Sub => (ll - rh, lh - rl),
+            _ => {
+                let p = [ll * rl, ll * rh, lh * rl, lh * rh];
+                (*p.iter().min().expect("four"), *p.iter().max().expect("four"))
+            }
+        };
+        // The kernel writes a U64 where either operand reads as one.
+        let register = match reads_unsigned(b.l) || reads_unsigned(b.r) {
+            true => FixedInt::U64,
+            false => FixedInt::I64,
+        };
+        Some((interval, register.range()))
+    }
+
     /// Whether the expression can never evaluate to NULL, a leaf reference
     /// declared through `t`. Each arm mirrors which
     /// engine kernels make a NULL of their own from non-NULL operands.
     /// Conservative: `false` is always safe.
     pub(crate) fn never_null(&self, t: &(impl LeafTyping<R> + ?Sized)) -> bool {
         let go = |e: &BExpr<R>| e.never_null(t);
-        // An operand of type `from` that lowering brings to `to` unchecked.
+        // An operand of type `from` that lowering brings to `to` unchecked, and
+        // scales up to `to`'s DECIMAL places inside `i64`.
         let whole = |e: &BExpr<R>, from: ColType, to: ColType| {
-            go(e) && range_step(from, to, e.within(FixedInt::U64, t)) == RangeStep::None
+            let scaled_fits = match RegClass::of(to) {
+                RegClass::Dec(s) if s > from.scale => {
+                    let (lo, hi) = e.scaled_range(s - from.scale, t);
+                    let (min, max) = FixedInt::I64.range();
+                    min <= lo && hi <= max
+                }
+                _ => true,
+            };
+            go(e) && scaled_fits && range_step(from, to, e.within(FixedInt::U64, t)) == RangeStep::None
         };
         match self {
             BExpr::ColRef(r) => !t.decl(r).1,
@@ -906,12 +982,28 @@ impl<R> BExpr<R> {
             BExpr::BinOp(l, BinOp::And | BinOp::Or, r) => go(l) && go(r),
             // A concatenation past `u32::MAX` bytes is NULL.
             BExpr::BinOp(_, BinOp::Concat, _) => false,
+            // Two exact numbers of different types, one a DECIMAL, compare each
+            // as it is.
+            BExpr::BinOp(l, op, r) if op.as_cmp().is_some() && finer_exact_type(operand_ty_pair(l, r, t)).is_some() => {
+                go(l) && go(r)
+            }
             BExpr::BinOp(l, op, r) => {
                 let (lt, rt) = operand_ty_pair(l, r, t);
-                // A zero divisor is NULL.
-                let divides =
-                    !matches!(op, BinOp::Div | BinOp::Mod) || matches!(r.as_ref(), BExpr::LitInt(n) if *n != 0);
+                // A zero divisor is NULL, and so is `i64::MIN / -1`.
+                let divides = match op {
+                    BinOp::Div | BinOp::Mod => match r.as_ref() {
+                        BExpr::LitInt(-1) => *op == BinOp::Mod || l.int_range(t).0 > i128::from(i64::MIN),
+                        BExpr::LitInt(n) => *n != 0,
+                        _ => false,
+                    },
+                    _ => true,
+                };
+                // A result outside its register is NULL.
+                let fits = self
+                    .arith_interval(t)
+                    .is_none_or(|((lo, hi), (min, max))| min <= lo && hi <= max);
                 divides
+                    && fits
                     && bin_types(*op, lt, rt)
                         .is_ok_and(|t| t.result_check().is_none() && whole(l, lt, t.l) && whole(r, rt, t.r))
             }
@@ -922,7 +1014,21 @@ impl<R> BExpr<R> {
                 let (tys, blend) = blended(results.clone(), t);
                 results.zip(&tys).all(|(e, ty)| whole(e, *ty, blend))
             }
-            // The numeric kernels, LIKE and TRIM introduce no NULL of their own.
+            // An integer NEG or ABS of its register's least value has none;
+            // every other numeric kernel, LIKE and TRIM introduce no NULL of
+            // their own.
+            BExpr::Func {
+                f: NumFunc::Unary(FloatUnaryOp::Neg | FloatUnaryOp::Abs),
+                arg,
+            } if matches!(RegClass::of(arg.infer_ty(t)), RegClass::Int | RegClass::Dec(_)) => {
+                let (lo, hi) = arg.int_range(t);
+                let at_least = match reads_unsigned(arg.infer_ty(t)) {
+                    // Only zero negates into a U64; ABS keeps every one.
+                    true => matches!(self, BExpr::Func { f: NumFunc::Unary(FloatUnaryOp::Abs), .. }) || hi == 0,
+                    false => lo > i128::from(i64::MIN),
+                };
+                go(arg) && at_least
+            }
             BExpr::Func { arg, .. } | BExpr::Like { s: arg, .. } | BExpr::TrimCall { s: arg, .. } => go(arg),
             BExpr::Calendar { op, arg } => !op.may_null() && go(arg),
             // Each item is compared with `inner` as `=` compares the pair.

@@ -116,6 +116,18 @@ fn join_key_rules() {
     let over_cap = format!("SELECT * FROM wide_a JOIN wide_b ON {}", on.join(" AND "));
     let at_cap = format!("SELECT * FROM wide_a JOIN wide_b ON {}", on[..n - 1].join(" AND "));
     view(&cat, &at_cap);
+    // An equality key between exact numbers of two types keys at the finer
+    // scale, whatever side the coarser one is on, below a subquery too.
+    for body in [
+        "SELECT x.id FROM x JOIN xd ON x.price = xd.q3",
+        "SELECT x.id FROM x JOIN xd ON xd.q3 = x.i",
+        "SELECT x.id FROM x LEFT JOIN xd ON x.price = xd.q3",
+        "SELECT x.id FROM x, xd WHERE x.i = xd.q3",
+        "SELECT x.id FROM x WHERE x.price IN (SELECT q3 FROM xd)",
+        "SELECT x.price FROM x UNION SELECT q3 FROM xd",
+    ] {
+        view(&cat, body);
+    }
     // A 60-column output over a 66-column join frame: the WHERE reads six right
     // columns the projection drops.
     let (l, r) = (
@@ -169,8 +181,11 @@ fn join_key_rules() {
             ),
             ("SELECT * FROM a FULL JOIN b ON a.v <> b.w", "may be keyless"),
             ("SELECT * FROM ty JOIN w ON ty.s < w.s", "order-preserving"),
-            ("SELECT x.id FROM x JOIN xd ON x.price = xd.q3", "same scale"),
-            ("SELECT x.id FROM x JOIN xd ON x.i = xd.q3", "same scale"),
+            // An equality key between scales is CAST to one; a range bound is not.
+            (
+                "SELECT x.id FROM x JOIN xd ON x.id = xd.id AND x.price < xd.q3",
+                "same scale",
+            ),
             (
                 "SELECT a.id FROM a JOIN b USING (v)",
                 "not found on the right of the join",
@@ -685,7 +700,7 @@ fn scalar_expression_rules() {
         format!("SELECT {q7} AS k, COUNT(*) AS n FROM xd GROUP BY {q7}"),
         format!("SELECT SUM({q7}) AS s FROM xd"),
         format!("SELECT id, SUM({q7}) OVER (PARTITION BY id) AS s FROM xd"),
-        format!("SELECT id, COUNT(*) OVER (PARTITION BY {q7}) AS n FROM xd"),
+        format!("SELECT id, COUNT(*) OVER (ORDER BY {q7}) AS n FROM xd"),
     ] {
         let sql = format!("CREATE VIEW v AS {body}");
         assert_eq!(

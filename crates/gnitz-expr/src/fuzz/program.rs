@@ -19,10 +19,10 @@ fn program_fuzz() {
         let Ok(program) = LogicalProgram::from_blob(blob) else {
             return;
         };
-        if let Ok(mut filter) = program.resolve_filter(&schema) {
+        if let Ok(mut filter) = program.resolve_filter(&schema, crate::OnEvalError::Null) {
             arms_agree(&mut filter, &rows, |f, mb| filter_verdicts(f, mb));
         }
-        if let Ok(mut scalar) = program.resolve_scalar(&schema) {
+        if let Ok(mut scalar) = program.resolve_scalar(&schema, crate::OnEvalError::Null) {
             arms_agree(&mut scalar, &rows, |s, mb| {
                 scalar_cells(s, mb, |cell| match cell {
                     ScalarCell::Int(v) => Ok(v),
@@ -30,7 +30,7 @@ fn program_fuzz() {
                 })
             });
         }
-        if let Ok((mut map, _)) = program.resolve_map(&schema, &schema) {
+        if let Ok((mut map, _)) = program.resolve_map(&schema, &schema, crate::OnEvalError::Null) {
             arms_agree(&mut map, &rows, |m, mb| map_cells(m, &schema, mb));
         }
     });

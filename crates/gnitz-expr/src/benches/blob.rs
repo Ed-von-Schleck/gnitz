@@ -15,6 +15,7 @@ fn from_blob_bench() {
     let blob = result_prog(instrs, consts).to_blob_bytes();
     meter.pass("from_blob_bench", "IN list", n, || {
         let prog = LogicalProgram::from_blob(std::hint::black_box(&blob)).expect("decodes");
-        prog.resolve_filter(&schema).expect("resolves")
+        prog.resolve_filter(&schema, crate::OnEvalError::Null)
+            .expect("resolves")
     });
 }

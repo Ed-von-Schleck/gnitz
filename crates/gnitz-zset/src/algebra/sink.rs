@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 
-use gnitz_expr::RowFilter;
+use gnitz_expr::{OnEvalError, RowFilter};
 
 use gnitz_wire::{ReadSink, RowsCut, SinkKind};
 
@@ -51,12 +51,18 @@ struct TopK {
 impl SinkPlan {
     /// `sink` over `src_schema`, refused for a sink the schema cannot serve — a
     /// corrupt request: the client pre-compiled the identical program at plan
-    /// time. `group_cap` bounds a fold's distinct groups.
-    pub fn from_wire(src_schema: &SchemaDescriptor, sink: &ReadSink, group_cap: usize) -> Result<Self, String> {
+    /// time. `group_cap` bounds a fold's distinct groups, and `on_error` is what
+    /// an evaluation error does to its map.
+    pub fn from_wire(
+        src_schema: &SchemaDescriptor,
+        sink: &ReadSink,
+        group_cap: usize,
+        on_error: OnEvalError,
+    ) -> Result<Self, String> {
         let map = sink
             .map
             .as_ref()
-            .map(|m| MapPlan::from_compute_map(src_schema, m))
+            .map(|m| MapPlan::from_compute_map(src_schema, m, on_error))
             .transpose()?;
         let sink_in = map.as_ref().map_or(*src_schema, |m| *m.output_schema());
         let kind = match &sink.kind {
@@ -87,6 +93,11 @@ impl SinkPlan {
             }
         };
         Ok(SinkPlan { map, kind })
+    }
+
+    /// The first evaluation error a mapped value of a pushed row met.
+    pub fn failure(&self) -> Option<gnitz_expr::EvalError> {
+        self.map.as_ref().and_then(MapPlan::failure)
     }
 
     /// The layout [`Self::finish`] emits.

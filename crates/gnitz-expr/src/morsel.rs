@@ -13,7 +13,9 @@ use std::fmt;
 
 use crate::chars::{char_count, char_offset, char_offset_back, reverse_chars};
 use crate::map::{Emit, EmitStore};
-use crate::program::{FloatUnaryOp, IntArithOp, IntUnaryOp, PAYLOAD_SLOTS};
+use crate::program::{
+    EvalError, FailInfo, FailOrigin, FailRule, FloatUnaryOp, IntArithOp, IntUnaryOp, PAYLOAD_SLOTS, regs_of,
+};
 use crate::search::{fields, find, lit_eq};
 use crate::simd::{self, LanePred, Level, decode_f64, encode_f64};
 use crate::{
@@ -53,7 +55,7 @@ fn float_to_int(x: f64, (lo, hi): (f64, f64), unsigned: bool) -> Option<i64> {
 
 pub(crate) const MORSEL: usize = 256;
 const _: () = assert!(MORSEL.is_multiple_of(64), "a morsel owns whole bitmap words");
-const NULL_WORDS_PER_REG: usize = MORSEL / 64;
+pub(crate) const NULL_WORDS_PER_REG: usize = MORSEL / 64;
 
 // ---------------------------------------------------------------------------
 // EvalScratch — the SoA register file for batch evaluation
@@ -76,6 +78,11 @@ struct RegBuf {
     /// Packed truth bits, what a boolean reader reads. Bits past a morsel's last
     /// row are undefined.
     bools: [u64; NULL_WORDS_PER_REG],
+    /// A row's bit set where an evaluation error reaches the value
+    /// ([`crate::program::FailRule`]). Zero for the scratch's life outside
+    /// [`ResolvedProgram::fail_regs`](crate::program::ResolvedProgram::fail_regs).
+    /// Bits past a morsel's last row are undefined.
+    fails: [u64; NULL_WORDS_PER_REG],
 }
 
 /// A resolved program and the register file built for it.
@@ -100,6 +107,8 @@ struct EvalScratch {
     str_views: Vec<[StrView; MORSEL]>,
     /// The program's constant bytes, then the bytes this morsel computed.
     str_arena: Vec<u8>,
+    /// Whether a failure word may be set: the last morsel raised one.
+    fails_dirty: bool,
 }
 
 /// String register `reg`'s first `m` views, cut from the flattened file, which
@@ -170,19 +179,45 @@ impl Evaluator {
             start,
             m: 0,
             level: *level,
+            raised: std::cell::Cell::new(false),
         };
         for rel_start in (0..n).step_by(MORSEL) {
             let m = MORSEL.min(n - rel_start);
             morsel.start = start + rel_start;
             morsel.m = m;
+            // A morsel starts with no failure word set, its kernels raise their
+            // own, and where one did, one pass in register order carries every
+            // operand's into its readers. Out of the instruction loop, which a
+            // step per instruction slows for every program
+            // (`filter_kernel_bench`); and only past a morsel that raised one,
+            // which the usual morsel did not.
+            if scratch.fails_dirty {
+                for r in regs_of(prog.fail_regs) {
+                    scratch.regs[r as usize].fails = [0; NULL_WORDS_PER_REG];
+                }
+            }
+            morsel.raised.set(false);
             eval_morsel(&morsel, scratch);
+            let raised = morsel.raised.get();
+            if raised {
+                for r in regs_of(prog.fail_regs) {
+                    carry_failures(prog, &mut scratch.regs, r, m.div_ceil(64));
+                }
+            }
+            scratch.fails_dirty = raised;
             debug_assert!(
                 (scratch.regs.iter().enumerate())
                     .all(|(r, reg)| prog.may_null(r as u16) || reg.nulls == [0; NULL_WORDS_PER_REG]),
                 "a null word was written outside null_regs",
             );
-            f(rel_start, &MorselOut { scratch, bufs, m });
+            f(rel_start, &MorselOut { prog, scratch, bufs, m, raised });
         }
+    }
+
+    /// Whether an evaluation error can reach register `reg`'s value and is
+    /// kept: see [`ResolvedProgram::fail_regs`].
+    pub(crate) fn may_fail(&self, reg: usize) -> bool {
+        self.prog.may_fail(reg as u16)
     }
 
     #[cfg(test)]
@@ -193,8 +228,8 @@ impl Evaluator {
     /// Test hook: track the null words of the registers in `null_regs`, its
     /// kernels at `level`. Sound for any superset of the resolved mask.
     #[cfg(test)]
-    pub(crate) fn set_arm(&mut self, null_regs: u64, level: Level) {
-        self.prog.null_regs = null_regs;
+    pub(crate) fn set_arm(&mut self, null_regs: crate::program::RegMask, level: Level) {
+        self.prog.set_null_regs(null_regs);
         self.level = level;
         self.scratch = EvalScratch::new(&self.prog, level);
     }
@@ -208,6 +243,7 @@ impl EvalScratch {
             lanes: [0; MORSEL],
             nulls: [0; NULL_WORDS_PER_REG],
             bools: [0; NULL_WORDS_PER_REG],
+            fails: [0; NULL_WORDS_PER_REG],
         };
         let mut regs = vec![ZERO; prog.num_regs as usize];
         let mut str_views = vec![[StrView::default(); MORSEL]; prog.str_lanes as usize];
@@ -221,22 +257,27 @@ impl EvalScratch {
         for &(dst, off, len) in &prog.const_str_regs {
             str_views[dst as usize].fill(StrView::at(SRC_ARENA, off as usize, len as usize));
         }
-        for dst in gnitz_wire::BitIter(prog.const_nulls) {
-            regs[dst].nulls.fill(u64::MAX);
+        for dst in regs_of(prog.const_nulls) {
+            regs[dst as usize].nulls.fill(u64::MAX);
         }
         EvalScratch {
             regs,
             str_views,
             str_arena: prog.const_arena.clone(),
+            fails_dirty: false,
         }
     }
 }
 
 /// One morsel's results, read out of the register file.
 pub(crate) struct MorselOut<'a> {
+    prog: &'a ResolvedProgram,
     scratch: &'a EvalScratch,
     bufs: Regions<'a>,
     m: usize,
+    /// Whether an evaluation error reached a register in this morsel: none can
+    /// under [`crate::OnEvalError::Null`].
+    raised: bool,
 }
 
 impl MorselOut<'_> {
@@ -257,18 +298,61 @@ impl MorselOut<'_> {
         }
     }
 
-    /// The first row of this morsel where register `reg` is NULL and register
-    /// `src` is not.
-    pub(crate) fn first_nulled(&self, reg: usize, src: usize) -> Option<usize> {
+    /// Whether an evaluation error reached any register in this morsel.
+    #[inline(always)]
+    pub(crate) fn raised(&self) -> bool {
+        self.raised
+    }
+
+    /// Register `reg`'s failure words for this morsel's rows: bit `i` set where
+    /// an evaluation error reaches row `i`'s value. Bits past the morsel's last
+    /// row are cleared.
+    pub(crate) fn fail_words(&self, reg: usize) -> impl Iterator<Item = u64> + '_ {
         let words = self.m.div_ceil(64);
-        let (r, s) = (
-            &self.scratch.regs[reg].nulls[..words],
-            &self.scratch.regs[src].nulls[..words],
-        );
-        r.iter().zip(s).enumerate().find_map(|(w, (&r, &s))| {
-            let nulled = r & !s & low_bits_mask(self.m - w * 64);
-            (nulled != 0).then(|| w * 64 + nulled.trailing_zeros() as usize)
-        })
+        (self.scratch.regs[reg].fails[..words].iter().enumerate()).map(|(w, &f)| f & low_bits_mask(self.m - w * 64))
+    }
+
+    /// Whether an evaluation error reaches register `reg`'s value in row `i`.
+    pub(crate) fn failed(&self, reg: usize, i: usize) -> bool {
+        null_word_get(self.scratch.regs[reg].fails[i / 64], i % 64)
+    }
+
+    /// The first row of this morsel where an evaluation error reaches register
+    /// `reg`'s value.
+    pub(crate) fn first_failed(&self, reg: usize) -> Option<usize> {
+        (self.fail_words(reg).enumerate()).find_map(|(w, f)| (f != 0).then(|| w * 64 + f.trailing_zeros() as usize))
+    }
+
+    /// The evaluation error that reaches register `reg` in row `i`: followed
+    /// back through the operands that carry it, as each register's
+    /// [`FailRule`] carried it forward, to the register that raised it.
+    pub(crate) fn failure(&self, mut reg: usize, i: usize) -> EvalError {
+        let regs = &self.scratch.regs;
+        let failed = |r: u16| null_word_get(regs[r as usize].fails[i / 64], i % 64);
+        loop {
+            debug_assert!(failed(reg as u16), "no failure reaches register {reg} in row {i}");
+            let FailInfo { rule, origin } = self.prog.fails[reg];
+            let from = match rule {
+                FailRule::Union(mask) => regs_of(mask).find(|&r| failed(r)),
+                FailRule::Select { cond, a, b } => {
+                    let c = &regs[cond as usize];
+                    let take_a = null_word_get(c.bools[i / 64] & !c.nulls[i / 64], i % 64);
+                    [cond, if take_a { a } else { b }].into_iter().find(|&r| failed(r))
+                }
+                FailRule::Bool { a, b, is_or: _ } | FailRule::Skip { a, b } => [a, b].into_iter().find(|&r| failed(r)),
+            };
+            match (from, origin) {
+                (Some(r), _) => reg = r as usize,
+                (None, Some(FailOrigin::Fixed(e))) => return e,
+                (None, Some(FailOrigin::Quotient { divisor })) => {
+                    return match regs[divisor as usize].lanes[i] {
+                        0 => EvalError::DivisionByZero,
+                        _ => EvalError::Overflow,
+                    };
+                }
+                (None, None) => unreachable!("register {reg} carries a failure none of its operands do"),
+            }
+        }
     }
 
     /// Register `reg`'s values for this morsel's rows, in row order.
@@ -391,6 +475,8 @@ struct Morsel<'a> {
     m: usize,
     /// The instruction set [`crate::simd`]'s kernels run at.
     level: Level,
+    /// Whether a kernel raised a failure word in this morsel.
+    raised: std::cell::Cell<bool>,
 }
 
 impl Morsel<'_> {
@@ -430,7 +516,7 @@ impl<'s, 'a> Regs<'s, 'a> {
     /// The register file split at destination `d`.
     #[inline(always)]
     fn at(self, d: u16) -> Step<'s, 'a> {
-        let EvalScratch { regs, str_views, str_arena } = self.x;
+        let EvalScratch { regs, str_views, str_arena, .. } = self.x;
         let (below, rest) = regs.split_at_mut(d as usize);
         Step {
             mo: self.mo,
@@ -486,11 +572,19 @@ impl<'s> Step<'s, '_> {
         assert!(
             self.mo.prog.may_null(self.d),
             "a kernel raised a failure flag outside null_regs: \
-             its `Operands` entry does not set `makes_null`"
+             its `Operands` entry names no failure"
         );
         let mut failed = [0u64; NULL_WORDS_PER_REG];
         pack_bytes(bad, &mut failed);
         let words = self.words();
+        // A row a NULL operand already made NULL raises nothing: its lane held
+        // no value of its own.
+        if self.mo.prog.may_fail(self.d) {
+            self.mo.raised.set(true);
+            for ((e, &n), f) in self.rd.fails[..words].iter_mut().zip(&self.rd.nulls).zip(failed) {
+                *e |= f & !n;
+            }
+        }
         for (n, f) in self.rd.nulls[..words].iter_mut().zip(failed) {
             *n |= f;
         }
@@ -787,6 +881,32 @@ impl Regs<'_, '_> {
         s.pack_bools();
     }
 
+    /// [`Self::lanes_or_null`] for an opcode whose failure is a sign bit: `f`
+    /// returns `(value, flag)`, the row failed where `flag` is negative. The
+    /// flags of a morsel OR into one word, which keeps the value loop as
+    /// vectorized as [`Self::lanes`]'s; only a morsel where some row failed
+    /// runs `f` again to say which (`expr_kernel_bench`).
+    #[inline(never)]
+    fn lanes_or_null_sign<const N: usize>(self, d: u16, srcs: [u16; N], f: impl Fn([i64; N]) -> (i64, i64)) {
+        let mut s = self.at(d);
+        let (ins, m) = (srcs.map(|r| s.reg(r)), s.m);
+        let mut any = 0i64;
+        map_lanes(&mut s.rd.lanes[..m], ins.map(|r| &r.lanes[..m]), |r, x| {
+            let (val, flag) = f(x);
+            *r = val;
+            any |= flag;
+        });
+        s.or_nulls(srcs);
+        if any < 0 {
+            let mut bad = [0u8; MORSEL];
+            for (i, b) in bad[..m].iter_mut().enumerate() {
+                *b = (f(ins.map(|r| r.lanes[i])).1 < 0) as u8;
+            }
+            s.or_failures(&bad);
+        }
+        s.pack_bools();
+    }
+
     /// [`Self::lanes`] for a predicate; a bit_only destination takes its packed
     /// bits straight off the operands (`cmp_value` of `expr_kernel_bench`).
     /// Inlined always, per `filter_kernel_bench`'s `nullable` and `literals`.
@@ -804,16 +924,21 @@ impl Regs<'_, '_> {
 
     /// `IntArith`'s `Div` (`MOD = false`) and `Mod`, over the four
     /// (operator × signedness) whole loops — neither branch is inside the row
-    /// loop; a U64 destination divides unsigned. A zero divisor is substituted with 1 and the row marked NULL, so
-    /// `wrapping_*` never divides by zero and `i64::MIN / -1` wraps rather than
-    /// trapping.
+    /// loop; a U64 destination divides unsigned. A zero divisor is substituted
+    /// with 1 and the row marked NULL, so `wrapping_*` never divides by zero;
+    /// `i64::MIN / -1`, whose quotient leaves `i64`, is NULL too, and
+    /// `i64::MIN % -1` is 0.
     #[inline]
     fn int_divmod<const MOD: bool>(self, d: u16, a: u16, b: u16) {
         if !self.mo.prog.is_u64(d) {
             self.lanes_or_null(d, [a, b], |[x, y]| {
                 let is_zero = y == 0;
                 let dd = if is_zero { 1 } else { y };
-                (if MOD { x.wrapping_rem(dd) } else { x.wrapping_div(dd) }, is_zero)
+                let overflows = !MOD && x == i64::MIN && y == -1;
+                (
+                    if MOD { x.wrapping_rem(dd) } else { x.wrapping_div(dd) },
+                    is_zero | overflows,
+                )
             })
         } else {
             self.lanes_or_null(d, [a, b], |[x, y]| {
@@ -1015,7 +1140,7 @@ impl Regs<'_, '_> {
             };
         }
         // The fail flag is a negative length, so the no-FOR form has none —
-        // matching its `Operands` entry, which leaves `makes_null` unset.
+        // matching its `Operands` entry, which names no failure.
         s.or_nulls([Some(si), Some(start), len].into_iter().flatten());
         s.or_failures(&bad);
     }
@@ -1351,6 +1476,15 @@ fn eval_morsel(morsel: &Morsel<'_>, scratch: &mut EvalScratch) {
                 s.pack_bools();
             }
 
+            Instr::LoadPayloadWideFloat { pi } => {
+                let mut s = k.at(dst);
+                for (r, c) in s.rd.lanes[..m].iter_mut().zip(bufs.cells::<16>(pi, start, m)) {
+                    *r = encode_f64(i128::from_le_bytes(*c) as f64);
+                }
+                s.load_nulls(1u64 << pi);
+                s.pack_bools();
+            }
+
             // A PK column undoes the OPK encoding; it is never NULL.
             Instr::LoadPk { off, fi } => {
                 let mut s = k.at(dst);
@@ -1370,41 +1504,95 @@ fn eval_morsel(morsel: &Morsel<'_>, scratch: &mut EvalScratch) {
             // ----------------------------------------------------------------
             // The operator match is OUTSIDE the row loop, so each arm is its own
             // branch-free loop.
-            Logical(L::IntArith { op, a: Reg(a), b: Reg(b) }) => match op {
-                IntArithOp::Add => k.lanes(dst, [a, b], |[x, y]| x.wrapping_add(y)),
-                IntArithOp::Sub => k.lanes(dst, [a, b], |[x, y]| x.wrapping_sub(y)),
-                IntArithOp::Mul => k.lanes(dst, [a, b], |[x, y]| x.wrapping_mul(y)),
-                IntArithOp::Div => k.int_divmod::<false>(dst, a, b),
-                IntArithOp::Mod => k.int_divmod::<true>(dst, a, b),
-            },
-            Logical(L::IntUnary { op, a: Reg(a) }) => match op {
-                IntUnaryOp::Neg => k.lanes(dst, [a], |[x]| x.wrapping_neg()),
-                IntUnaryOp::Abs => k.lanes(dst, [a], |[x]| x.wrapping_abs()),
-                IntUnaryOp::Sign if !prog.is_u64(a) => k.lanes(dst, [a], |[x]| x.signum()),
-                IntUnaryOp::Sign => k.lanes(dst, [a], |[x]| (x != 0) as i64),
+            // A result outside the destination's range is NULL. Over two
+            // signed operands the arithmetic is i64's own. A U64 operand makes
+            // the destination a U64 (`U64Rule::FromOperands`): over two it is
+            // u64's own, and over one each operand is taken at its own
+            // signedness into i128, where no `+ - *` of two 64-bit values
+            // overflows.
+            Logical(L::IntArith { op, a: Reg(a), b: Reg(b) }) => {
+                debug_assert_eq!(prog.is_u64(dst), prog.is_u64(a) || prog.is_u64(b));
+                macro_rules! unsigned {
+                    ($f:ident) => {
+                        k.lanes_or_null(dst, [a, b], |[x, y]| {
+                            let (r, o) = (x as u64).$f(y as u64);
+                            (r as i64, o)
+                        })
+                    };
+                }
+                macro_rules! mixed {
+                    ($op:tt, $ta:ty, $tb:ty) => {
+                        k.lanes_or_null(dst, [a, b], |[x, y]| {
+                            let v = i128::from(x as $ta) $op i128::from(y as $tb);
+                            u64::try_from(v).map_or((0, true), |u| (u as i64, false))
+                        })
+                    };
+                }
+                use IntArithOp as Op;
+                match (op, prog.is_u64(a), prog.is_u64(b)) {
+                    (Op::Div, _, _) => k.int_divmod::<false>(dst, a, b),
+                    (Op::Mod, _, _) => k.int_divmod::<true>(dst, a, b),
+                    // An overflow flips the sign away from both operands' (add)
+                    // or the minuend's where the operands differ in sign (sub).
+                    (Op::Add, false, false) => k.lanes_or_null_sign(dst, [a, b], |[x, y]| {
+                        let r = x.wrapping_add(y);
+                        (r, (x ^ r) & (y ^ r))
+                    }),
+                    (Op::Sub, false, false) => k.lanes_or_null_sign(dst, [a, b], |[x, y]| {
+                        let r = x.wrapping_sub(y);
+                        (r, (x ^ y) & (x ^ r))
+                    }),
+                    (Op::Mul, false, false) => k.lanes_or_null(dst, [a, b], |[x, y]| x.overflowing_mul(y)),
+                    (Op::Add, true, true) => unsigned!(overflowing_add),
+                    (Op::Sub, true, true) => unsigned!(overflowing_sub),
+                    (Op::Mul, true, true) => unsigned!(overflowing_mul),
+                    (Op::Add, true, false) => mixed!(+, u64, i64),
+                    (Op::Sub, true, false) => mixed!(-, u64, i64),
+                    (Op::Mul, true, false) => mixed!(*, u64, i64),
+                    (Op::Add, false, true) => mixed!(+, i64, u64),
+                    (Op::Sub, false, true) => mixed!(-, i64, u64),
+                    (Op::Mul, false, true) => mixed!(*, i64, u64),
+                }
+            }
+            Logical(L::IntUnary { op, a: Reg(a) }) => match (op, prog.is_u64(a)) {
+                // Only `i64::MIN` is negative with its negation, and its
+                // absolute value negative.
+                (IntUnaryOp::Neg, false) => k.lanes_or_null_sign(dst, [a], |[x]| {
+                    let r = x.wrapping_neg();
+                    (r, x & r)
+                }),
+                // Only zero negates into a U64.
+                (IntUnaryOp::Neg, true) => k.lanes_or_null(dst, [a], |[x]| (0, x != 0)),
+                (IntUnaryOp::Abs, false) => k.lanes_or_null_sign(dst, [a], |[x]| {
+                    let r = x.wrapping_abs();
+                    (r, r)
+                }),
+                (IntUnaryOp::Abs, true) => k.lanes_or_null(dst, [a], |[x]| (x, false)),
+                (IntUnaryOp::Sign, false) => k.lanes(dst, [a], |[x]| x.signum()),
+                (IntUnaryOp::Sign, true) => k.lanes(dst, [a], |[x]| (x != 0) as i64),
             },
             // One loop per (op, unit), so each inlines `calendar::eval` as that
             // op's arithmetic alone. An op that may NULL runs through the fail mask.
             Logical(L::Calendar { op, a: Reg(a), micros }) => {
                 macro_rules! per_op {
-                    ($($v:ident)*) => {
-                        match (op, micros) {
-                            $(
-                                (CalendarOp::$v, true) => per_op!(@arm $v, true),
-                                (CalendarOp::$v, false) => per_op!(@arm $v, false),
-                            )*
-                        }
-                    };
-                    (@arm $v:ident, $m:literal) => {
-                        if const { CalendarOp::$v.may_null() } {
-                            k.lanes_or_null(dst, [a], |[x]| calendar::eval(CalendarOp::$v, x, $m))
-                        } else {
-                            k.lanes(dst, [a], |[x]| calendar::eval(CalendarOp::$v, x, $m).0)
-                        }
-                    };
-                }
+                ($($v:ident)*) => {
+                    match (op, micros) {
+                        $(
+                            (CalendarOp::$v, true) => per_op!(@arm $v, true),
+                            (CalendarOp::$v, false) => per_op!(@arm $v, false),
+                        )*
+                    }
+                };
+                (@arm $v:ident, $m:literal) => {
+                    if const { CalendarOp::$v.may_null() } {
+                        k.lanes_or_null(dst, [a], |[x]| calendar::eval(CalendarOp::$v, x, $m))
+                    } else {
+                        k.lanes(dst, [a], |[x]| calendar::eval(CalendarOp::$v, x, $m).0)
+                    }
+                };
+            }
                 per_op!(Year Quarter Month Week Day Dow Isodow Doy Hour Minute Second Epoch TruncYear
-                    TruncQuarter TruncMonth TruncWeek TruncDay TruncHour TruncMinute TruncSecond ToMicros ToDays)
+                TruncQuarter TruncMonth TruncWeek TruncDay TruncHour TruncMinute TruncSecond ToMicros ToDays)
             }
             Logical(L::FloatUnary { op, a: Reg(a) }) => match op {
                 FloatUnaryOp::Neg => k.lanes(dst, [a], |[x]| encode_f64(-decode_f64(x))),
@@ -1665,6 +1853,7 @@ fn eval_morsel(morsel: &Morsel<'_>, scratch: &mut EvalScratch) {
                 | L::StrColPrefix { .. }
                 | L::IntInSet { .. }
                 | L::LoadColStr { .. }
+                | L::WideColToFloat { .. }
                 | L::StrTrim { .. }
                 | L::StrLike { .. },
             ) => unreachable!("resolution lowers {instr:?}"),
@@ -1939,6 +2128,46 @@ fn eval_morsel(morsel: &Morsel<'_>, scratch: &mut EvalScratch) {
                     let field = idx.and_then(|i| fields(s, d).nth(i));
                     Some(field.map_or(StrView::default(), |(lo, hi)| vs.sub(lo, hi - lo)))
                 })
+            }
+        }
+    }
+}
+
+/// Carry register `d`'s operands' failure words into its own, by its
+/// [`FailRule`], over its kernel's own.
+#[inline(never)]
+fn carry_failures(prog: &ResolvedProgram, regs: &mut [RegBuf], d: u16, words: usize) {
+    let (below, rest) = regs.split_at_mut(d as usize);
+    let rd = &mut rest[0];
+    match prog.fails[d as usize].rule {
+        FailRule::Union(mask) => {
+            for r in regs_of(mask) {
+                for (e, &f) in rd.fails[..words].iter_mut().zip(&below[r as usize].fails) {
+                    *e |= f;
+                }
+            }
+        }
+        FailRule::Select { cond, a, b } => {
+            let (c, a, b) = (&below[cond as usize], &below[a as usize], &below[b as usize]);
+            for w in 0..words {
+                let take_a = c.bools[w] & !c.nulls[w];
+                rd.fails[w] |= c.fails[w] | (take_a & a.fails[w]) | (!take_a & b.fails[w]);
+            }
+        }
+        FailRule::Skip { a, b } => {
+            let (a, b) = (&below[a as usize], &below[b as usize]);
+            for w in 0..words {
+                rd.fails[w] |= (a.fails[w] | b.fails[w]) & rd.nulls[w];
+            }
+        }
+        FailRule::Bool { a, b, is_or } => {
+            let (a, b) = (&below[a as usize], &below[b as usize]);
+            // A definite operand of the settling value — TRUE for OR, FALSE for
+            // AND — decides the result whatever the other one raised.
+            let settles =
+                |r: &RegBuf, w: usize| !r.nulls[w] & !r.fails[w] & if is_or { r.bools[w] } else { !r.bools[w] };
+            for w in 0..words {
+                rd.fails[w] |= (a.fails[w] & !settles(b, w)) | (b.fails[w] & !settles(a, w));
             }
         }
     }

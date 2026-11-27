@@ -360,7 +360,7 @@ fn returning_a_relations_columns_replies_the_rows_written() {
         let Write::Insert { rows, returning: Some(mut map) } = insert(&cat, &sql).unwrap().write else {
             panic!("`{sql}` has no map")
         };
-        let out = map.apply(rows.clone());
+        let out = map.apply(rows.clone()).expect("the map refuses nothing");
         assert_eq!(out, rows, "`{sql}`");
         let schema = out.schema();
         let got: Vec<&str> = schema.columns().iter().map(|c| &*c.name).collect();

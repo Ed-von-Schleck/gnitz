@@ -336,7 +336,7 @@ fn is_null_arm_bench() {
         assert_eq!(f.null_regs(), 0, "{name}: must resolve no nullable register");
         // Also the arms' agreement check.
         passing_rows(&mut f, view);
-        for (arm, null_regs) in [("fast", 0), ("nullable", u64::MAX)] {
+        for (arm, null_regs) in [("fast", 0), ("nullable", u128::MAX)] {
             f.set_arm(null_regs, Level::new());
             meter.filter("is_null_arm_bench", &format!("{name}/{arm}"), &mut f, view);
         }
@@ -347,7 +347,7 @@ fn is_null_arm_bench() {
     let mut map = map_prog(&schema, &out, is_null_chain(0, 0), vec![Sink::Reg(Reg(0))], vec![]);
     map_rows(&mut map, &out, &spread);
     let mut dst = TestView::new(&out, n);
-    for (arm, null_regs) in [("fast", 0), ("nullable", u64::MAX)] {
+    for (arm, null_regs) in [("fast", 0), ("nullable", u128::MAX)] {
         map.set_arm(null_regs, Level::new());
         meter.levels("is_null_arm_bench", &format!("map/{arm}"), n, &mut map, |m| {
             m.write_computed(&spread, 0, n, &mut dst, 0)
@@ -371,7 +371,7 @@ fn range_walk_bench() {
         key_image(TypeCode::I64, 100),
         key_image(TypeCode::I64, 600),
     );
-    let mut f = RowFilter::for_read(&[], Some(&range), &schema).expect("a walk");
+    let mut f = RowFilter::for_read(&[], Some(&range), &schema, crate::OnEvalError::Null).expect("a walk");
     filter_verdicts(&mut f, &view);
     meter.filter("range_walk_bench", "nullable I64 in [100, 600]", &mut f, &view);
 }
@@ -424,7 +424,9 @@ fn expr_kernel_bench() {
     let n = bench_rows();
     let run = |schema: &SchemaDescriptor, view: &TestView, shapes: Vec<Shape>| {
         for (name, prog, out) in shapes {
-            let (mut ev, _) = prog.resolve_map(schema, &out).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let (mut ev, _) = prog
+                .resolve_map(schema, &out, crate::OnEvalError::Null)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
             let mut dst = TestView::new(&out, n);
             meter.levels("expr_kernel_bench", &name, n, &mut ev, |ev| {
                 dst.clear_blob();
@@ -438,10 +440,21 @@ fn expr_kernel_bench() {
     let pattern = |p: &str| vec![LikePattern::encode(p, None).unwrap().as_bytes().to_vec()];
 
     // The shapes over two integer columns, once nullable and once NOT NULL: the
-    // blend, the extremum and the compare on either arm, and `GREATEST` over
-    // floats, which orders by `total_cmp`.
+    // blend, the extremum and the compare on either arm, `GREATEST` over
+    // floats, which orders by `total_cmp`, and the checked integer arithmetic.
     let pairs = |suffix: &str| {
+        let arith = |name: &str, op| {
+            slot(
+                format!("{name}{suffix}"),
+                vec![c1, c2, L::IntArith { op, a: r(0), b: r(1) }],
+                vec![],
+                T::I64,
+            )
+        };
         vec![
+            arith("add", IntArithOp::Add),
+            arith("sub", IntArithOp::Sub),
+            arith("mul", IntArithOp::Mul),
             slot(
                 format!("select{suffix}"),
                 vec![

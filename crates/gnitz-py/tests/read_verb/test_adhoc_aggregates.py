@@ -285,26 +285,21 @@ _CASES = [
     ("SELECT s, COUNT(v) AS cv, SUM(v) AS sv, MIN(v) AS mv FROM hg GROUP BY s",
      {("a", 1, 1, 1): 1, ("b", 1, 7, 7): 1, ("c", 0, None, None): 1, (None, 0, None, None): 1}),
 
-    # AVG reads its SUM accumulator at the declared type. The client combines
-    # integer SUM partials into an i64 whose bit pattern is the sum mod 2^64. A
-    # SUM over a `BIGINT UNSIGNED` source is declared U64, so past 2^63 that bit
-    # pattern reads correctly only as unsigned — and AVG divides the value,
-    # where SUM's render only reinterprets its bits. cat = 1's two 2^63 cells
-    # wrap to 0; cat = 3 sums two 2^64-1 cells to 2^64-2, which has no exact f64
-    # image and rounds to 2^64, so its average is 2^63 — and a signed read of
-    # the accumulator would render it negative.
+    # A SUM over a `BIGINT UNSIGNED` source is exact past 2^63, carried as a
+    # 128-bit sum, so its AVG is the true average: cat = 1's two 2^63 cells
+    # average 2^63, and cat = 3's two 2^64-1 cells 2^64-1, which rounds to 2^64
+    # in f64. A signed read of the sum would render it negative.
     ("SELECT cat, AVG(u) AS a FROM hg GROUP BY cat",
-     {(1, 0.0): 1, (2, 5.0): 1, (3, 9.223372036854776e18): 1}),
+     {(1, 9.223372036854776e18): 1, (2, 5.0): 1, (3, 1.8446744073709552e19): 1}),
     # The same accumulator with no group columns at all.
-    ("SELECT AVG(u) AS a FROM hg WHERE cat = 3", {(9.223372036854776e18,): 1}),
-    # One 2^64-1 cell does not wrap, so its true average is representable.
+    ("SELECT AVG(u) AS a FROM hg WHERE cat = 3", {(1.8446744073709552e19,): 1}),
     ("SELECT AVG(u) AS a FROM hg WHERE pk = 5", {(1.8446744073709552e19,): 1}),
     # HAVING and the render read one accumulator, so a mis-signed render
     # disagrees with the predicate that kept it.
     ("SELECT cat, AVG(u) AS a FROM hg GROUP BY cat HAVING AVG(u) > 1.0",
-     {(2, 5.0): 1, (3, 9.223372036854776e18): 1}),
-    # SUM's raw-bits render wraps to the u64.
-    ("SELECT cat, SUM(u) AS t FROM hg WHERE cat = 3 GROUP BY cat", {(3, _U64_MAX - 1): 1}),
+     {(1, 9.223372036854776e18): 1, (2, 5.0): 1, (3, 1.8446744073709552e19): 1}),
+    # SUM renders the u64 its 128-bit sum narrows to, up to the last one.
+    ("SELECT cat, SUM(u) AS t FROM hg WHERE pk = 5 GROUP BY cat", {(3, _U64_MAX): 1}),
     # What the unsigned read must not disturb: a signed source (every non-U64
     # integer widens to the same signed accumulator), an all-NULL group, and the
     # global ground row.
@@ -378,14 +373,14 @@ def test_the_register_cap_is_located_not_pinned(src):
     def having(k):
         return f"SELECT cat FROM hg GROUP BY cat HAVING {conjunct_ladder('cat', k)}"
 
-    k = first_rejected(lambda k: rows(src, having(k)), range(1, 64))
+    k = first_rejected(lambda k: rows(src, having(k)), range(1, 128))
     assert _parity(src, having(k - 1)) == {(1,): 1}
 
     def having_in(n):
         items = ", ".join(repr(v) for v in ["a", *(f"v{i}" for i in range(1, n))])
         return f"SELECT s FROM hg GROUP BY s HAVING s IN ({items})"
 
-    n = first_rejected(lambda n: rows(src, having_in(n)), range(1, 64))
+    n = first_rejected(lambda n: rows(src, having_in(n)), range(1, 128))
     assert _parity(src, having_in(n - 1)) == {("a",): 1}
 
 

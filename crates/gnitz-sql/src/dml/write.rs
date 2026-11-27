@@ -94,10 +94,16 @@ pub(crate) async fn execute_write(client: &mut GnitzClient, plan: WritePlan) -> 
                 client.push(&*target, rows, mode).await?;
                 return Ok(SqlResult::RowsAffected { tag: "INSERT", count });
             };
+            // Computed before the push: an evaluation error in an item refuses
+            // the statement, which then writes nothing.
+            let computed = map.compute(&rows)?;
             // Unshared again once the push is sent; a transaction holding it costs a copy.
             let rows = Arc::new(rows);
             client.push(&*target, Arc::clone(&rows), mode).await?;
-            let batch = map.apply(Arc::unwrap_or_clone(rows));
+            let batch = match computed {
+                Some(batch) => batch,
+                None => map.passthrough(Arc::unwrap_or_clone(rows)),
+            };
             return Ok(SqlResult::Rows(ScanReply { batch, lsn: None }));
         }
         Write::Upsert { rows, mut set } => {

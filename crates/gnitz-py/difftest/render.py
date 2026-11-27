@@ -308,12 +308,29 @@ class RefDialect(Dialect):
     def int_div(self) -> str:
         return "/"
 
+    # Set while a view body renders: gnitz makes an evaluation error NULL in a
+    # view, and refuses a plain SELECT as Postgres does.
+    in_view = False
+
+    def create_view(self, rel):
+        self.in_view = True
+        try:
+            return super().create_view(rel)
+        finally:
+            self.in_view = False
+
+    def raises_on_zero(self, e) -> bool:
+        """Whether this engine raises on `e`'s zero divisor, as Postgres does."""
+        return True
+
     def e_Arith(self, e):
         if e.op not in "/%":
             return super().e_Arith(e)
         b = self.expr(e.b)
-        if self.gnitz_semantics("evaluation-error-is-null"):
+        if self.in_view and self.gnitz_semantics("evaluation-error-is-null"):
             b = f"NULLIF({b}, 0)"
+        elif not self.in_view and not self.raises_on_zero(e):
+            raise Abstain(f"{self.name} does not raise on a zero divisor of a {e.type} where Postgres does")
         op = self.int_div() if (e.op == "/" and e.type == INT) else e.op
         return f"({self.expr(e.a)} {op} {b})"
 
@@ -362,6 +379,10 @@ class DuckDB(RefDialect):
         # DuckDB's `/` of two integers is a DOUBLE; `//` truncates as Postgres's `/` does.
         return "//"
 
+    def raises_on_zero(self, e):
+        # Its integer `//` and `%` raise; a float `/` is infinite.
+        return e.type == INT
+
     def e_Func(self, e):
         if e.name in ("UPPER", "LOWER"):
             # DuckDB case-converts beyond ASCII; Postgres under the C locale does not.
@@ -377,6 +398,9 @@ class SQLite(RefDialect):
         "evaluation-error-is-null": "SQLite gives NULL on a zero divisor where Postgres raises",
         "quotient-is-double": "SQLite averages as REAL, not NUMERIC",
     }
+
+    def raises_on_zero(self, e):
+        return False
 
     def date_lit(self, v):
         # A date is ISO text in SQLite, which orders as the date does.

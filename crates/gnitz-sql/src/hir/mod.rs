@@ -425,6 +425,12 @@ pub(crate) struct HirAgg {
     pub func: AggFunc,
     pub arg: AggArg<ColId>,
     pub out: AggCol,
+    /// The [`WireAggFunc::WideSum`] a SUM's [`WireAggFunc::NarrowSum`] value
+    /// is derived of.
+    pub wide: Option<AggCol>,
+    /// The DECIMAL scale of the argument, at which a wide sum holds its raw
+    /// integers; 0 for any other type.
+    pub arg_scale: u8,
     pub companion: Option<AggCol>,
     /// A [`WireAggFunc::FiniteSum`]'s counts of +inf and of -inf rows, NaN
     /// under both.
@@ -482,29 +488,46 @@ impl HirAgg {
                 },
             }
         };
+        let wide = (value == WireAggFunc::NarrowSum).then(|| col(WireAggFunc::WideSum));
         Ok(HirAgg {
             func,
             arg,
             out: col(value),
+            wide,
+            arg_scale: arg_def.map_or(0, |d| d.ty.scale),
             companion: count.map(col),
             infs: (value == WireAggFunc::FiniteSum)
                 .then(|| [col(WireAggFunc::CountPosInf), col(WireAggFunc::CountNegInf)]),
         })
     }
 
-    /// Its physical columns: the value, the count, then the infinity counts.
+    /// Its physical columns: a SUM's wide sum, the value — a SUM's narrowed
+    /// of it right after — the count, then the infinity counts.
     pub(crate) fn cols(&self) -> impl Iterator<Item = &AggCol> {
-        std::iter::once(&self.out)
+        (self.wide.iter())
+            .chain(std::iter::once(&self.out))
             .chain(&self.companion)
             .chain(self.infs.iter().flatten())
     }
 
-    /// The physical columns of `aggs`: each once, in first-use order.
+    /// The physical columns of `aggs`: each once, in first-use order, but a
+    /// narrowed sum right after its wide one, which it is derived of.
     pub(crate) fn physical(aggs: &[HirAgg]) -> Vec<AggCol> {
         let mut out: Vec<AggCol> = Vec::new();
-        for c in aggs.iter().flat_map(HirAgg::cols) {
-            if !out.iter().any(|p| p.col.id == c.col.id) {
-                out.push(c.clone());
+        for agg in aggs {
+            for c in agg.cols() {
+                if out.iter().any(|p| p.col.id == c.col.id) {
+                    continue;
+                }
+                // Its own wide sum, which an AVG's may have placed first, and
+                // something else since.
+                let after_wide = (agg.wide.as_ref())
+                    .filter(|_| c.op == WireAggFunc::NarrowSum)
+                    .and_then(|w| out.iter().position(|p| p.col.id == w.col.id));
+                match after_wide {
+                    Some(i) => out.insert(i + 1, c.clone()),
+                    None => out.push(c.clone()),
+                }
             }
         }
         out
@@ -512,31 +535,45 @@ impl HirAgg {
 
     /// The SELECT/HAVING value over this aggregate's raw reduce column(s): the
     /// raw value when it has no count companion ([`crate::agg::agg_ops`]), else
-    /// NULL on a zero count — AVG as a float division by the count, every other
-    /// aggregate as a CASE on it. A float SUM or AVG over a row of +inf is +inf,
+    /// NULL on a zero count and otherwise the raw value — AVG's divided by the
+    /// count, in float. A float SUM or AVG over a row of +inf is +inf,
     /// over one of -inf is -inf, and over both, or over a NaN, is NaN.
     pub(crate) fn finalize(&self) -> HirExpr {
         let col = |c: &AggCol| BExpr::ColRef(c.col.id);
+        let f64 = |e: HirExpr| BExpr::Cast {
+            expr: Box::new(e),
+            to: ColType::of(TypeCode::F64),
+        };
+        let float = |v: f64| BExpr::LitFloat { v: F64Bits(v), dec: None };
         let value = match &self.companion {
             None => col(&self.out),
-            // The cast makes the division a float one; dividing by a zero count is NULL.
-            Some(count) if self.func == AggFunc::Avg => {
-                let value = BExpr::Cast {
-                    expr: Box::new(col(&self.out)),
-                    to: ColType::of(TypeCode::F64),
+            // NULL on a zero count, the division a float one; an average of
+            // a wide sum is of its float image, which no row count overflows.
+            Some(count) => {
+                let value = match self.func {
+                    AggFunc::Avg => {
+                        // A wide sum holds raw integers, a DECIMAL's scaled
+                        // once, as a cast of the whole sum scales it.
+                        let total = match (self.out.op, self.arg_scale) {
+                            (WireAggFunc::WideSum, s @ 1..) => {
+                                BExpr::bin(f64(col(&self.out)), BinOp::Div, float(10f64.powi(i32::from(s))))
+                            }
+                            _ => f64(col(&self.out)),
+                        };
+                        BExpr::bin(total, BinOp::Div, col(count))
+                    }
+                    _ => col(&self.out),
                 };
-                BExpr::bin(value, BinOp::Div, col(count))
+                BExpr::Case {
+                    branches: vec![(BExpr::bin(col(count), BinOp::Ne, BExpr::LitInt(0)), value)],
+                    else_: Box::new(BExpr::LitNull),
+                }
             }
-            Some(count) => BExpr::Case {
-                branches: vec![(BExpr::bin(col(count), BinOp::Ne, BExpr::LitInt(0)), col(&self.out))],
-                else_: Box::new(BExpr::LitNull),
-            },
         };
         let Some([pos, neg]) = &self.infs else {
             return value;
         };
         let some = |c: &AggCol| BExpr::bin(col(c), BinOp::Ne, BExpr::LitInt(0));
-        let float = |v: f64| BExpr::LitFloat { v: F64Bits(v), dec: None };
         BExpr::Case {
             branches: vec![
                 (BExpr::bin(some(pos), BinOp::And, some(neg)), float(f64::NAN)),
@@ -714,9 +751,20 @@ fn set_op_common_type(l: ColType, r: ColType) -> Option<ColType> {
     if l == r {
         return Some(l);
     }
+    // Two exact numbers of different types, one a DECIMAL, meet at a DECIMAL
+    // of the finer scale.
+    if let Some(t) = crate::ir::finer_exact_type((l, r)) {
+        return Some(t);
+    }
     let t = l.tc.join_key_common_type(r.tc).ok()?;
     let widens = |src: TypeCode| src.is_widening_promotion(t);
     (widens(l.tc) && widens(r.tc)).then_some(ColType::of(t))
+}
+
+/// Whether a set operation's column of type `from` is CAST to its pair's
+/// common type `to` rather than copied: a DECIMAL `to` other than `from`.
+fn rescales(from: ColType, to: ColType) -> bool {
+    to.is_decimal() && from != to
 }
 
 /// One fresh `ColId` per column of `schema`, in schema order (so a `ColId`'s env
@@ -858,8 +906,7 @@ impl RelExpr {
         left: Rc<RelExpr>,
         right: Rc<RelExpr>,
     ) -> Result<Rc<RelExpr>, GnitzSqlError> {
-        let lcols = left.cols();
-        let rcols = right.cols();
+        let (lcols, rcols) = (left.cols().into_owned(), right.cols().into_owned());
         if lcols.len() != rcols.len() {
             return Err(GnitzSqlError::rejected(format!(
                 "set operation: column count mismatch ({} vs {})",
@@ -867,14 +914,43 @@ impl RelExpr {
                 rcols.len()
             )));
         }
+        let tys = (lcols.iter().zip(&rcols).enumerate())
+            .map(|(i, (l, r))| {
+                set_op_common_type(l.def.ty, r.def.ty).ok_or_else(|| {
+                    GnitzSqlError::rejected(format!(
+                        "set operation: column {} type mismatch ({} vs {})",
+                        i, l.def.ty, r.def.ty
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        // A side's exact number at a coarser scale than its pair's is CAST to
+        // the finer one, which a column copy cannot do.
+        let rescaled = |side: Rc<RelExpr>, cols: Vec<HirCol>| -> (Rc<RelExpr>, Vec<HirCol>) {
+            if !cols.iter().zip(&tys).any(|(c, &t)| rescales(c.def.ty, t)) {
+                return (side, cols);
+            }
+            let items: Vec<ProjEntry> = (cols.iter().zip(&tys))
+                .map(|(c, &t)| match rescales(c.def.ty, t) {
+                    false => ProjEntry::passthrough(c.clone()),
+                    true => {
+                        let expr = BExpr::Cast {
+                            expr: Box::new(BExpr::ColRef(c.id)),
+                            to: t,
+                        };
+                        let (ty, is_nullable) = expr.declared(&cols[..]);
+                        let mut def = c.def.clone();
+                        (def.ty, def.is_nullable) = (ty, is_nullable);
+                        ProjEntry { expr, out: HirCol::new(ids.next(), def) }
+                    }
+                })
+                .collect();
+            let cols = items.iter().map(|e| e.out.clone()).collect();
+            (RelExpr::project(side, items), cols)
+        };
+        let ((left, lcols), (right, rcols)) = (rescaled(left, lcols), rescaled(right, rcols));
         let mut out = Vec::with_capacity(lcols.len());
-        for (i, (l, r)) in lcols.iter().zip(rcols.iter()).enumerate() {
-            let ty = set_op_common_type(l.def.ty, r.def.ty).ok_or_else(|| {
-                GnitzSqlError::rejected(format!(
-                    "set operation: column {} type mismatch ({} vs {})",
-                    i, l.def.ty, r.def.ty
-                ))
-            })?;
+        for ((l, r), &ty) in lcols.iter().zip(rcols.iter()).zip(&tys) {
             // Output name comes from the left side (SQL takes output names from
             // the first query); nullability is operator-specific.
             let is_nullable = match op {

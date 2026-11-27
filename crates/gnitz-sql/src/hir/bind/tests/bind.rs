@@ -80,9 +80,11 @@ fn a_body_declares_its_output_columns() {
             &[("x", I64, true), ("uid", I64, false)],
         ),
         (
-            "SELECT a + 1, SUM(a * 2) FROM t GROUP BY a + 1",
-            &[("_expr0", I64, false), ("_sum1", I64, false)],
+            "SELECT a % 7, SUM(a % 3) FROM t GROUP BY a % 7",
+            &[("_expr0", I64, false), ("_sum1", I64, true)],
         ),
+        // A sum past `i64` is NULL.
+        ("SELECT a + 1 FROM t GROUP BY a + 1", &[("_expr0", I64, true)]),
         (
             "SELECT a, SUM(f * 2) FROM t GROUP BY a",
             &[("a", I64, false), ("_sum1", F64, true)],
@@ -107,7 +109,7 @@ fn a_body_declares_its_output_columns() {
 /// `Distinct`, `<computed>` for a materialized column.
 #[test]
 fn a_reduce_reads_one_distinct_set_and_shares_its_columns() {
-    use gnitz_wire::AggFunc::{Count, CountNonNull, Max, Min, Sum};
+    use gnitz_wire::AggFunc::{Count, CountNonNull, Max, Min, NarrowSum, WideSum};
     for (sql, want_set, want_ops) in [
         (
             "SELECT a, COUNT(DISTINCT b) FROM t GROUP BY a",
@@ -116,7 +118,7 @@ fn a_reduce_reads_one_distinct_set_and_shares_its_columns() {
         ),
         ("SELECT COUNT(DISTINCT b) FROM t", Some("b"), &[CountNonNull]),
         (
-            "SELECT COUNT(DISTINCT a + 1) FROM t GROUP BY b",
+            "SELECT COUNT(DISTINCT a % 7) FROM t GROUP BY b",
             Some("b <computed>"),
             &[Count],
         ),
@@ -124,7 +126,7 @@ fn a_reduce_reads_one_distinct_set_and_shares_its_columns() {
             "SELECT a, COUNT(DISTINCT b), SUM(DISTINCT b), MAX(DISTINCT b) FROM t GROUP BY a \
              HAVING COUNT(DISTINCT b) > 1",
             Some("a b"),
-            &[CountNonNull, Sum, Max],
+            &[CountNonNull, WideSum, NarrowSum, Max],
         ),
         ("SELECT MIN(DISTINCT b), MAX(DISTINCT a) FROM t", None, &[Min, Max]),
         // Keeps company the all-or-nothing DISTINCT rule would otherwise refuse.
@@ -141,7 +143,7 @@ fn a_reduce_reads_one_distinct_set_and_shares_its_columns() {
         (
             "SELECT SUM(b), AVG(b), COUNT(b) FROM t GROUP BY a",
             None,
-            &[Sum, CountNonNull],
+            &[WideSum, NarrowSum, CountNonNull],
         ),
         ("SELECT a, MAX(DISTINCT b), MAX(b) FROM t GROUP BY a", None, &[Max]),
     ] {

@@ -173,11 +173,11 @@ fn three_epochs(counter: &Counter, h: &mut Harness, d1: Batch, d2: Batch) -> [f6
 #[test]
 #[ignore = "benchmark; run with --release --ignored --nocapture --test-threads=1"]
 fn op_reduce_bench() {
-    use AggFunc::{Min, Sum};
+    use AggFunc::{Min, NarrowSum, Sum, WideSum};
     const N: u64 = 1 << 18;
     let counter = Counter::instructions();
-    let run = |label: &str, schema: &SchemaDescriptor, group: &[u32], agg: AggFunc, make: &dyn Fn(u64) -> Batch| {
-        let mut h = Harness::new(plan(schema, group, &[agg], false));
+    let run = |label: &str, schema: &SchemaDescriptor, group: &[u32], agg: &[AggFunc], make: &dyn Fn(u64) -> Batch| {
+        let mut h = Harness::new(plan(schema, group, agg, false));
         let [empty, populated, retract] = three_epochs(&counter, &mut h, make(1), make(2));
         println!(
             "op_reduce_bench {label:<24} empty trace {empty:7.1}, populated {populated:7.1}, \
@@ -232,47 +232,58 @@ fn op_reduce_bench() {
 
     // The delta's group runs, long enough to fold as ranges: linear, and with an
     // extreme to step.
-    run("leading_pk_col_sum", &compound_pk, &[0], Sum, &|s| {
+    run("leading_pk_col_sum", &compound_pk, &[0], &[Sum], &|s| {
         sorted(&compound_pk, s)
     });
-    run("leading_pk_col_min", &compound_pk, &[0], Min, &|s| {
+    run("leading_pk_col_min", &compound_pk, &[0], &[Min], &|s| {
         sorted(&compound_pk, s)
     });
     // One run of every row.
-    run("ungrouped_sum", &one, &[], Sum, &|s| scattered(&one, s, &|_| 0));
+    run("ungrouped_sum", &one, &[], &[Sum], &|s| scattered(&one, s, &|_| 0));
     // Runs of one row: numbered off the delta's own order.
-    run("source_pk_sum", &single_pk, &[0], Sum, &|s| sorted(&single_pk, s));
+    run("source_pk_sum", &single_pk, &[0], &[Sum], &|s| sorted(&single_pk, s));
     // Unsorted groups, numbered by sorting below four rows a group and by
     // hashing from there.
-    run("keyed_distinct_sum", &one, &[1], Sum, &|s| {
+    run("keyed_distinct_sum", &one, &[1], &[Sum], &|s| {
         scattered(&one, s, &|i| mix(i ^ 0x55))
     });
-    run("keyed_4_per_group_sum", &one, &[1], Sum, &|s| {
+    run("keyed_4_per_group_sum", &one, &[1], &[Sum], &|s| {
         scattered(&one, s, &|i| mix(i % (N / 4)))
     });
-    run("keyed_256_groups_sum", &one, &[1], Sum, &|s| {
+    run("keyed_256_groups_sum", &one, &[1], &[Sum], &|s| {
         scattered(&one, s, &|i| mix(i) % 256)
     });
-    run("keyed_256_groups_min", &one, &[1], Min, &|s| {
+    // A 64-bit sum wide, which carries it exactly.
+    run("keyed_256_groups_sum_wide", &one, &[1], &[WideSum], &|s| {
         scattered(&one, s, &|i| mix(i) % 256)
     });
-    run("keyed_200_per_group_min", &one, &[1], Min, &|s| {
+    // A 64-bit SUM as the planner emits it, its value derived exactly.
+    run("keyed_256_groups_sum_exact", &one, &[1], &[WideSum, NarrowSum], &|s| {
+        scattered(&one, s, &|i| mix(i) % 256)
+    });
+    run("source_pk_sum_exact", &single_pk, &[0], &[WideSum, NarrowSum], &|s| {
+        sorted(&single_pk, s)
+    });
+    run("keyed_256_groups_min", &one, &[1], &[Min], &|s| {
+        scattered(&one, s, &|i| mix(i) % 256)
+    });
+    run("keyed_200_per_group_min", &one, &[1], &[Min], &|s| {
         scattered(&one, s, &|i| mix(i) % (N / 200))
     });
-    run("keyed_8_per_group_min", &one, &[1], Min, &|s| {
+    run("keyed_8_per_group_min", &one, &[1], &[Min], &|s| {
         scattered(&one, s, &|i| i / 8)
     });
-    run("i32_nullable_8_per_min", &narrow_nullable, &[1], Min, &|s| {
+    run("i32_nullable_8_per_min", &narrow_nullable, &[1], &[Min], &|s| {
         scattered(&narrow_nullable, s, &|i| i / 8)
     });
-    run("2xi64_nullable_8_per_min", &two_nullable, &[1, 2], Min, &|s| {
+    run("2xi64_nullable_8_per_min", &two_nullable, &[1, 2], &[Min], &|s| {
         scattered(&two_nullable, s, &|i| i / 8)
     });
     // The 256 groups under the other group-key forms.
-    run("i32_nullable_256_sum", &narrow_nullable, &[1], Sum, &|s| {
+    run("i32_nullable_256_sum", &narrow_nullable, &[1], &[Sum], &|s| {
         scattered(&narrow_nullable, s, &|i| mix(i) % 256)
     });
-    run("2xi64_nullable_256_sum", &two_nullable, &[1, 2], Sum, &|s| {
+    run("2xi64_nullable_256_sum", &two_nullable, &[1, 2], &[Sum], &|s| {
         scattered(&two_nullable, s, &|i| mix(i) % 256)
     });
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::read::OnEvalError;
 use crate::relation::{ChildKind, RelationSpec, StoreConfig};
 use crate::storage::shard_files;
 use crate::test_support::{
@@ -22,7 +23,10 @@ fn a_pin_answers_as_the_store_stood_whatever_it_takes_after() {
     let mut r = relation_fixture_with(spilling(), RelationKind::BaseTable, schema, &[], rounds);
     r.checkpoint_base().unwrap();
     let layout = schema.layout_digest();
-    let before = batch_rows(&r.scan_spec(TID, rows_spec(None, None), layout, None).unwrap());
+    let before = batch_rows(
+        &r.scan_spec(TID, rows_spec(None, None), layout, None, OnEvalError::Refuse)
+            .unwrap(),
+    );
     assert_eq!(before, (0..80).map(|k| (k, 1, 1)).collect::<Vec<_>>());
 
     let pin = r.pin();
@@ -46,7 +50,10 @@ fn a_pin_answers_as_the_store_stood_whatever_it_takes_after() {
         "every pinned shard is retired"
     );
 
-    let live = batch_rows(&r.scan_spec(TID, rows_spec(None, None), layout, None).unwrap());
+    let live = batch_rows(
+        &r.scan_spec(TID, rows_spec(None, None), layout, None, OnEvalError::Refuse)
+            .unwrap(),
+    );
     assert_eq!(live, (40..80).map(|k| (k, 1, 2)).collect::<Vec<_>>());
     let page = PageRequest {
         layout,

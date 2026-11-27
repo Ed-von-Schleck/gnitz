@@ -607,10 +607,11 @@ fn a_string_comparison_holds_bytewise_in_every_form() {
 #[test]
 fn the_register_file_bounds_greatest_and_no_integer_list() {
     let list = |n: usize| (0..n).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
-    lower(&format!("GREATEST({})", list(32)), &[T::I64]).unwrap();
+    // Two registers an argument: a constant and an extremum.
+    lower(&format!("GREATEST({})", list(64)), &[T::I64]).unwrap();
     assert_rejects(
-        "GREATEST of 33",
-        lower(&format!("GREATEST({})", list(33)), &[T::I64]),
+        "GREATEST of 65",
+        lower(&format!("GREATEST({})", list(65)), &[T::I64]),
         "reg",
     );
     lower(&format!("c1 IN ({})", list(500)), &[T::I64]).unwrap();

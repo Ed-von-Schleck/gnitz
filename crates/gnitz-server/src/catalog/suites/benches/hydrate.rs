@@ -6,6 +6,7 @@
 //!     -- --ignored --nocapture --test-threads=1
 //! ```
 
+use gnitz_store::read::OnEvalError;
 use gnitz_store::relation::PkRule;
 use gnitz_zset::repr::Batch;
 use std::hint::black_box;
@@ -81,7 +82,7 @@ fn cell(label: &str, engine: &mut CatalogEngine, view: u64, spec: &ReadSpec) -> 
             Ok(out)
         };
         registry
-            .scan_spec(view, spec.clone(), digest, Some(&mut hydrate))
+            .scan_spec(view, spec.clone(), digest, Some(&mut hydrate), OnEvalError::Refuse)
             .unwrap()
     };
     black_box(read(&mut 0));

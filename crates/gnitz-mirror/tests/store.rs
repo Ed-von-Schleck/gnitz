@@ -182,7 +182,9 @@ fn rows_of(batch: &ZSetBatch) -> BTreeMap<(u64, i64), i64> {
 
 /// Every row of the copy.
 fn whole_copy(store: &mut Mirror, tid: u64) -> Result<ZSetBatch, String> {
-    store.scan_spec(tid, ReadSpec::all_rows(ReadBound::None), &view_schema())
+    store
+        .scan_spec(tid, ReadSpec::all_rows(ReadBound::None), &view_schema())
+        .map_err(|f| f.text)
 }
 
 /// What a registration keeps and what it retracts. The same id at the same

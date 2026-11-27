@@ -24,7 +24,7 @@ use gnitz_zset::algebra::SinkPlan;
 fn fold_sink(group_cols: &[u32], aggs: Vec<AggDescriptor>, group_cap: usize) -> Result<SinkPlan, String> {
     let spec = GroupAggs { group_cols: group_cols.to_vec(), aggs };
     let sink = ReadSink { map: None, kind: SinkKind::Fold(spec) };
-    SinkPlan::from_wire(&schema(), &sink, group_cap)
+    SinkPlan::from_wire(&schema(), &sink, group_cap, gnitz_expr::OnEvalError::Null)
 }
 
 /// The operator with its two traces, driven the way the VM drives it.
@@ -137,9 +137,9 @@ fn aggregates(
         .collect()
 }
 
-/// A COUNT(*) among up to three aggregates over any column that admits them.
-/// The plainly summed float is `x` alone, whose values are finite; both
-/// floats' finite values sum exactly.
+/// A COUNT(*) among up to three aggregates over any column that admits them,
+/// a narrowed sum right after its wide one. The plainly summed float is `x`
+/// alone, whose values are finite; both floats' finite values sum exactly.
 fn arb_aggs() -> impl Strategy<Value = Vec<AggDescriptor>> {
     let float = prop_oneof![
         Just(AggFunc::CountPosInf),
@@ -147,15 +147,19 @@ fn arb_aggs() -> impl Strategy<Value = Vec<AggDescriptor>> {
         Just(AggFunc::FiniteSum)
     ];
     let one = prop_oneof![
-        (0u32..8).prop_map(|c| agg(AggFunc::CountNonNull, c)),
-        (float, 4u32..6).prop_map(|(f, c)| agg(f, c)),
-        prop::sample::select(&[0u32, 1, 3, 5, 7][..]).prop_map(|c| agg(AggFunc::Sum, c)),
-        (0u32..8).prop_map(|c| agg(AggFunc::Min, c)),
-        (0u32..8).prop_map(|c| agg(AggFunc::Max, c)),
+        (0u32..8).prop_map(|c| vec![agg(AggFunc::CountNonNull, c)]),
+        (float, 4u32..6).prop_map(|(f, c)| vec![agg(f, c)]),
+        prop::sample::select(&[0u32, 1, 3, 5, 7][..]).prop_map(|c| vec![agg(AggFunc::Sum, c)]),
+        // Over a nullable payload column, and over an unsigned and a signed
+        // PK one, whose values reach both ends of 64 bits.
+        prop::sample::select(&[0u32, 1, 3][..])
+            .prop_map(|c| vec![agg(AggFunc::WideSum, c), agg(AggFunc::NarrowSum, c)]),
+        (0u32..8).prop_map(|c| vec![agg(AggFunc::Min, c)]),
+        (0u32..8).prop_map(|c| vec![agg(AggFunc::Max, c)]),
     ];
     (prop::collection::vec(one, 0..4), any::<prop::sample::Index>()).prop_map(|(mut aggs, at)| {
-        aggs.insert(at.index(aggs.len() + 1), AggDescriptor::COUNT_STAR);
-        aggs
+        aggs.insert(at.index(aggs.len() + 1), vec![AggDescriptor::COUNT_STAR]);
+        aggs.concat()
     })
 }
 
@@ -269,7 +273,7 @@ proptest! {
         let view = ReducePlan::from_wire(&schema(), group_cols, &aggs, false).unwrap();
         prop_assert_eq!(fold.output_schema(), view.output_schema());
 
-        let mut keep = crate::test_support::cmp_all(&[(CmpOp::Ge, 3, lo)]).resolve_filter(&schema()).unwrap();
+        let mut keep = crate::test_support::cmp_all(&[(CmpOp::Ge, 3, lo)]).resolve_filter(&schema(), gnitz_expr::OnEvalError::Null).unwrap();
         let scan: Vec<(Row, i64)> = scan.into_iter().collect();
         for rows in scan.chunks(chunk) {
             fold.push(Cow::Owned(batch(rows)), &mut keep).unwrap();
@@ -498,7 +502,7 @@ fn the_adhoc_fold_refuses_a_group_past_its_cap() {
                 .collect::<Vec<_>>(),
         )
     };
-    let mut all = RowFilter::for_read(&[], None, &schema()).unwrap();
+    let mut all = RowFilter::for_read(&[], None, &schema(), gnitz_expr::OnEvalError::Null).unwrap();
     fold.push(Cow::Owned(rows(&[7, 8, 7])), &mut all).unwrap();
     let err = fold.push(Cow::Owned(rows(&[8, 9])), &mut all).unwrap_err();
     assert!(err.contains("exceeds 2 distinct groups"), "{err}");
@@ -651,7 +655,7 @@ fn a_float_sum_weighs_each_value_in_f64() {
         assert_eq!(h.state(group_cols), want, "group {group_cols:?}");
 
         let mut fold = fold_sink(group_cols, aggs.to_vec(), usize::MAX).unwrap();
-        let mut all = RowFilter::for_read(&[], None, &schema()).unwrap();
+        let mut all = RowFilter::for_read(&[], None, &schema(), gnitz_expr::OnEvalError::Null).unwrap();
         fold.push(Cow::Owned(batch(&rows)), &mut all).unwrap();
         assert_eq!(
             output_rows(&fold.finish(), group_cols),
@@ -937,7 +941,7 @@ fn a_float_sum_recovers_once_its_non_finite_rows_are_retracted() {
             assert_eq!(h.state(group_cols), want, "group {group_cols:?}");
 
             let mut fold = fold_sink(group_cols, aggs.to_vec(), usize::MAX).unwrap();
-            let mut all = RowFilter::for_read(&[], None, &schema()).unwrap();
+            let mut all = RowFilter::for_read(&[], None, &schema(), gnitz_expr::OnEvalError::Null).unwrap();
             fold.push(
                 Cow::Owned(batch(&model.iter().map(|(&r, &w)| (r, w)).collect::<Vec<_>>())),
                 &mut all,

@@ -80,7 +80,7 @@ fn each_sugar_binds_to_the_tree_its_plain_spelling_binds_to() {
         // A null test whose answer is settled at bind time is that literal.
         ("pk IS NULL", "FALSE"),
         ("t.n IS NOT NULL", "TRUE"),
-        ("n + 1 IS NULL", "FALSE"),
+        ("n % 2 IS NULL", "FALSE"),
         ("NULL IS NULL", "TRUE"),
         ("NULL IS NOT NULL", "FALSE"),
         ("1 IS NULL", "FALSE"),

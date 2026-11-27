@@ -118,10 +118,15 @@ pub(crate) fn agg_ops(
     } else {
         WireAggFunc::Count
     };
-    // A float sum is of the finite values, its infinities counted beside it.
-    let sum = match arg.is_some_and(|c| c.ty.tc.is_float()) {
-        true => WireAggFunc::FiniteSum,
-        false => WireAggFunc::Sum,
+    // A float sum is of the finite values, its infinities counted beside it;
+    // one over a 64-bit integer is carried as an I128, whose exact sum a 64-bit
+    // one would wrap: a SUM reads it narrowed back, an AVG as it is
+    // ([`crate::hir::HirAgg`]).
+    let wide = arg.is_some_and(|c| WireAggFunc::WideSum.output_type(c.ty.tc).is_some());
+    let (sum, avg) = match arg.map(|c| c.ty.tc) {
+        Some(tc) if tc.is_float() => (WireAggFunc::FiniteSum, WireAggFunc::FiniteSum),
+        _ if wide => (WireAggFunc::NarrowSum, WireAggFunc::WideSum),
+        _ => (WireAggFunc::Sum, WireAggFunc::Sum),
     };
     let ops = match func {
         AggFunc::Count => (count, None),
@@ -129,7 +134,7 @@ pub(crate) fn agg_ops(
         AggFunc::Max => (WireAggFunc::Max, None),
         // A raw SUM is 0 over no non-null row: its count says whether there was one.
         AggFunc::Sum => (sum, (nullable || ungrouped).then_some(count)),
-        AggFunc::Avg => (sum, Some(count)),
+        AggFunc::Avg => (avg, Some(count)),
     };
     if let Some(c) = arg
         && ops.0.output_type(c.ty.tc).is_none()

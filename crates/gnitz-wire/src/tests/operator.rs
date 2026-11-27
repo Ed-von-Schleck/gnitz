@@ -56,7 +56,8 @@ fn agg_merge_preserves_output_type() {
     }
 }
 
-/// A count and a SUM never render NULL; MIN/MAX do over a nullable source or with no group.
+/// A count and a SUM never render NULL; MIN/MAX do over a nullable source or
+/// with no group, and a narrowed sum wherever its type holds no sum.
 #[test]
 fn raw_output_nullable_matches_emit_semantics() {
     for &f in AggFunc::ALL {
@@ -64,7 +65,7 @@ fn raw_output_nullable_matches_emit_semantics() {
         for (nullable, ungrouped) in [(false, false), (true, false), (false, true), (true, true)] {
             assert_eq!(
                 f.raw_output_nullable(nullable, ungrouped),
-                extreme && (nullable || ungrouped),
+                f == AggFunc::NarrowSum || extreme && (nullable || ungrouped),
                 "{f:?} nullable {nullable} ungrouped {ungrouped}"
             );
         }

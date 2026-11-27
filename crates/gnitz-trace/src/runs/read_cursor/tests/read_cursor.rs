@@ -485,7 +485,7 @@ fn a_filter_cuts_a_dominated_drain_to_its_survivors() {
     let dir = tempfile::tempdir().unwrap();
     let schema = make_schema_u64_i64();
     let mut filter = crate::test_support::cmp_all(&[(gnitz_expr::CmpOp::Gt, 1, 2)])
-        .resolve_filter(&schema)
+        .resolve_filter(&schema, gnitz_expr::OnEvalError::Null)
         .unwrap();
     let rows = |ids: &[u64]| -> Vec<(u64, i64, i64)> {
         ids.iter().map(|&id| (id, 1 + (id % 3) as i64, id as i64 % 5)).collect()
@@ -544,7 +544,7 @@ fn a_drain_decides_only_a_chunk_of_in_memory_rows() {
     let dir = tempfile::tempdir().unwrap();
     let schema = make_schema_u64_i64();
     let mut filter = crate::test_support::cmp_all(&[(gnitz_expr::CmpOp::Gt, 1, 2)])
-        .resolve_filter(&schema)
+        .resolve_filter(&schema, gnitz_expr::OnEvalError::Null)
         .unwrap();
     let rows = |ids: &[u64]| -> Vec<(u64, i64, i64)> { ids.iter().map(|&id| (id, 1, id as i64 % 5)).collect() };
     let even: Vec<u64> = (0..20).step_by(2).collect();

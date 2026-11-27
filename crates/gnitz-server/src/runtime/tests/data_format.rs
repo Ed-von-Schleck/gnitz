@@ -7,7 +7,7 @@ use super::*;
 #[test]
 fn data_format_is_pinned() {
     assert_eq!(
-        DATA_FORMAT, 0x8f8f_d964_9691_5b7b,
+        DATA_FORMAT, 0x4ad9_1923_c7e9_b758,
         "the data directory format moved: {DATA_FORMAT:#018x}"
     );
 }

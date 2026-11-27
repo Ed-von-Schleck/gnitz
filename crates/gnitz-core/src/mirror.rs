@@ -93,13 +93,14 @@ pub trait MirrorStore: Send {
     /// client calls it on its own thread.
     fn advance(&mut self, tid: u64, blocks: &[&[u8]], next: DeltaCursor) -> Result<(), String>;
 
-    /// Run `spec` against `tid`'s copy, replying under `reply_schema`.
+    /// Run `spec` against `tid`'s copy, replying under `reply_schema`; refused
+    /// as the server refuses the same read.
     fn scan_spec(
         &mut self,
         tid: u64,
         spec: gnitz_wire::ReadSpec,
         reply_schema: &Arc<Schema>,
-    ) -> Result<ZSetBatch, String>;
+    ) -> Result<ZSetBatch, gnitz_wire::WireFault>;
 
     /// The round `tid`'s copy answers at, and by its presence that the copy is
     /// valid at all — the store half of the readability gate.
@@ -927,7 +928,11 @@ impl GnitzClient {
                 let scanned = m.store.refusal().and_then(|()| {
                     store
                         .scan_spec(target.tid, spec, reply_schema)
-                        .map_err(ClientError::Mirror)
+                        .map_err(|f| match f.status {
+                            // The read's own refusal, as the server answers it.
+                            gnitz_wire::WireStatus::DataError => ClientError::Refused(f),
+                            _ => ClientError::Mirror(f.text),
+                        })
                 });
                 drop(store);
                 let reply = scanned.map(|batch| ScanReply { batch, lsn: None });

@@ -213,6 +213,16 @@ class Differential(RuleBasedStateMachine):
         try:
             got = self.gnitz.ordered(sql) if ordered else self.gnitz.bag(sql)
         except EngineError as e:
+            if str(e).startswith("GnitzDataError:"):
+                # An expression with no value, which the reference must raise too.
+                want = self.verdict(self.on_refs(step, render, reads, set()))
+                if want is None:
+                    STATS.unjudged += 1
+                    return True
+                STATS.checks += 1
+                if want[0] != "err":
+                    self.finding(GnitzFinding, f"{what} raised {e} in gnitz, the reference answered\n{sql}")
+                return True
             if not refusable:
                 self.finding(GnitzFinding, f"reading {what} failed in gnitz: {e}")
             STATS.refused(str(e), sql)

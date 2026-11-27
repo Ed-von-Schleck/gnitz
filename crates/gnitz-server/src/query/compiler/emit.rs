@@ -10,6 +10,7 @@
 use super::routing::{Dist, shifted};
 use super::*;
 use crate::query::vm::{ClampHistory, HistoryStep, HistoryTerm, Op, ProgramBuilder};
+use gnitz_expr::OnEvalError;
 use gnitz_trace::stream::{JoinPlan, OrderedPlan, ReducePlan};
 use gnitz_wire::{JoinSide, ReduceKind};
 use gnitz_zset::algebra::null_extend_output_schema;
@@ -308,7 +309,7 @@ fn emit_node(ctx: &mut EmitCtx, nid: NodeId, op: &OpNode) -> Result<(DeltaReg, D
             // corruption. Falling back to pass-all would silently turn a WHERE
             // into WHERE TRUE; fail the compile instead.
             let pred = LogicalProgram::from_blob(blob)
-                .and_then(|p| p.resolve_filter(&in_schema))
+                .and_then(|p| p.resolve_filter(&in_schema, OnEvalError::Null))
                 .map_err(|e| format!("filter: invalid predicate program: {e}"))?;
             (ctx.prog.push(in_reg, in_schema, Op::Filter(Box::new(pred))), in_dist)
         }

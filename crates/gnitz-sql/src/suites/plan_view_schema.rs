@@ -86,8 +86,9 @@ fn a_view_lists_its_select_order_over_the_source_pk() {
             &[0],
         ),
         (
+            // A sum past `i64` is NULL.
             "SELECT id + 1, name FROM tn",
-            sh(&[("id", true, false), ("_expr0", false, false), ("name", false, true)]),
+            sh(&[("id", true, false), ("_expr0", false, true), ("name", false, true)]),
             &[0],
         ),
         (
@@ -107,7 +108,7 @@ fn a_view_lists_its_select_order_over_the_source_pk() {
         ),
         (
             "SELECT a, b, c + 1 FROM cabn",
-            sh(&[("a", false, false), ("b", false, false), ("_expr2", false, false)]),
+            sh(&[("a", false, false), ("b", false, false), ("_expr2", false, true)]),
             &[0, 1],
         ),
         (
@@ -122,7 +123,7 @@ fn a_view_lists_its_select_order_over_the_source_pk() {
         ),
         (
             "SELECT a + 1 AS x FROM tab",
-            sh(&[("id", true, false), ("x", false, false)]),
+            sh(&[("id", true, false), ("x", false, true)]),
             &[0],
         ),
         (
@@ -131,7 +132,7 @@ fn a_view_lists_its_select_order_over_the_source_pk() {
                 ("id", false, false),
                 ("a", false, false),
                 ("b", false, false),
-                ("_expr1", false, false),
+                ("_expr1", false, true),
             ]),
             &[0],
         ),
@@ -319,12 +320,12 @@ fn a_linear_cte_body_fuses_into_its_reader() {
         (
             "WITH c AS (SELECT a, b FROM ab WHERE a > 0), cte AS (SELECT a + 1 AS s FROM c) SELECT s FROM cte",
             1,
-            sh(&[("a", true, false), ("s", false, false)]),
+            sh(&[("a", true, false), ("s", false, true)]),
         ),
         (
             "WITH cte AS (SELECT a + 1 AS s FROM ab) SELECT s FROM cte",
             1,
-            sh(&[("a", true, false), ("s", false, false)]),
+            sh(&[("a", true, false), ("s", false, true)]),
         ),
         // The same-named derived alias shadows the CTE in the final body, so the
         // CTE is never read.
@@ -602,10 +603,11 @@ fn an_aggregate_output_column_is_typed_by_its_argument_and_grouping() {
             &[u, i, i, i, i, i],
         ),
         (
+            // A BIGINT sum past BIGINT is NULL.
             "SELECT g, SUM(x) AS sx, MIN(x) AS mnx, MAX(x) AS mxx, COUNT(x) AS cx FROM nn GROUP BY g",
             sh(&[
                 ("g", false, false),
-                ("sx", false, false),
+                ("sx", false, true),
                 ("mnx", false, false),
                 ("mxx", false, false),
                 ("cx", false, false),
@@ -638,7 +640,7 @@ fn an_aggregate_output_column_is_typed_by_its_argument_and_grouping() {
         ),
         (
             "SELECT k1, k2, SUM(v) AS total FROM ck GROUP BY k1, k2",
-            sh(&[("k1", false, false), ("k2", false, false), ("total", false, false)]),
+            sh(&[("k1", false, false), ("k2", false, false), ("total", false, true)]),
             &[0, 1],
             &[i, i, i],
         ),
@@ -650,7 +652,7 @@ fn an_aggregate_output_column_is_typed_by_its_argument_and_grouping() {
         ),
         (
             "SELECT id, SUM(x) AS total FROM nn GROUP BY id",
-            sh(&[("id", false, false), ("total", false, false)]),
+            sh(&[("id", false, false), ("total", false, true)]),
             &[0],
             &[i, i],
         ),

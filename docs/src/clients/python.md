@@ -103,6 +103,7 @@ before sending raises a `TypeError` or `ValueError`:
 | `GnitzRefusedError` | The request was understood and declined; the connection is intact. |
 | — `GnitzNotFoundError` | The named relation or schema does not exist. |
 | — `GnitzIntegrityError` | The write would break a primary key, unique index or foreign key; nothing was written. |
+| — `GnitzDataError` | A value the request computes has none, such as a division by zero; nothing was written. |
 | — `GnitzConflictError` | Nothing was written; run it again. |
 | — `GnitzSalFullError` | The server's log had no room for the request; run it again. |
 | — `GnitzDeltaExpiredError` | The feed does not continue this delta cursor; discard the copy and bootstrap again. |

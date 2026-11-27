@@ -18,6 +18,7 @@ mod pinned;
 mod scan_spec;
 mod store_io;
 
+pub use gnitz_expr::OnEvalError;
 pub use key_spans::KeySpans;
 pub use store_io::{Probe, SourceCursor};
 

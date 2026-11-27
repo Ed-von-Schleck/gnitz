@@ -68,6 +68,13 @@ impl From<String> for ClientError {
     }
 }
 
+/// A row's evaluation error, refused as the server refuses one.
+impl From<gnitz_expr::EvalError> for ClientError {
+    fn from(e: gnitz_expr::EvalError) -> Self {
+        ClientError::Refused(e.into())
+    }
+}
+
 impl From<&str> for ClientError {
     fn from(e: &str) -> Self {
         ClientError::Refused(WireFault::from(e))

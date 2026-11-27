@@ -29,7 +29,7 @@ fn client_map_bench() {
                     .put_string(&format!("a string past the inline prefix {i}"));
             }
             let mut map = map_of(&src, &items);
-            let (out, instructions) = counter.measure(|| map.apply(b));
+            let (out, instructions) = counter.measure(|| map.apply(b).expect("the map refuses nothing"));
             assert_eq!(payload_u64(&out.view(), 0, 0) as i64, -(n as i64 / 2), "{items:?}");
             std::hint::black_box(out);
             println!(

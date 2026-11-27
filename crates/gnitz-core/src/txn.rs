@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use gnitz_expr::{LogicalProgram, RowFilter, leading_pk};
+use gnitz_expr::{LogicalProgram, OnEvalError, RowFilter, leading_pk};
 use gnitz_wire::Target;
 use gnitz_wire::multi_frame::BLIND;
 use gnitz_wire::{PkBuf, PkKeys, ReadBound, ReadSink, ReadSpec, WireConflictMode, WireFault, WireStatus};
@@ -317,8 +317,15 @@ impl TxnBuffer {
         if live.is_empty() {
             return Ok(out);
         }
-        let mut filter = RowFilter::for_read(&spec.predicate, spec.bound.range(), schema.layout())
-            .map_err(|e| ClientError::from(e.to_string()))?;
+        // Refused where an evaluation error reaches a verdict, as the server
+        // refuses the read over the committed rows.
+        let mut filter = RowFilter::for_read(
+            &spec.predicate,
+            spec.bound.range(),
+            schema.layout(),
+            OnEvalError::Refuse,
+        )
+        .map_err(|e| ClientError::from(e.to_string()))?;
         let ranges = filter.ranges(&live.view());
         match keys {
             // The predicate has read the payload; the key reply carries none.
@@ -337,7 +344,10 @@ impl TxnBuffer {
                 out.extend_from_owned(live);
             }
         }
-        Ok(out)
+        match filter.failure() {
+            Some(e) => Err(e.into()),
+            None => Ok(out),
+        }
     }
 }
 

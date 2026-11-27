@@ -111,7 +111,7 @@ fn the_blob_layout_is_pinned_to_its_version_word() {
             gnitz_wire::checksum(&vocabulary),
             gnitz_wire::EXPR_BLOB_VERSION
         ),
-        (want, 4881666981418961328, 9),
+        (want, 1040024122409931881, 9),
         "the expr-blob layout or opcode vocabulary changed: bump EXPR_BLOB_VERSION if a number moved, \
          then paste what is reported here"
     );
@@ -239,7 +239,7 @@ fn from_regions_refuses_each_word_outside_its_region() {
             load_const.repeat(crate::MAX_REGS + 1),
             vec![],
             vec![],
-            Some(ExprValidateErr::TooManyRegs(65)),
+            Some(ExprValidateErr::TooManyRegs(crate::MAX_REGS as u32 + 1)),
         ),
         (
             "a sink no instruction writes",

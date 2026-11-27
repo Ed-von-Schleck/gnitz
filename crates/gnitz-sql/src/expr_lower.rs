@@ -11,13 +11,13 @@ use std::sync::Arc;
 use crate::error::GnitzSqlError;
 use crate::ir::{
     BExpr, BOOL, BinOp, BoundExpr, F64Bits, NumFunc, NumLit, RangeStep, RegClass, STRING, StrArg, StrFunc, bin_types,
-    blended, case_results, check_decimal_scale, operand_ty_pair, range_step, reads_unsigned,
+    blended, case_results, check_decimal_scale, finer_exact_type, operand_ty_pair, range_step, reads_unsigned,
 };
 use crate::literal::{Compared, Placed, assign, invalid_literal, place};
 use gnitz_core::{Schema, ZSetBatch};
 use gnitz_expr::{
     CalendarOp, CmpOp, ExprBuilder, FloatArithOp, FloatUnaryOp, IntArithOp, IntUnaryOp, LikePattern, LikeShape,
-    LogicalInstr as L, LogicalProgram, Reg, ScalarCell, ScalarEval, Sink,
+    LogicalInstr as L, LogicalProgram, OnEvalError, Refusal, Reg, ScalarCell, ScalarEval, Sink,
 };
 use gnitz_wire::{ColType, ColumnDef, FixedInt, TypeCode};
 
@@ -289,28 +289,40 @@ impl Lowering<'_> {
         self.eb.emit(L::IntArith { op: IntArithOp::Mul, a: r, b: m })
     }
 
-    /// `r / 10^by` rounded half away from zero: `(r + sign(r)·⌊q/2⌋) / q`, the
-    /// VM's division truncating toward zero.
+    /// `r / 10^by` rounded half away from zero: the truncating quotient, moved
+    /// one away from zero where the remainder is at least half the divisor.
+    /// Every step stays inside `i64`, so it is exact for every `r`.
     fn round_div(&mut self, r: Reg, by: u8) -> Reg {
         if by == 0 {
             return r;
         }
         let q = pow10(by);
-        let sign = self.eb.emit(L::IntUnary { op: IntUnaryOp::Sign, a: r });
+        let (t, m) = self.trunc_div(r, q);
+        // `|m| < q`, and `q` is even: the remainder is at least half the
+        // divisor exactly where `|m| >= q / 2`.
+        let m = self.eb.emit(L::IntUnary { op: IntUnaryOp::Abs, a: m });
         let half = self.eb.emit(L::LoadConst { val: q / 2, unsigned: false });
-        let bias = self.eb.emit(L::IntArith { op: IntArithOp::Mul, a: sign, b: half });
-        let v = self.eb.emit(L::IntArith { op: IntArithOp::Add, a: r, b: bias });
-        let q = self.eb.emit(L::LoadConst { val: q, unsigned: false });
-        self.eb.emit(L::IntArith { op: IntArithOp::Div, a: v, b: q })
+        let away = self.eb.emit(L::Cmp { op: CmpOp::Ge, a: m, b: half });
+        let sign = self.eb.emit(L::IntUnary { op: IntUnaryOp::Sign, a: r });
+        let zero = self.eb.emit(L::LoadConst { val: 0, unsigned: false });
+        let step = self.eb.emit(L::Select { cond: away, a: sign, b: zero });
+        self.eb.emit(L::IntArith { op: IntArithOp::Add, a: t, b: step })
     }
 
-    /// `⌊r / 10^by⌋` (`is_ceil` false) or `⌈r / 10^by⌉`: the truncating
-    /// quotient, moved one off it where a remainder's sign says truncation went
-    /// the other way.
-    fn floor_ceil_div(&mut self, r: Reg, by: u8, is_ceil: bool) -> Reg {
-        let q = self.eb.emit(L::LoadConst { val: pow10(by), unsigned: false });
+    /// `r / q` truncated toward zero, and its remainder `r - t·q`, of one
+    /// division: `|t·q| <= |r|`, so neither step leaves `i64`.
+    fn trunc_div(&mut self, r: Reg, q: i64) -> (Reg, Reg) {
+        let q = self.eb.emit(L::LoadConst { val: q, unsigned: false });
         let t = self.eb.emit(L::IntArith { op: IntArithOp::Div, a: r, b: q });
-        let m = self.eb.emit(L::IntArith { op: IntArithOp::Mod, a: r, b: q });
+        let tq = self.eb.emit(L::IntArith { op: IntArithOp::Mul, a: t, b: q });
+        let m = self.eb.emit(L::IntArith { op: IntArithOp::Sub, a: r, b: tq });
+        (t, m)
+    }
+
+    /// `⌊r / 10^by⌋` (`is_ceil` false) or `⌈r / 10^by⌉` of `r`'s truncated
+    /// quotient `t` and remainder `m` ([`Self::trunc_div`]): `t`, moved one off
+    /// where the remainder's sign says truncation went the other way.
+    fn floor_ceil(&mut self, (t, m): (Reg, Reg), is_ceil: bool) -> Reg {
         let zero = self.eb.emit(L::LoadConst { val: 0, unsigned: false });
         let (cmp, fix) = if is_ceil {
             (CmpOp::Gt, IntArithOp::Add)
@@ -360,8 +372,10 @@ impl Lowering<'_> {
         let by = arg_ty.scale - out.scale;
         Ok(match f {
             _ if by == 0 => r,
-            NumFunc::Unary(F::Floor) => self.floor_ceil_div(r, by, false),
-            NumFunc::Unary(F::Ceil) => self.floor_ceil_div(r, by, true),
+            NumFunc::Unary(F::Floor | F::Ceil) => {
+                let tm = self.trunc_div(r, pow10(by));
+                self.floor_ceil(tm, matches!(f, NumFunc::Unary(F::Ceil)))
+            }
             NumFunc::Unary(F::Trunc) => {
                 let q = self.eb.emit(L::LoadConst { val: pow10(by), unsigned: false });
                 self.eb.emit(L::IntArith { op: IntArithOp::Div, a: r, b: q })
@@ -475,6 +489,9 @@ impl Lowering<'_> {
     /// CAST, dispatched on the source and target classes. A superset of
     /// [`Self::lower_to`]: it also parses a string, renders text and narrows.
     fn cast(&mut self, expr: &BoundExpr, to: ColType) -> Result<Reg, GnitzSqlError> {
+        if let Some(col) = wide_sum_read(expr, to, self.cols) {
+            return Ok(self.eb.emit(L::WideColToFloat { col: col as u32 }));
+        }
         let from = self.ty(expr);
         let from_class = RegClass::of(from);
         if from_class == RegClass::Str
@@ -652,6 +669,51 @@ impl Lowering<'_> {
         Ok(Some(self.eb.emit(L::Cmp { op, a, b })))
     }
 
+    /// A comparison of two exact numbers of different types, one a DECIMAL —
+    /// an integer is one at scale 0 — exact for every pair of values. Bringing the coarser operand `c` to the finer one's
+    /// scale multiplies it by `q`, the power of ten between them, which can
+    /// leave `i64`; the finer operand `f` is divided down instead, `c·q < f`
+    /// being `c < ⌈f/q⌉`, `c·q <= f` being `c <= ⌊f/q⌋`, and `c·q = f` being
+    /// `c = ⌊f/q⌋ AND c = ⌈f/q⌉`, which is NULL where an operand is. `None`
+    /// for any other comparison.
+    fn scaled_cmp(&mut self, left: &BoundExpr, op: BinOp, right: &BoundExpr) -> Result<Option<Reg>, GnitzSqlError> {
+        let (lt, rt) = operand_ty_pair(left, right, self.cols);
+        if op.as_cmp().is_none() || finer_exact_type((lt, rt)).is_none() {
+            return Ok(None);
+        }
+        let (ls, rs) = (lt.scale, rt.scale);
+        // At one scale the operands compare as they are, each read with its
+        // own signedness.
+        if ls == rs {
+            let a = self.lower(left)?;
+            let b = self.lower(right)?;
+            let op = op.as_cmp().expect("a comparison");
+            return Ok(Some(self.eb.emit(L::Cmp { op, a, b })));
+        }
+        // `c OP f`, the coarser operand on the left.
+        let (c, f, op, by) = match ls < rs {
+            true => (left, right, op, rs - ls),
+            false => (right, left, op.converse(), ls - rs),
+        };
+        let cmp = op.as_cmp().expect("a comparison's converse is one");
+        check_decimal_scale(ls.max(rs))?;
+        let c = self.lower(c)?;
+        let f = self.lower(f)?;
+        let tm = self.trunc_div(f, pow10(by));
+        Ok(Some(match cmp {
+            CmpOp::Lt | CmpOp::Ge | CmpOp::Le | CmpOp::Gt => {
+                let b = self.floor_ceil(tm, matches!(cmp, CmpOp::Lt | CmpOp::Ge));
+                self.eb.emit(L::Cmp { op: cmp, a: c, b })
+            }
+            CmpOp::Eq | CmpOp::Ne => {
+                let (lo, hi) = (self.floor_ceil(tm, false), self.floor_ceil(tm, true));
+                let a = self.eb.emit(L::Cmp { op: cmp, a: c, b: lo });
+                let b = self.eb.emit(L::Cmp { op: cmp, a: c, b: hi });
+                self.eb.emit(L::BoolBinary { a, b, is_or: cmp == CmpOp::Ne })
+            }
+        }))
+    }
+
     /// A comparison of two German-string columns, or of one and a string literal,
     /// as a `StrCol*` opcode over the cells themselves — the one legal use of a
     /// BLOB column. `None` for any other shape or operator, which the register
@@ -712,6 +774,9 @@ impl Lowering<'_> {
         if let Some(reg) = self.string_cmp(left, op, right) {
             return Ok(reg);
         }
+        if let Some(reg) = self.scaled_cmp(left, op, right)? {
+            return Ok(reg);
+        }
         let (lt, rt) = operand_ty_pair(left, right, self.cols);
         let t = bin_types(op, lt, rt).map_err(GnitzSqlError::rejected)?;
         if t.out.is_decimal() {
@@ -744,7 +809,9 @@ impl Lowering<'_> {
 }
 
 /// Refuse a 128-bit column anywhere in `e` but as the bare operand of
-/// `IS [NOT] NULL`, which reads the null bitmap. The column has no register, and
+/// `IS [NOT] NULL`, which reads the null bitmap, and a hidden I128 one — a wide
+/// sum ([`gnitz_wire::AggFunc::WideSum`]), which no user names — as the bare
+/// operand of a CAST to DOUBLE, which an AVG reads it through. The column has no register, and
 /// typing reads it as a BIGINT, so the refusal comes before any lowering: a
 /// later step would refuse the expression under a misleading name. Its wording
 /// is the planner's: the engine refuses these columns too, but names them by
@@ -752,6 +819,7 @@ impl Lowering<'_> {
 fn refuse_wide(e: &BoundExpr, cols: &[ColumnDef]) -> Result<(), GnitzSqlError> {
     match e {
         BoundExpr::NullTest { inner, .. } if inner.as_col().is_some() => Ok(()),
+        BoundExpr::Cast { expr, to } if wide_sum_read(expr, *to, cols).is_some() => Ok(()),
         BoundExpr::ColRef(idx) if cols[*idx].ty.tc.is_wide_int() => {
             let c = &cols[*idx];
             Err(GnitzSqlError::rejected(format!(
@@ -770,6 +838,13 @@ fn refuse_wide(e: &BoundExpr, cols: &[ColumnDef]) -> Result<(), GnitzSqlError> {
             r
         }
     }
+}
+
+/// The column of `CAST(expr AS to)` where it is a hidden I128 column read as a
+/// DOUBLE: a wide sum, as an AVG reads it.
+fn wide_sum_read(expr: &BoundExpr, to: ColType, cols: &[ColumnDef]) -> Option<usize> {
+    let &BoundExpr::ColRef(c) = expr else { return None };
+    (to.tc == TypeCode::F64 && cols[c].ty.tc == TypeCode::I128 && cols[c].is_hidden).then_some(c)
 }
 
 /// Compile a BoundExpr into `eb`, returning the result register — the form for
@@ -850,7 +925,7 @@ pub(crate) fn compile_wire_conjuncts<'a>(
 
 /// A scalar (non-predicate) expression as a resolved evaluator.
 pub(crate) fn compile_scalar_evaluator(expr: &BoundExpr, schema: &Schema) -> Result<ScalarEval, GnitzSqlError> {
-    Ok(compile_bound_expr_to_program(expr, schema.columns())?.resolve_scalar(schema.layout())?)
+    Ok(compile_bound_expr_to_program(expr, schema.columns())?.resolve_scalar(schema.layout(), OnEvalError::Null)?)
 }
 
 /// `expr` assigned into column `col`: the CAST of it to the column's type,
@@ -886,7 +961,19 @@ pub(crate) fn compile_assignment(
     if from != RegClass::Str {
         sinks.push(Sink::Reg(compile_bound_expr(expr, cols, &mut eb)?));
     }
-    Ok(eb.build(sinks)?.resolve_scalar(schema.layout())?)
+    // A write is answered to the client that sent it, so a row an evaluation
+    // error reaches is refused, as PostgreSQL refuses it.
+    Ok(eb.build(sinks)?.resolve_scalar(schema.layout(), OnEvalError::Refuse)?)
+}
+
+/// The refusal of a value assigned into column `col` from a source of type
+/// `src`: one the conversion has no value of `col`'s type for, or one an
+/// evaluation error reached.
+pub(crate) fn refused(col: &ColumnDef, src: ColType, r: Refusal) -> GnitzSqlError {
+    match r {
+        Refusal::OutOfRange(v) => out_of_range(col, src, v),
+        Refusal::Failed(e) => e.into(),
+    }
 }
 
 /// The refusal of a value of type `src`, `v` as its register reads, that has no
@@ -921,7 +1008,7 @@ pub(crate) fn fold_constant(
     row.builder().begin_row_natives(&[0], 1);
     let mut lit = None;
     ev.for_each(&row.view(), |cell| lit = Some(literal_of(cell, ty)))
-        .map_err(|v| out_of_range(into.expect("only an assignment refuses a value"), src, v))?;
+        .map_err(|r| refused(into.expect("only an assignment refuses a value"), src, r))?;
     lit.expect("one row is evaluated")
 }
 

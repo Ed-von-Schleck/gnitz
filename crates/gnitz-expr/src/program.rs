@@ -15,10 +15,35 @@ use crate::{ColumnLocator, SchemaDescriptor};
 use gnitz_wire::{FixedInt, MAX_DECIMAL_SCALE, ScalarKind, TypeCode, ValueForm, encode_german_string};
 use std::fmt;
 
-/// The register file is capped at 64: the `BoolBinary` 3VL paths, the
-/// null-bit propagation, and every register-indexed mask address registers by
-/// bit in a `u64`.
-pub(crate) const MAX_REGS: usize = u64::BITS as usize;
+/// A set of registers, one bit each: every per-register mask of a program.
+pub(crate) type RegMask = u128;
+
+/// The register file is capped at [`RegMask`]'s width: every per-register mask
+/// addresses a register by its bit.
+pub(crate) const MAX_REGS: usize = RegMask::BITS as usize;
+
+/// The bit of register `r` in a [`RegMask`].
+#[inline(always)]
+pub(crate) const fn reg_bit(r: u16) -> RegMask {
+    1 << r
+}
+
+/// Whether register `r` is in `mask`.
+#[inline(always)]
+pub(crate) const fn has_reg(mask: RegMask, r: u16) -> bool {
+    (mask >> r) & 1 != 0
+}
+
+/// The registers of `mask`, ascending.
+pub(crate) fn regs_of(mut mask: RegMask) -> impl Iterator<Item = u16> {
+    std::iter::from_fn(move || {
+        (mask != 0).then(|| {
+            let r = mask.trailing_zeros() as u16;
+            mask &= mask - 1;
+            r
+        })
+    })
+}
 
 /// Payload slots are capped at 64 by the null bitmap's one `u64` word per row:
 /// the length of `ResolvedProgram::read_widths` and of the evaluator's region table.
@@ -131,6 +156,8 @@ pub enum ColKind {
     ScalarCol,
     /// The 16-byte German-string layout, STRING or BLOB.
     StringCol,
+    /// A 128-bit signed integer payload column.
+    WideIntCol,
 }
 
 /// The phrase a `ColKindMismatch` renders for the kind it asks for.
@@ -140,6 +167,7 @@ impl fmt::Display for ColKind {
             Self::AnyCol => "any column",
             Self::ScalarCol => "a fixed-width integer or floating-point column",
             Self::StringCol => "a string or blob column",
+            Self::WideIntCol => "a 128-bit signed integer payload column",
         })
     }
 }
@@ -151,6 +179,7 @@ impl ColKind {
             Self::AnyCol => true,
             Self::ScalarCol => matches!(tc.form(), ValueForm::Scalar(_)),
             Self::StringCol => tc.is_german_string(),
+            Self::WideIntCol => tc == TypeCode::I128,
         }
     }
 }
@@ -212,9 +241,10 @@ gnitz_wire::wire_enum! {
 
 gnitz_wire::wire_enum! {
     /// Pure integer unary transform: same width in, same width out. `Neg` and
-    /// `Abs` are `wrapping_*`, so `-i64::MIN` and `ABS(i64::MIN)` are `i64::MIN`,
-    /// and the operand's U64 tracking carries to their result; `Sign` is
-    /// -1 / 0 / 1, always signed, and reads an unsigned operand as never negative.
+    /// `Abs` are NULL where the result leaves the operand's range (`-i64::MIN`,
+    /// `ABS(i64::MIN)`, the negation of a non-zero U64), and the operand's U64
+    /// tracking carries to their result; `Sign` is -1 / 0 / 1, always signed,
+    /// and reads an unsigned operand as never negative.
     pub enum IntUnaryOp: u32 {
         Neg = 0,
         Abs = 1,
@@ -465,6 +495,10 @@ crate::blob::expr_instrs! {
         /// spells microseconds when `micros` and [`gnitz_wire::write_date`] a
         /// DATE's day count, read at its 32-bit storage width, otherwise.
         TemporalToStr = 47 { a @ A1: Reg, micros @ SEL: bool },
+        /// An I128 payload column into a scalar register, as the f64 nearest
+        /// each value: the one read of a 128-bit integer, which is what an AVG
+        /// reads a wide sum (`AggFunc::WideSum`) through.
+        WideColToFloat = 48 { col @ A1: u32 },
     }
 }
 
@@ -491,6 +525,10 @@ pub(crate) enum Instr {
     /// Payload F32 load, widened to the register's f64 image. An F64 column
     /// needs no kernel of its own — it lowers to `LoadPayloadInt` with `I64`.
     LoadPayloadF32 {
+        pi: u8,
+    },
+    /// Payload I128 load, as the f64 nearest each value.
+    LoadPayloadWideFloat {
         pi: u8,
     },
     /// PK-region integer load: the OPK column at byte `off`.
@@ -583,7 +621,7 @@ pub struct LogicalProgram {
     /// **Position-independent**, which is what lets every later pass read the
     /// finished mask instead of rebuilding one in step: a register's one writer
     /// is the instruction at its own index, ahead of every reader.
-    str_class: u64,
+    str_class: RegMask,
 }
 
 impl LogicalProgram {
@@ -600,9 +638,9 @@ impl LogicalProgram {
         use ExprValidateErr as E;
         // Bit per register holding a string. Instruction `i` is register `i`'s
         // one writer, so the class bitmask is set-only: a bit is never cleared.
-        let mut str_class = 0u64;
-        // Every per-register mask below is a `u64`, so a 65th instruction would
-        // shift out of range.
+        let mut str_class: RegMask = 0;
+        // Every per-register mask below is a `RegMask`, so an instruction past
+        // `MAX_REGS` would shift out of range.
         if instrs.len() > MAX_REGS {
             return Err(E::TooManyRegs(instrs.len() as u32));
         }
@@ -634,12 +672,12 @@ impl LogicalProgram {
                 // An operand's class must be the one the opcode reads: no string
                 // opcode reading a scalar register, no scalar opcode reading a
                 // string one.
-                if read != ReadAs::NullBit && ((str_class >> reg.0) & 1 != 0) != (read == ReadAs::Str) {
+                if read != ReadAs::NullBit && has_reg(str_class, reg.0) != (read == ReadAs::Str) {
                     return Err(E::RegClassMismatch { reg: reg.0 });
                 }
             }
             if ops.write == WriteAs::Str {
-                str_class |= 1u64 << i;
+                str_class |= reg_bit(i as u16);
             }
         }
         // A sink's source register is bounded but not ordered: sinks run after
@@ -688,11 +726,13 @@ impl LogicalProgram {
     }
 
     /// Check the program against `schema` and lower it to the resolved form, with
-    /// `sink_read` how the consumer reads each sink's register.
+    /// `sink_read` how the consumer reads each sink's register and `on_error`
+    /// what an evaluation error does to it.
     pub(crate) fn resolve_program(
         &self,
         schema: &SchemaDescriptor,
         sink_read: ReadAs,
+        on_error: OnEvalError,
     ) -> Result<ResolvedProgram, ExprValidateErr> {
         use Instr as I;
         use LogicalInstr as L;
@@ -700,14 +740,15 @@ impl LogicalProgram {
         // The per-register masks, built in stream order off the operand table:
         // every register an instruction reads is a lower one, so each bit the
         // lowering asks for is already final.
-        let (mut non_bool_read, mut bool_input) = (0u64, 0u64);
+        let (mut non_bool_read, mut bool_input): (RegMask, RegMask) = (0, 0);
         let mut read_as = |reg: Reg, read: ReadAs| match read {
-            ReadAs::Bool => bool_input |= 1u64 << reg.0,
+            ReadAs::Bool => bool_input |= reg_bit(reg.0),
             // A null-lane read needs neither the value nor the truth bit.
             ReadAs::NullBit => {}
-            ReadAs::Value | ReadAs::Str => non_bool_read |= 1u64 << reg.0,
+            ReadAs::Value | ReadAs::Str => non_bool_read |= reg_bit(reg.0),
         };
-        let (mut null_regs, mut reg_u64) = (0u64, 0u64);
+        let (mut null_regs, mut reg_u64, mut fail_possible): (RegMask, RegMask, RegMask) = (0, 0, 0);
+        let mut fails = Vec::with_capacity(self.instrs.len());
         let mut instrs = Vec::with_capacity(self.instrs.len());
         // One entry per instruction that reads it, pushed in stream order; the
         // instruction carries the entry's index.
@@ -720,7 +761,7 @@ impl LogicalProgram {
         // and each stream entry would cost the per-morsel dispatch a no-op arm.
         let mut const_regs: Vec<(u16, i64)> = Vec::new();
         let mut const_str_regs: Vec<(u16, u32, u32)> = Vec::new();
-        let mut const_nulls: u64 = 0;
+        let mut const_nulls: RegMask = 0;
         let nullable_slots = schema.nullable_payload_slots();
         // By payload slot, the cell width an instruction reads it at; 0 if none.
         let mut read_width = [0u8; PAYLOAD_SLOTS];
@@ -731,11 +772,12 @@ impl LogicalProgram {
             arena.extend_from_slice(bytes);
             span
         }
-        // A string column's payload slot; the operand pass admitted it as one.
-        let str_slot = |col: u32| {
+        // A string or wide column's payload slot; the operand pass admitted it
+        // as one.
+        let payload_slot = |col: u32| {
             schema
                 .payload_slot(col as usize)
-                .expect("a string column is a payload column") as u8
+                .expect("a string or wide column is a payload column") as u8
         };
         for (i, li) in self.instrs.iter().copied().enumerate() {
             // A register is the index of the instruction that writes it.
@@ -743,7 +785,11 @@ impl LogicalProgram {
             let ops = operands(&li);
             // Each column operand is held to `schema` here, so the lowering
             // below locates its columns infallibly.
-            let (mut col_is_u64, mut may_null) = (false, ops.makes_null);
+            let origin = match ops.nulls {
+                MadeNulls::Fails(origin) => Some(origin),
+                MadeNulls::None | MadeNulls::Constant => None,
+            };
+            let (mut col_is_u64, mut may_null) = (false, !matches!(ops.nulls, MadeNulls::None));
             for &(col, kind) in ops.cols.iter().flatten() {
                 let loc = locate_col(schema, col, kind)?;
                 col_is_u64 |= loc.type_code() == TypeCode::U64;
@@ -761,17 +807,31 @@ impl LogicalProgram {
                     U64Rule::Fixed(v) => v,
                     // In stream order: `reg_u64` holds every register this one reads.
                     U64Rule::FromOperands => (ops.reads.iter().flatten())
-                        .any(|&(reg, read)| read == ReadAs::Value && (reg_u64 >> reg.0) & 1 != 0),
+                        .any(|&(reg, read)| read == ReadAs::Value && has_reg(reg_u64, reg.0)),
                     U64Rule::FromColType => col_is_u64,
                 };
-                reg_u64 |= (is_u64 as u64) << i;
+                reg_u64 |= (is_u64 as RegMask) << i;
             }
+            let mut reads: RegMask = 0;
             for &(reg, read) in ops.reads.iter().flatten() {
                 // A null test reads the NULL away; every other read carries it.
-                may_null |= read != ReadAs::NullBit && (null_regs >> reg.0) & 1 != 0;
+                may_null |= read != ReadAs::NullBit && has_reg(null_regs, reg.0);
+                reads |= reg_bit(reg.0);
                 read_as(reg, read);
             }
-            null_regs |= (may_null as u64) << i;
+            null_regs |= (may_null as RegMask) << i;
+            fail_possible |= ((origin.is_some() || reads & fail_possible != 0) as RegMask) << i;
+            let rule = match li {
+                L::Select { cond, a, b } | L::StrSelect { cond, a, b } => {
+                    FailRule::Select { cond: cond.0, a: a.0, b: b.0 }
+                }
+                L::BoolBinary { a, b, is_or } => FailRule::Bool { a: a.0, b: b.0, is_or },
+                L::IntMinMax2 { a, b, is_max: _ } | L::FloatMinMax2 { a, b, is_max: _ } => {
+                    FailRule::Skip { a: a.0, b: b.0 }
+                }
+                _ => FailRule::Union(reads & fail_possible),
+            };
+            fails.push(FailInfo { rule, origin });
             // A constant leaves the stream for its own table.
             let resolved = match li {
                 L::LoadCol { col } => {
@@ -797,7 +857,7 @@ impl LogicalProgram {
                     continue;
                 }
                 L::LoadNull | L::LoadNullStr => {
-                    const_nulls |= 1u64 << dst;
+                    const_nulls |= reg_bit(dst);
                     continue;
                 }
                 L::LoadConstStr { const_idx: ConstIdx(const_idx) } => {
@@ -820,16 +880,16 @@ impl LogicalProgram {
                     let cell = encode_german_string(&self.const_strings[const_idx as usize], &mut const_arena);
                     let const_idx = const_cells.len() as u32;
                     const_cells.push(cell);
-                    I::StrColConst { op, pi: str_slot(col), const_idx }
+                    I::StrColConst { op, pi: payload_slot(col), const_idx }
                 }
                 L::StrColCol { op, col_a, col_b } => I::StrColCol {
                     op,
-                    pi_a: str_slot(col_a),
-                    pi_b: str_slot(col_b),
+                    pi_a: payload_slot(col_a),
+                    pi_b: payload_slot(col_b),
                 },
                 L::StrColPrefix { col, const_idx: ConstIdx(const_idx) } => {
                     let (off, len) = const_span(&mut const_arena, &self.const_strings, const_idx);
-                    I::StrColPrefix { pi: str_slot(col), off, len }
+                    I::StrColPrefix { pi: payload_slot(col), off, len }
                 }
                 L::IntInSet {
                     value_reg: Reg(value_reg),
@@ -842,7 +902,8 @@ impl LogicalProgram {
                     int_sets.push(set);
                     I::IntInSet { value_reg, set_idx }
                 }
-                L::LoadColStr { col } => I::LoadColStr { pi: str_slot(col) },
+                L::LoadColStr { col } => I::LoadColStr { pi: payload_slot(col) },
+                L::WideColToFloat { col } => I::LoadPayloadWideFloat { pi: payload_slot(col) },
                 L::StrTrim {
                     a: Reg(a),
                     mode,
@@ -882,14 +943,21 @@ impl LogicalProgram {
         for reg in self.sinks.iter().filter_map(|s| s.reg()) {
             read_as(reg, sink_read);
         }
+        let mut flags = [0; MAX_REGS];
+        set_flag(&mut flags, !non_bool_read, RegFlag::BIT_ONLY);
+        // `bool_input` alone: a register in `BIT_ONLY \ bool_input` has
+        // `IsNullReg` as its only possible reader, which reads the null words
+        // and never the packed bit.
+        set_flag(&mut flags, bool_input, RegFlag::BOOL_PACK);
+        set_flag(&mut flags, null_regs, RegFlag::NULL);
+        set_flag(&mut flags, reg_u64, RegFlag::U64);
         Ok(ResolvedProgram {
-            bit_only: !non_bool_read,
-            // `bool_input` alone: a register in `bit_only \ bool_input` has
-            // `IsNullReg` as its only possible reader, which reads the null
-            // words and never the packed bit.
-            bool_pack: bool_input,
-            null_regs,
-            reg_u64,
+            flags,
+            fail_regs: match on_error {
+                OnEvalError::Refuse => fail_possible,
+                OnEvalError::Null => 0,
+            },
+            fails,
             nullable_slots,
             read_mask: (read_width.iter().enumerate())
                 .filter(|&(_, &w)| w != 0)
@@ -912,7 +980,7 @@ impl LogicalProgram {
 
     /// Whether register `r` holds a string rather than a scalar.
     pub(crate) fn is_str(&self, r: Reg) -> bool {
-        (self.str_class >> r.0) & 1 != 0
+        has_reg(self.str_class, r.0)
     }
 }
 
@@ -1008,11 +1076,21 @@ struct Operands {
     /// The const-pool entry the opcode carries rather than names as an operand,
     /// and what it reads that entry as.
     pool: Option<(ConstIdx, PoolEntry)>,
-    /// True iff the kernel can turn non-NULL input into a NULL result — a zero
-    /// divisor, an out-of-range cast, an unparsable text→number, a CONCAT past
-    /// `u32::MAX`, `LoadNull*` on every row. A column operand's own nullability
-    /// is `cols`, not this.
-    makes_null: bool,
+    /// The NULLs the kernel makes of non-NULL input. A column operand's own
+    /// nullability is `cols`, not this.
+    nulls: MadeNulls,
+}
+
+/// The NULLs a kernel makes of its own.
+#[derive(Clone, Copy)]
+enum MadeNulls {
+    None,
+    /// `LoadNull*`, on every row: no evaluation error.
+    Constant,
+    /// An evaluation error's — a zero divisor, an integer result out of range,
+    /// an out-of-range cast, an unparsable text→number, a CONCAT past
+    /// `u32::MAX` — raised as `FailOrigin` says.
+    Fails(FailOrigin),
 }
 
 /// What an opcode reads its const-pool entry as. The pool is client-controlled,
@@ -1043,14 +1121,25 @@ fn writes(write: WriteAs) -> Operands {
         reads: [None; MAX_READS],
         cols: [None; MAX_COL_OPERANDS],
         pool: None,
-        makes_null: false,
+        nulls: MadeNulls::None,
     }
 }
 
 impl Operands {
-    /// Mark the kernel a NULL producer; see [`Operands::makes_null`].
-    fn may_null(mut self) -> Self {
-        self.makes_null = true;
+    /// Mark the kernel as raising an evaluation error, which makes a NULL.
+    fn fails(mut self, origin: FailOrigin) -> Self {
+        self.nulls = MadeNulls::Fails(origin);
+        self
+    }
+
+    /// [`Self::fails`] with the one error `e`.
+    fn raises(self, e: EvalError) -> Self {
+        self.fails(FailOrigin::Fixed(e))
+    }
+
+    /// Mark the kernel a NULL constant's: NULL on every row, which is no error.
+    fn null_constant(mut self) -> Self {
+        self.nulls = MadeNulls::Constant;
         self
     }
 
@@ -1082,6 +1171,7 @@ impl Operands {
 }
 
 fn operands(li: &LogicalInstr) -> Operands {
+    use EvalError as E;
     use LogicalInstr as L;
     use ReadAs::{Bool as RBool, Str as RStr, Value as RVal};
     use U64Rule::{Fixed, FromColType, FromOperands};
@@ -1090,20 +1180,19 @@ fn operands(li: &LogicalInstr) -> Operands {
         // --- Two scalar registers in, one scalar value out ---
         // Split int from float on the U64 rule alone: a pure int transform keeps
         // its operands' width and signedness, an f64 image has none to keep.
-        // A zero divisor yields NULL; the other operators produce none of their
-        // own.
+        // A zero divisor, and a result outside the destination's range, yield
+        // NULL: every integer operator can make one.
         L::IntArith { op, a, b } => {
             let ops = writes(WVal(FromOperands)).reading(a, RVal).reading(b, RVal);
-            // No `_` arm: a new operator must say whether it makes NULL.
             match op {
-                IntArithOp::Div | IntArithOp::Mod => ops.may_null(),
-                IntArithOp::Add | IntArithOp::Sub | IntArithOp::Mul => ops,
+                IntArithOp::Div | IntArithOp::Mod => ops.fails(FailOrigin::Quotient { divisor: b.0 }),
+                IntArithOp::Add | IntArithOp::Sub | IntArithOp::Mul => ops.raises(E::Overflow),
             }
         }
         L::FloatArith { op, a, b } => {
             let ops = writes(WVal(Fixed(false))).reading(a, RVal).reading(b, RVal);
             match op {
-                FloatArithOp::Div => ops.may_null(),
+                FloatArithOp::Div => ops.raises(E::DivisionByZero),
                 FloatArithOp::Add | FloatArithOp::Sub | FloatArithOp::Mul | FloatArithOp::Pow => ops,
             }
         }
@@ -1113,22 +1202,22 @@ fn operands(li: &LogicalInstr) -> Operands {
         L::Cmp { op: _, a, b } | L::FCmp { op: _, a, b } => writes(WBool).reading(a, RVal).reading(b, RVal),
         L::BoolBinary { a, b, is_or: _ } => writes(WBool).reading(a, RBool).reading(b, RBool),
         L::BoolNot { a } => writes(WBool).reading(a, RBool),
-        // SIGN's -1/0/1 is signed whatever its operand was; the wrapping pair
-        // keeps the operand's width and tracking.
+        // SIGN's -1/0/1 is signed whatever its operand was; NEG and ABS keep the
+        // operand's width and tracking, and are NULL where the result leaves it.
         L::IntUnary { op, a } => match op {
             IntUnaryOp::Sign => writes(WVal(Fixed(false))).reading(a, RVal),
-            IntUnaryOp::Neg | IntUnaryOp::Abs => writes(WVal(FromOperands)).reading(a, RVal),
+            IntUnaryOp::Neg | IntUnaryOp::Abs => writes(WVal(FromOperands)).reading(a, RVal).raises(E::Overflow),
         },
         L::FloatUnary { op: _, a } | L::IntToFloat { a } => writes(WVal(Fixed(false))).reading(a, RVal),
         L::Calendar { op, a, micros: _ } => {
             let ops = writes(WVal(Fixed(false))).reading(a, RVal);
-            if op.may_null() { ops.may_null() } else { ops }
+            if op.may_null() { ops.raises(E::OutOfRange) } else { ops }
         }
         // The three narrowing casts yield NULL on an out-of-range value.
-        L::FloatToF32 { a } => writes(WVal(Fixed(false))).reading(a, RVal).may_null(),
-        L::FloatToInt { a, fi } | L::IntCast { a, fi } => {
-            writes(WVal(Fixed(fi == FixedInt::U64))).reading(a, RVal).may_null()
-        }
+        L::FloatToF32 { a } => writes(WVal(Fixed(false))).reading(a, RVal).raises(E::OutOfRange),
+        L::FloatToInt { a, fi } | L::IntCast { a, fi } => writes(WVal(Fixed(fi == FixedInt::U64)))
+            .reading(a, RVal)
+            .raises(E::OutOfRange),
         // `cond` is a truth bit; the branches are values. The destination is a
         // value write, not a boolean one — see `WriteAs::Bool`.
         L::Select { cond, a, b } => writes(WVal(FromOperands))
@@ -1140,7 +1229,7 @@ fn operands(li: &LogicalInstr) -> Operands {
             .with_pool(set_idx, PoolEntry::IntSet),
         L::LoadConst { val: _, unsigned } => writes(WVal(Fixed(unsigned))),
         // A NULL on every row.
-        L::LoadNull => writes(WVal(Fixed(false))).may_null(),
+        L::LoadNull => writes(WVal(Fixed(false))).null_constant(),
 
         // --- Column operands ---
         L::LoadCol { col } => writes(WVal(FromColType)).on_col(col, ColKind::ScalarCol),
@@ -1163,19 +1252,22 @@ fn operands(li: &LogicalInstr) -> Operands {
         // The string-register column load reads the same 16-byte cells the
         // `LogicalInstr::StrCol*` compares do, so it carries the same requirement.
         L::LoadColStr { col } => writes(WStr).on_col(col, ColKind::StringCol),
+        L::WideColToFloat { col } => writes(WVal(Fixed(false))).on_col(col, ColKind::WideIntCol),
 
         // --- String registers ---
         L::LoadConstStr { const_idx } => writes(WStr).with_pool(const_idx, PoolEntry::Text),
         // A NULL on every row.
-        L::LoadNullStr => writes(WStr).may_null(),
+        L::LoadNullStr => writes(WStr).null_constant(),
         L::IntToStr { a, scale: _ } | L::FloatToStr { a, f32: _ } | L::TemporalToStr { a, micros: _ } => {
             writes(WStr).reading(a, RVal)
         }
         L::StrLen { a, chars: _ } => writes(WVal(Fixed(false))).reading(a, RStr),
         // Both text→number parses yield NULL on an unparsable or out-of-range
         // value.
-        L::StrToFloat { a } => writes(WVal(Fixed(false))).reading(a, RStr).may_null(),
-        L::StrToInt { a, fi } => writes(WVal(Fixed(fi == FixedInt::U64))).reading(a, RStr).may_null(),
+        L::StrToFloat { a } => writes(WVal(Fixed(false))).reading(a, RStr).raises(E::InvalidText),
+        L::StrToInt { a, fi } => writes(WVal(Fixed(fi == FixedInt::U64)))
+            .reading(a, RStr)
+            .raises(E::InvalidText),
         L::StrCmp { op: _, a, b } => writes(WBool).reading(a, RStr).reading(b, RStr),
         L::StrLike { src, pat_idx, ci: _ } => writes(WBool)
             .reading(src, RStr)
@@ -1184,7 +1276,7 @@ fn operands(li: &LogicalInstr) -> Operands {
         L::StrTrim { a, mode: _, set_idx } => writes(WStr).reading(a, RStr).with_pool(set_idx, PoolEntry::TrimSet),
         // A combined length above `u32::MAX` yields NULL, which is easy to miss
         // because CONCAT otherwise looks like a pure transform.
-        L::StrConcat { a, b, skip_null: _ } => writes(WStr).reading(a, RStr).reading(b, RStr).may_null(),
+        L::StrConcat { a, b, skip_null: _ } => writes(WStr).reading(a, RStr).reading(b, RStr).raises(E::StringTooLong),
         // A scalar condition blending two string branches.
         L::StrSelect { cond, a, b } => writes(WStr).reading(cond, RBool).reading(a, RStr).reading(b, RStr),
         // A string source with integer window bounds. SUBSTR's only NULL is a
@@ -1193,7 +1285,7 @@ fn operands(li: &LogicalInstr) -> Operands {
         L::StrSubstr { src, start_reg, len_reg } => {
             let ops = writes(WStr).reading(src, RStr).reading(start_reg, RVal);
             match len_reg {
-                Some(len) => ops.reading(len, RVal).may_null(),
+                Some(len) => ops.reading(len, RVal).raises(E::NegativeLength),
                 None => ops,
             }
         }
@@ -1208,17 +1300,17 @@ fn operands(li: &LogicalInstr) -> Operands {
             .reading(s, RStr)
             .reading(from, RStr)
             .reading(to, RStr)
-            .may_null(),
+            .raises(E::StringTooLong),
         L::StrPad { s, n_reg, fill, left: _ } => writes(WStr)
             .reading(s, RStr)
             .reading(n_reg, RVal)
             .reading(fill, RStr)
-            .may_null(),
+            .raises(E::StringTooLong),
         L::StrSplitPart { s, delim, n_reg } => writes(WStr)
             .reading(s, RStr)
             .reading(delim, RStr)
             .reading(n_reg, RVal)
-            .may_null(),
+            .raises(E::ZeroFieldPosition),
     }
 }
 
@@ -1229,7 +1321,8 @@ pub(crate) fn locate_col(s: &SchemaDescriptor, col: u32, need: ColKind) -> Resul
         return Err(ExprValidateErr::ColOutOfRange { col, num_columns: s.num_columns() });
     };
     let type_code = loc.type_code();
-    if !need.admits(type_code) {
+    // A wide column is read through the payload regions alone.
+    if !need.admits(type_code) || (need == ColKind::WideIntCol && loc.payload_slot().is_none()) {
         return Err(ExprValidateErr::ColKindMismatch { col, type_code, want: need });
     }
     Ok(loc)
@@ -1252,6 +1345,10 @@ fn int_set_is_canonical(bytes: &[u8]) -> bool {
 
 #[derive(Clone)]
 pub(crate) struct ResolvedProgram {
+    /// Per register, its [`RegFlag`]s: what a kernel asks per instruction per
+    /// morsel, a byte test where a [`RegMask`] bit is a 128-bit shift
+    /// (`filter_kernel_bench`).
+    flags: [u8; MAX_REGS],
     /// The computing instructions, as `(destination, instruction)`: the constant
     /// loads are lifted out, so a position is not a register.
     pub(crate) instrs: Vec<(u16, Instr)>,
@@ -1263,7 +1360,7 @@ pub(crate) struct ResolvedProgram {
     pub(crate) const_str_regs: Vec<(u16, u32, u32)>,
     /// Bit `r` set iff register `r` is a NULL constant of either class: its
     /// null words are set once per evaluator, beside the other constants.
-    pub(crate) const_nulls: u64,
+    pub(crate) const_nulls: RegMask,
     /// One German-string cell per `StrColConst` instruction, at its
     /// `const_idx`; a long one's heap half is in `const_arena`.
     pub(crate) const_cells: Vec<[u8; 16]>,
@@ -1289,35 +1386,25 @@ pub(crate) struct ResolvedProgram {
     pub(crate) num_regs: u32,
     /// One past the highest string register; 0 for a program with none.
     pub(crate) str_lanes: u32,
-    // The per-register masks below are meaningful only for the schema this
-    // program was resolved against, since the payload indices in `instrs` were
-    // assigned from it.
-    /// Bit `r` set iff nothing reads register `r`'s lanes. Asked only of a
-    /// `WriteAs::Bool` producer, and a permission, not an obligation: the integer and float
-    /// compares, the IN scan over a small set, the column string compares
-    /// (`StrColConst`, `StrColCol`, `StrColPrefix`), `BoolBinary`, `BoolNot` and
-    /// the null tests skip the lanes and write the packed truth bits natively.
-    bit_only: u64,
-    /// Bit `r` set iff `r`'s producer must write its packed truth bits: some
-    /// downstream consumer reads it as a truth bit. A filter's result register
-    /// is covered because resolution forces it into that set, whatever opcode
-    /// writes it.
-    bool_pack: u64,
-    /// Bit `r` set iff register `r` may hold a NULL: its kernel can make one, it
-    /// decodes a nullable column, or it reads such a register other than by a
-    /// null test. A kernel writes no null word for a register outside it, whose
-    /// operands are all outside it too.
-    pub(crate) null_regs: u64,
-    /// Bit `r` set iff register `r`'s i64 image is to be read as a `u64`, per
-    /// each opcode's [`U64Rule`].
-    reg_u64: u64,
+    // The flags and masks are meaningful only for the schema this program was
+    // resolved against, since the payload indices in `instrs` were assigned
+    // from it.
+    /// The registers whose failure words the evaluator keeps: under
+    /// [`OnEvalError::Refuse`], every register that can carry a failure — its
+    /// kernel can raise one (its [`FailOrigin`]), or it reads a register that
+    /// can; none under [`OnEvalError::Null`]. A kernel writes no failure word
+    /// for a register outside it.
+    pub(crate) fail_regs: RegMask,
+    /// Per register, how its failures follow from its operands' and where its
+    /// own come from.
+    pub(crate) fails: Vec<FailInfo>,
     /// Bit `N` set iff payload slot `N`'s column admits NULL in the schema this
     /// program was resolved against. A column read from a slot outside this mask
     /// contributes no null bit, so its destination register's null words are
     /// left zero instead of gathered per row.
     ///
-    /// Carries the same schema caveat as the masks above, and rests on the
-    /// same assumption as [`Self::null_regs`]: a `NOT NULL` column's
+    /// Carries the same schema caveat as the flags above, and rests on the
+    /// same assumption as [`RegFlag::NULL`]: a `NOT NULL` column's
     /// declared flag is believed over the bit the batch carries for it.
     pub(crate) nullable_slots: u64,
     /// Bit `N` set iff an instruction reads payload slot `N`: the regions an
@@ -1328,27 +1415,177 @@ pub(crate) struct ResolvedProgram {
     pub(crate) read_widths: [u8; PAYLOAD_SLOTS],
 }
 
+/// A register's bit in [`ResolvedProgram`]'s flag byte.
+struct RegFlag;
+
+impl RegFlag {
+    /// Register `r` may hold a NULL: its kernel can make one, it decodes a
+    /// nullable column, or it reads such a register other than by a null test.
+    /// A kernel writes no null word for a register without it, whose operands
+    /// are all without it too.
+    const NULL: u8 = 1;
+    /// Nothing reads register `r`'s lanes. Asked only of a `WriteAs::Bool`
+    /// producer, and a permission, not an obligation: the integer and float
+    /// compares, the IN scan over a small set, the column string compares
+    /// (`StrColConst`, `StrColCol`, `StrColPrefix`), `BoolBinary`, `BoolNot`
+    /// and the null tests skip the lanes and write the packed truth bits
+    /// natively.
+    const BIT_ONLY: u8 = 1 << 1;
+    /// `r`'s producer must write its packed truth bits: some downstream
+    /// consumer reads it as a truth bit. A filter's result register is covered
+    /// because resolution forces it into that set, whatever opcode writes it.
+    const BOOL_PACK: u8 = 1 << 2;
+    /// Register `r`'s i64 image is to be read as a `u64`, per each opcode's
+    /// [`U64Rule`].
+    const U64: u8 = 1 << 3;
+}
+
+/// Set flag `f` on every register of `mask`.
+fn set_flag(flags: &mut [u8; MAX_REGS], mask: RegMask, f: u8) {
+    for r in regs_of(mask) {
+        flags[usize::from(r)] |= f;
+    }
+}
+
 impl ResolvedProgram {
+    /// Whether `reg` has flag `f`. A register below `MAX_REGS` is its own
+    /// index, which the modulus lets the compiler see without a bounds check.
+    #[inline(always)]
+    fn flag(&self, reg: u16, f: u8) -> bool {
+        self.flags[usize::from(reg) % MAX_REGS] & f != 0
+    }
+
     /// Per instruction per morsel: whether `reg`'s kernel tracks null words.
+    #[inline(always)]
     pub(crate) fn may_null(&self, reg: u16) -> bool {
-        (self.null_regs >> reg) & 1 != 0
+        self.flag(reg, RegFlag::NULL)
     }
 
     /// Per instruction per morsel, from the BOOL arms of `eval_morsel`.
+    #[inline(always)]
     pub(crate) fn is_bit_only(&self, reg: u16) -> bool {
-        (self.bit_only >> reg) & 1 != 0
+        self.flag(reg, RegFlag::BIT_ONLY)
     }
 
     /// True iff `reg`'s producer must write its packed truth bits. Per
     /// instruction per morsel, from the evaluator's pack of a destination's lanes.
+    #[inline(always)]
     pub(crate) fn needs_bool_pack(&self, reg: u16) -> bool {
-        (self.bool_pack >> reg) & 1 != 0
+        self.flag(reg, RegFlag::BOOL_PACK)
     }
 
     /// Whether `reg`'s i64 image is to be read as a `u64`.
+    #[inline(always)]
     pub(crate) fn is_u64(&self, reg: u16) -> bool {
-        (self.reg_u64 >> reg) & 1 != 0
+        self.flag(reg, RegFlag::U64)
     }
+
+    /// Whether the evaluator keeps `reg`'s failure words.
+    pub(crate) fn may_fail(&self, reg: u16) -> bool {
+        has_reg(self.fail_regs, reg)
+    }
+
+    /// Test hook: the registers of [`RegFlag::NULL`].
+    #[cfg(test)]
+    pub(crate) fn null_regs(&self) -> RegMask {
+        (0..self.num_regs as u16)
+            .filter(|&r| self.may_null(r))
+            .fold(0, |m, r| m | reg_bit(r))
+    }
+
+    /// Test hook: track the null words of `null_regs`.
+    #[cfg(test)]
+    pub(crate) fn set_null_regs(&mut self, null_regs: RegMask) {
+        self.flags.iter_mut().for_each(|f| *f &= !RegFlag::NULL);
+        set_flag(&mut self.flags, null_regs, RegFlag::NULL);
+    }
+}
+
+/// What an evaluation error does to the evaluator a program is resolved into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnEvalError {
+    /// Refuse: the evaluator keeps the error, which its caller reads back. For a
+    /// value computed for the client that asked, as PostgreSQL refuses the query.
+    Refuse,
+    /// Read the value as NULL: a value of a view's maintained copy, computed
+    /// after the write that changed it was acknowledged.
+    Null,
+}
+
+/// A row's evaluation error: what made a value NULL that no NULL input did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EvalError {
+    /// An integer or float divided by zero, or an integer modulo zero.
+    DivisionByZero,
+    /// An integer result outside its type's range.
+    Overflow,
+    /// A conversion into a type that cannot hold the value.
+    OutOfRange,
+    /// Text that spells no number of the target type.
+    InvalidText,
+    /// A string past the longest one a value can hold.
+    StringTooLong,
+    /// A SUBSTRING of negative length.
+    NegativeLength,
+    /// A SPLIT_PART field position of zero.
+    ZeroFieldPosition,
+}
+
+impl std::fmt::Display for EvalError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            EvalError::DivisionByZero => "division by zero",
+            EvalError::Overflow => "integer out of range",
+            EvalError::OutOfRange => "value out of range",
+            EvalError::InvalidText => "invalid input syntax for a number",
+            EvalError::StringTooLong => "string too long",
+            EvalError::NegativeLength => "negative substring length not allowed",
+            EvalError::ZeroFieldPosition => "field position must not be zero",
+        })
+    }
+}
+
+/// A row's evaluation error refuses what computed it as a
+/// [`WireStatus::DataError`](gnitz_wire::WireStatus::DataError), wherever it
+/// was evaluated.
+impl From<EvalError> for gnitz_wire::WireFault {
+    fn from(e: EvalError) -> Self {
+        gnitz_wire::WireFault {
+            status: gnitz_wire::WireStatus::DataError,
+            text: e.to_string(),
+        }
+    }
+}
+
+/// How a register's failure words follow from its operands'.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FailRule {
+    /// Any operand's failure is the result's; bit `r` set for operand `r`.
+    Union(RegMask),
+    /// A CASE blend: the condition's failure, and the taken branch's.
+    Select { cond: u16, a: u16, b: u16 },
+    /// AND / OR: each operand's failure, but where the other operand settles
+    /// the result on its own.
+    Bool { a: u16, b: u16, is_or: bool },
+    /// GREATEST / LEAST, which skip a NULL operand: each operand's failure
+    /// where the result is NULL, as it skips one elsewhere.
+    Skip { a: u16, b: u16 },
+}
+
+/// Where a register's own failures come from.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FailOrigin {
+    /// Always the one error.
+    Fixed(EvalError),
+    /// A quotient or remainder: a zero `divisor`, else an overflow.
+    Quotient { divisor: u16 },
+}
+
+/// One register's [`FailRule`] and [`FailOrigin`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FailInfo {
+    pub(crate) rule: FailRule,
+    pub(crate) origin: Option<FailOrigin>,
 }
 
 /// The registers [`LogicalProgram::new`] checks `li` reads, in order.

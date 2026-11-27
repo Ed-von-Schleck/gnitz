@@ -337,7 +337,7 @@ pub(crate) fn result_prog(instrs: Vec<LogicalInstr>, const_strings: Vec<Vec<u8>>
 /// rather than at every site.
 pub fn scalar_prog(schema: &SchemaDescriptor, instrs: Vec<LogicalInstr>, const_strings: Vec<Vec<u8>>) -> ScalarEval {
     result_prog(instrs, const_strings)
-        .resolve_scalar(schema)
+        .resolve_scalar(schema, crate::OnEvalError::Null)
         .expect("test program must validate")
 }
 
@@ -345,7 +345,7 @@ pub fn scalar_prog(schema: &SchemaDescriptor, instrs: Vec<LogicalInstr>, const_s
 /// Same unwrap rule as [`scalar_prog`].
 pub fn filter_prog(schema: &SchemaDescriptor, instrs: Vec<LogicalInstr>, const_strings: Vec<Vec<u8>>) -> RowFilter {
     result_prog(instrs, const_strings)
-        .resolve_filter(schema)
+        .resolve_filter(schema, crate::OnEvalError::Null)
         .expect("test predicate must validate")
 }
 
@@ -359,7 +359,7 @@ pub fn map_prog(
     const_strings: Vec<Vec<u8>>,
 ) -> MapEval {
     LogicalProgram::new(instrs, sinks, const_strings)
-        .and_then(|p| p.resolve_map(in_schema, out_schema))
+        .and_then(|p| p.resolve_map(in_schema, out_schema, crate::OnEvalError::Null))
         .expect("test map must validate")
         .0
 }
@@ -388,7 +388,7 @@ pub fn arms_agree<E: Resolved, T: PartialEq + Debug>(
     // The resolved null tracking, and every register's.
     let resolved = ev.null_regs();
     for (level_name, level) in simd_levels() {
-        for null_regs in [resolved, u64::MAX] {
+        for null_regs in [resolved, u128::MAX] {
             ev.set_arm(null_regs, level);
             assert_eq!(read(ev, mb), want, "null_regs={null_regs:#x} at {level_name}");
         }

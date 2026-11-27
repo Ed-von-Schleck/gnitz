@@ -88,9 +88,11 @@ fn partials_finish_to_one_row_per_group() {
     );
     let v0: &[u128] = &[global_group_key()];
     let global = "SELECT COUNT(*), SUM(x), SUM(f), MIN(sm), MAX(s), AVG(u) FROM t";
-    // COUNT(*), then SUM(x) and SUM(f) each with its non-null count, SUM(f)'s
-    // +inf and -inf counts, MIN, MAX, then AVG(u)'s sum and count.
+    // COUNT(*), then SUM(x)'s wide sum, its narrowed one and its non-null
+    // count, SUM(f)'s sum, non-null count and +inf and -inf counts, MIN, MAX,
+    // then AVG(u)'s wide sum and count.
     let ground: &[Cell] = &[
+        Int(0),
         Int(0),
         Int(0),
         Int(0),
@@ -113,9 +115,9 @@ fn partials_finish_to_one_row_per_group() {
             "SELECT n, COUNT(*), SUM(x) FROM t GROUP BY n",
             &nat,
             &[
-                (&[neg3], &[Int(1), Int(4), Int(1)]),
-                (&[5], &[Int(2), Int(7), Int(2)]),
-                (&[neg3], &[Int(3), Int(-1), Int(3)]),
+                (&[neg3], &[Int(1), Int(4), Int(4), Int(1)]),
+                (&[5], &[Int(2), Int(7), Int(7), Int(2)]),
+                (&[neg3], &[Int(3), Int(-1), Int(-1), Int(3)]),
             ],
             &[(&[neg3], &[Int(4), Int(3)]), (&[5], &[Int(2), Int(7)])],
         ),
@@ -142,7 +144,8 @@ fn partials_finish_to_one_row_per_group() {
             &[(&[0x2222], &[Int(20), Int(1)]), (&[0x1111], &[Int(10), Int(5)])],
         ),
         // Every worker emits a global fold's row, most of them the empty-input ground row.
-        // AVG divides an unsigned sum unsigned.
+        // The wide sums add to `i64::MAX` exactly, and AVG divides an
+        // unsigned sum unsigned.
         (
             global,
             &t,
@@ -152,7 +155,8 @@ fn partials_finish_to_one_row_per_group() {
                     v0,
                     &[
                         Int(3),
-                        Int(i64::MAX as i128),
+                        Int(0x7FFF_FFFE_FFFF_FFFF),
+                        Int(0x7FFF_FFFE_FFFF_FFFF),
                         Int(3),
                         F64(1.5),
                         Int(3),
@@ -170,6 +174,7 @@ fn partials_finish_to_one_row_per_group() {
                     &[
                         Int(2),
                         Int(1),
+                        Int(1),
                         Int(2),
                         F64(2.25),
                         Int(2),
@@ -185,7 +190,8 @@ fn partials_finish_to_one_row_per_group() {
                     v0,
                     &[
                         Int(1),
-                        Int(0),
+                        Int(0xFFFF_FFFF),
+                        Int(0xFFFF_FFFF),
                         Int(1),
                         F64(0.0),
                         Int(1),
@@ -202,7 +208,7 @@ fn partials_finish_to_one_row_per_group() {
                 v0,
                 &[
                     Int(6),
-                    Int(i64::MIN as i128),
+                    Int(i64::MAX as i128),
                     F64(3.75),
                     Int(-7),
                     Str(LONG_Z),
@@ -290,9 +296,9 @@ fn partials_finish_to_one_row_per_group() {
             "SELECT a, b, COUNT(*), SUM(x), MIN(x) FROM t GROUP BY a, b",
             &pk2,
             &[
-                (&[7, neg], &[Int(1), Int(10), Int(1), Int(10)]),
-                (&[7, 2], &[Int(2), Int(5), Int(2), Int(1)]),
-                (&[7, neg], &[Int(3), Int(20), Int(3), Int(-4)]),
+                (&[7, neg], &[Int(1), Int(10), Int(10), Int(1), Int(10)]),
+                (&[7, 2], &[Int(2), Int(5), Int(5), Int(2), Int(1)]),
+                (&[7, neg], &[Int(3), Int(20), Int(20), Int(3), Int(-4)]),
             ],
             &[
                 (&[7, neg], &[Int(4), Int(30), Int(-4)]),
@@ -323,12 +329,27 @@ fn partials_finish_to_one_row_per_group() {
     };
     for (sql, rel, partials, want) in cases {
         let mut f = plan(sql, rel);
-        let got = f.finish(batch(f.partial_schema(), partials));
+        let got = f
+            .finish(batch(f.partial_schema(), partials))
+            .expect("the finish refuses nothing");
         let want = batch(got.schema(), want);
         assert_eq!(got.view().null_breach(), None);
         assert_eq!(got.view().pk(), want.view().pk(), "{sql}");
         assert_eq!(rows_of(&got), rows_of(&want), "{sql}");
     }
+}
+
+/// A sum past BIGINT is refused, as PostgreSQL would answer with a NUMERIC no
+/// BIGINT holds.
+#[test]
+fn a_sum_past_bigint_is_refused() {
+    let mut f = plan("SELECT SUM(x) FROM t", &t());
+    let v0: &[u128] = &[global_group_key()];
+    let max: &[Cell] = &[Int(i64::MAX as i128), Int(i64::MAX as i128), Int(1)];
+    let one: &[Cell] = &[Int(1), Int(1), Int(1)];
+    let partials = keyed_batch(f.partial_schema(), &[(v0, 1, max), (v0, 1, one)]);
+    let err = f.finish(partials).expect_err("i64::MAX + 1 has no BIGINT value");
+    assert!(err.to_string().contains("integer out of range"), "{err}");
 }
 
 /// A float extreme takes the total order's winner: -0.0 below 0.0, NaN above every number.
@@ -342,7 +363,9 @@ fn float_extremes_follow_the_total_order() {
         (v0, 1, &[F64(f64::NAN), F64(f64::NAN)]),
         (v0, 1, &[Null, Null]),
     ];
-    let got = f.finish(keyed_batch(f.partial_schema(), &rows));
+    let got = f
+        .finish(keyed_batch(f.partial_schema(), &rows))
+        .expect("the finish refuses nothing");
     let bits: Vec<_> = rows_of(&got)
         .into_iter()
         .map(|(cells, w)| {

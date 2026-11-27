@@ -10,10 +10,10 @@ use crate::eval::Resolved;
 use crate::morsel::MORSEL;
 use crate::simd::encode_f64;
 use crate::test_support::{
-    Cell, fill, filter_prog, i64s, is_not_null_op, is_null_op, map_prog, map_rows, passing_rows, result_prog,
-    row_values, scalar_prog, schema_pk, schema_pk_ints, strings, verdicts, view,
+    Cell, fill, filter_prog, filter_verdicts, i64s, is_not_null_op, is_null_op, map_prog, map_rows, passing_rows,
+    result_prog, row_values, scalar_prog, schema_pk, schema_pk_ints, strings, verdicts, view,
 };
-use crate::{CmpOp, IntArithOp, LogicalInstr};
+use crate::{CmpOp, EvalError, IntArithOp, LogicalInstr, Refusal};
 
 /// A map writes each computed slot — zeroing a NULL result's cell and setting its
 /// null bit — and leaves each copied slot, cell and null bit, to its caller. A
@@ -64,7 +64,7 @@ fn a_map_writes_its_computed_slots_and_leaves_the_copied_ones() {
         Sink::Reg(Reg(2)),
     ];
     let (mut ev, copies) = crate::LogicalProgram::new(instrs, sinks, vec![])
-        .and_then(|p| p.resolve_map(&in_schema, &out_schema))
+        .and_then(|p| p.resolve_map(&in_schema, &out_schema, crate::OnEvalError::Null))
         .expect("the map resolves");
     assert!(ev.emits_anything());
     assert_eq!(
@@ -587,7 +587,7 @@ fn row_filter_keeps_the_intersection_of_its_predicate_and_its_bound() {
     for (pred_name, pred, pred_keeps) in preds {
         for (bound_name, bound, bound_keeps) in &bounds {
             let label = format!("{pred_name} × {bound_name}");
-            let mut f = crate::RowFilter::for_read(pred, bound.as_ref(), &schema).unwrap();
+            let mut f = crate::RowFilter::for_read(pred, bound.as_ref(), &schema, crate::OnEvalError::Null).unwrap();
             for n in [100, 0, 10] {
                 let mb = fill(&schema, n, |row, _| row as i64, |row, _| null(row));
                 assert_eq!(
@@ -629,7 +629,7 @@ fn ranges_on_a_reused_filter_match_a_fresh_filters() {
             ];
             filter_prog(&schema_pk_ints(1, false), gt_0, vec![])
         },
-        || crate::RowFilter::for_read(&[], None, &schema_pk_ints(1, false)).unwrap(),
+        || crate::RowFilter::for_read(&[], None, &schema_pk_ints(1, false), crate::OnEvalError::Null).unwrap(),
     ];
     for make in fresh {
         let mut reused = make();
@@ -643,4 +643,163 @@ fn ranges_on_a_reused_filter_match_a_fresh_filters() {
             crate::test_support::assert_windows_match_whole(&mut reused, &mb);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Evaluation errors
+// ---------------------------------------------------------------------------
+
+/// `instrs` over columns `a` and `b` (payload columns 1 and 2), its result its
+/// last instruction: every row's value, or the refusal of the first row an
+/// evaluation error reaches.
+fn tracked(a: &[Option<i64>], b: &[Option<i64>], instrs: Vec<LogicalInstr>) -> Result<Vec<Option<i128>>, Refusal> {
+    let (schema, mb) = view(&[i64s(a.iter().copied()), i64s(b.iter().copied())]);
+    let mut ev = crate::test_support::result_prog(instrs, vec![])
+        .resolve_scalar(&schema, crate::OnEvalError::Refuse)
+        .unwrap();
+    let mut out = Vec::new();
+    ev.for_each(&mb, |cell| {
+        out.push(match cell {
+            crate::ScalarCell::Int(v) => v,
+            crate::ScalarCell::Str(_) => unreachable!(),
+        })
+    })?;
+    Ok(out)
+}
+
+/// A NULL an evaluation error makes refuses the row once tracked; one a NULL
+/// operand makes, and any untracked, is a NULL value.
+#[test]
+fn an_evaluation_error_refuses_its_row() {
+    use LogicalInstr as L;
+    let (a, b) = (L::LoadCol { col: 1 }, L::LoadCol { col: 2 });
+    let div = || {
+        vec![
+            a,
+            b,
+            L::IntArith {
+                op: IntArithOp::Div,
+                a: Reg(0),
+                b: Reg(1),
+            },
+        ]
+    };
+    let mul = || {
+        vec![
+            a,
+            b,
+            L::IntArith {
+                op: IntArithOp::Mul,
+                a: Reg(0),
+                b: Reg(1),
+            },
+        ]
+    };
+    let err = |e| Err(Refusal::Failed(e));
+    assert_eq!(tracked(&[Some(6)], &[Some(0)], div()), err(EvalError::DivisionByZero));
+    assert_eq!(tracked(&[Some(i64::MIN)], &[Some(-1)], div()), err(EvalError::Overflow));
+    assert_eq!(tracked(&[Some(i64::MAX)], &[Some(2)], mul()), err(EvalError::Overflow));
+    assert_eq!(
+        tracked(&[Some(6), Some(6)], &[None, Some(3)], div()),
+        Ok(vec![None, Some(2)])
+    );
+    let (schema, mb) = view(&[i64s([Some(6)]), i64s([Some(0)])]);
+    assert_eq!(row_values(&mut scalar_prog(&schema, div(), vec![]), &mb), [None]);
+}
+
+/// An error reaches a result only through what decides it: the taken CASE
+/// branch and its condition, an AND or OR operand the other one does not
+/// settle, and the operand of a null test.
+#[test]
+fn an_evaluation_error_reaches_only_what_it_decides() {
+    use LogicalInstr as L;
+    let (a, b, zero) = (
+        L::LoadCol { col: 1 },
+        L::LoadCol { col: 2 },
+        L::LoadConst { val: 0, unsigned: false },
+    );
+    // r0 = a, r1 = b, r2 = 0, r3 = a / b, r4 = b <> 0, r5 = a / b > 0.
+    let base = || {
+        vec![
+            a,
+            b,
+            zero,
+            L::IntArith {
+                op: IntArithOp::Div,
+                a: Reg(0),
+                b: Reg(1),
+            },
+            L::Cmp { op: CmpOp::Ne, a: Reg(1), b: Reg(2) },
+            L::Cmp { op: CmpOp::Gt, a: Reg(3), b: Reg(2) },
+        ]
+    };
+    let with = |tail: Vec<LogicalInstr>| base().into_iter().chain(tail).collect::<Vec<_>>();
+    let rows = (&[Some(6), Some(6)][..], &[Some(0), Some(3)][..]);
+    let div_zero = Err(Refusal::Failed(EvalError::DivisionByZero));
+    // CASE WHEN b <> 0 THEN a / b ELSE 0 END: the taken branch alone.
+    assert_eq!(
+        tracked(
+            rows.0,
+            rows.1,
+            with(vec![L::Select { cond: Reg(4), a: Reg(3), b: Reg(2) }])
+        ),
+        Ok(vec![Some(0), Some(2)])
+    );
+    assert_eq!(
+        tracked(
+            rows.0,
+            rows.1,
+            with(vec![L::Select { cond: Reg(4), a: Reg(2), b: Reg(3) }])
+        ),
+        div_zero
+    );
+    // b <> 0 AND a / b > 0: FALSE settles it; OR does not.
+    assert_eq!(
+        tracked(
+            rows.0,
+            rows.1,
+            with(vec![L::BoolBinary { a: Reg(4), b: Reg(5), is_or: false }])
+        ),
+        Ok(vec![Some(0), Some(1)])
+    );
+    assert_eq!(
+        tracked(
+            rows.0,
+            rows.1,
+            with(vec![L::BoolBinary { a: Reg(4), b: Reg(5), is_or: true }])
+        ),
+        div_zero
+    );
+    // A null test reads the value it tests, which raised.
+    assert_eq!(
+        tracked(rows.0, rows.1, with(vec![L::IsNullReg { a: Reg(3), invert: false }])),
+        div_zero
+    );
+}
+
+/// A refusing filter records the first error a verdict met and drops its row,
+/// as it drops a NULL verdict; a NULL-reading one records none.
+#[test]
+fn a_refusing_filter_records_the_error_a_verdict_met() {
+    use LogicalInstr as L;
+    let (schema, mb) = view(&[i64s([Some(6), Some(6)]), i64s([Some(3), Some(0)])]);
+    let instrs = vec![
+        L::LoadCol { col: 1 },
+        L::LoadCol { col: 2 },
+        L::IntArith {
+            op: IntArithOp::Mod,
+            a: Reg(0),
+            b: Reg(1),
+        },
+        L::LoadConst { val: 0, unsigned: false },
+        L::Cmp { op: CmpOp::Eq, a: Reg(2), b: Reg(3) },
+    ];
+    let mut f = filter_prog(&schema, instrs.clone(), vec![]);
+    assert_eq!(passing_rows(&mut f, &mb), [true, false]);
+    assert_eq!(f.failure(), None);
+    let mut f = crate::test_support::result_prog(instrs, vec![])
+        .resolve_filter(&schema, crate::OnEvalError::Refuse)
+        .unwrap();
+    assert_eq!(filter_verdicts(&mut f, &mb), [true, false]);
+    assert_eq!(f.failure(), Some(EvalError::DivisionByZero));
 }

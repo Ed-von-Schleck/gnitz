@@ -7,6 +7,7 @@
 //! with a run of the RAM tier, and the last cells drain a wide table from shards
 //! alone, where a read decodes only the columns it reads.
 
+use crate::read::OnEvalError;
 use std::hint::black_box;
 
 use super::tests::layout_of;
@@ -89,8 +90,12 @@ fn scan_spec_bench() {
     let cell = |label: &str, r: &RelationFixture, spec: ReadSpec, want: u64, per: u64| {
         let layout = layout_of(&r.relation(TID).unwrap().schema(), &spec.sink);
         // Untimed: the thread's pools and the heap are warm.
-        black_box(r.scan_spec(TID, spec.clone(), layout, None).unwrap());
-        let (reply, instructions) = counter.measure(|| r.scan_spec(TID, spec, layout, None).unwrap());
+        black_box(
+            r.scan_spec(TID, spec.clone(), layout, None, OnEvalError::Refuse)
+                .unwrap(),
+        );
+        let (reply, instructions) =
+            counter.measure(|| r.scan_spec(TID, spec, layout, None, OnEvalError::Refuse).unwrap());
         assert_eq!(reply.len() as u64, want, "{label}: reply rows");
         println!(
             "scan_spec_bench {label:<44} {want:>7} rows {:>9.1} instr/row",

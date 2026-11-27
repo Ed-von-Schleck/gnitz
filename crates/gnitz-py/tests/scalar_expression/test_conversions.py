@@ -8,9 +8,10 @@ per-register unsignedness verdict that decides `signed:` on every compare,
 divide, extremum, cast and print downstream of it.
 
 One rule binds all nine, and no per-class file can state it: **a conversion
-that cannot represent its value is a per-row NULL — never an error, never a
-dropped row.** The distinction is observable only in weights: a dropped row
-changes the view's Z-set, a NULL does not.
+that cannot represent its value is a per-row NULL in a view, and refuses a
+plain SELECT as PostgreSQL does — never a dropped row.** The distinction is
+observable only in weights: a dropped row changes the view's Z-set, a NULL does
+not.
 """
 
 import struct
@@ -91,9 +92,9 @@ _CONVERSIONS = {
 
 def test_a_conversion_lands_on_its_declared_type_or_a_null_never_a_dropped_row(
         client):
-    """No fault-delivery mechanism exists at row granularity, so a failed
-    conversion nulls the value and keeps the row at its weight — asserted as one
-    bag over the whole row."""
+    """A view is maintained after the write is acknowledged, so a failed
+    conversion nulls the value there and keeps the row at its weight — asserted
+    as one bag over the whole row; the plain SELECT of it is refused."""
     client.execute_sql(
         "CREATE TABLE t (id BIGINT NOT NULL PRIMARY KEY, i BIGINT NOT NULL, "
         "u BIGINT UNSIGNED NOT NULL, f DOUBLE NOT NULL, g FLOAT NOT NULL, "
@@ -126,7 +127,7 @@ def test_a_float_casts_to_an_integer_rounded_half_to_even(client):
     """CAST, TRY_CAST and SAFE_CAST of a DOUBLE and a FLOAT to every integer
     width round to the nearest integer, a tie to the even one — 2.5 is 2 and
     -2.5 is -2 — and a value that rounds outside the target, NaN and an infinity
-    are NULL. A tie at a range end rounds in or out of it by its parity: -128.5
+    are NULL in a view and refuse a plain SELECT. A tie at a range end rounds in or out of it by its parity: -128.5
     is a TINYINT, 127.5 is not."""
     client.execute_sql(
         "CREATE TABLE t (id BIGINT NOT NULL PRIMARY KEY, f DOUBLE NOT NULL, g FLOAT NOT NULL)")

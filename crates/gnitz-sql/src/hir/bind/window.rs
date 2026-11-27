@@ -143,8 +143,8 @@ pub(super) fn bind_select_list<L: ItemLeaf>(
             if call.order.is_empty() && def_of(&w, p).is_nullable {
                 return Err(GnitzSqlError::rejected(
                     "window PARTITION BY: the key must be provably NOT NULL (a NOT NULL column, or an \
-                     expression over NOT NULL columns) — a window over its whole partition is joined on \
-                     it, and a NULL key neither groups nor matches",
+                     expression over NOT NULL columns no result of which overflows) — a window over its \
+                     whole partition is joined on it, and a NULL key neither groups nor matches",
                 ));
             }
         }

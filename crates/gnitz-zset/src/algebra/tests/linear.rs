@@ -101,7 +101,7 @@ fn filter_keeps_exactly_the_matching_rows() {
     let schema = make_schema_u64_i64();
     let gt = |k: i64| {
         crate::test_support::cmp_all(&[(gnitz_expr::CmpOp::Gt, 1, k)])
-            .resolve_filter(&schema)
+            .resolve_filter(&schema, gnitz_expr::OnEvalError::Null)
             .unwrap()
     };
     let rows = [(1, 3, 5), (2, -2, 15), (3, 1, 10), (4, 2, 20), (5, 1, 0)];
