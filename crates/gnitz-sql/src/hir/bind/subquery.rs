@@ -3,11 +3,11 @@
 
 use super::super::{ColId, HirAgg, HirCol, HirExpr, ProjEntry, RelExpr, Side, cross_comparison, hircol_of, side};
 use super::{BindCx, JoinScope, ScopeLeaf, SubPolicy, resolve_table_ref};
-use crate::agg::{AggArg, AggFunc};
+use crate::agg::AggFunc;
 use crate::ast_util::{
     body_is_grouped, classify_agg_call, col_ref_parts, is_agg_call, peel_nested, single_plain_relation,
 };
-use crate::bind::{bind_conjuncts, bind_structural, maybe_negate};
+use crate::bind::{bind_conjuncts, bind_structural, map_binop, maybe_negate};
 use crate::error::GnitzSqlError;
 use crate::ir::{BExpr, BinOp};
 use crate::names::extract_table_ref;
@@ -26,18 +26,29 @@ pub(super) struct SubqueryRef {
     /// The column this subquery is read through: its Mark join's BOOLEAN column,
     /// or its finalized aggregate.
     pub(super) id: ColId,
+    /// The further finalized aggregates its reduce computes beside `id`'s, typed
+    /// as `id` is: an equality quantifier's MAX, beside its MIN.
+    pub(super) also: Vec<ColId>,
     pub(super) kind: SubqueryKind,
     /// EXISTS/IN: the inner relation (a `Get`, or a read of a CTE) under an
     /// optional `Filter` of its local WHERE. Scalar: `Project(Reduce)` passing
-    /// the group columns through and computing the finalized aggregate as `id`.
+    /// the group columns through and computing the finalized aggregates as `id`
+    /// and `also`.
     pub(super) rel: Rc<RelExpr>,
     /// The mixed-scope conjuncts that become the join's ON, an IN's
     /// `outer = inner` equality among them.
     pub(super) correlation: Vec<HirExpr>,
 }
 
+impl SubqueryRef {
+    /// Whether `col` is one of the columns this subquery is read through.
+    pub(super) fn produces(&self, col: ColId) -> bool {
+        self.id == col || self.also.contains(&col)
+    }
+}
+
 /// How a subquery joins in: `Exists` (EXISTS / IN) as a Semi/Anti/Mark join,
-/// `Scalar` (an aggregate, or a range ANY/ALL's MIN/MAX) as its reduce.
+/// `Scalar` (an aggregate, or a quantifier's MIN and/or MAX) as its reduce.
 #[derive(Clone, Copy)]
 pub(super) enum SubqueryKind {
     /// `nullable`: an IN whose operands can be NULL, so its truth can be.
@@ -148,7 +159,8 @@ fn single_projection_expr<'e>(select: &'e Select, err: &str) -> Result<&'e Expr,
 
 /// Bind one subquery node in `cx`, correlated to the `outer` scope,
 /// to the column it is read through, recording it in `subs`. ANY/ALL is normalized
-/// here (`= ANY → IN`, `<> ALL → NOT IN`, range → `x OP (SELECT MIN/MAX)`).
+/// here (`= ANY → IN`, `<> ALL → NOT IN`, every other comparison → a test against
+/// the subquery's MIN and/or MAX).
 pub(super) fn bind_one_subquery(
     cx: &BindCx<'_>,
     outer: &JoinScope,
@@ -210,6 +222,7 @@ fn bind_exists_sub(
     }
     let subref = SubqueryRef {
         id: cx.cx.ids.next(),
+        also: Vec::new(),
         kind: SubqueryKind::Exists { nullable },
         rel: ir.rel,
         correlation: ir.correlation,
@@ -236,12 +249,12 @@ fn bind_scalar_sub(cx: SubCtx<'_>, q: &Query) -> Result<HirExpr, GnitzSqlError> 
             )
         })
         .transpose()?;
-    Ok(cx.record(scalar_leaf(cx, ir, func, arg)?))
+    Ok(cx.record(scalar_leaf(cx, ir, func, &[], arg)?))
 }
 
 /// Bind an ANY/ALL quantified comparison. `= ANY`/`<> ALL` route to IN/NOT IN;
-/// range ANY/ALL becomes `x OP (SELECT MIN/MAX)` — under the null test that
-/// settles an empty set.
+/// a range comparison becomes `x OP (SELECT MIN/MAX)`, and `= ALL`/`<> ANY` a
+/// comparison against both — each under the null test that settles an empty set.
 fn bind_quantifier_sub(
     cx: SubCtx<'_>,
     left: &Expr,
@@ -254,50 +267,47 @@ fn bind_quantifier_sub(
             "an ANY/ALL operator's right operand must be a subquery",
         ));
     };
-    let bop = match (is_any, compare_op) {
-        (true, BinaryOperator::Eq) => return bind_exists_sub(cx, q, Some(left), false),
-        (false, BinaryOperator::NotEq) => return bind_exists_sub(cx, q, Some(left), true),
-        (true, BinaryOperator::NotEq) => {
-            return Err(GnitzSqlError::rejected(
-                "`<> ANY (SELECT …)` is not supported (use NOT (x = ALL …) semantics via a wrapping view)",
-            ));
-        }
-        (false, BinaryOperator::Eq) => {
-            return Err(GnitzSqlError::rejected("`= ALL (SELECT …)` is not supported"));
-        }
-        (_, BinaryOperator::Lt) => BinOp::Lt,
-        (_, BinaryOperator::LtEq) => BinOp::Le,
-        (_, BinaryOperator::Gt) => BinOp::Gt,
-        (_, BinaryOperator::GtEq) => BinOp::Ge,
-        _ => {
-            return Err(GnitzSqlError::rejected(
-                "only range (<, <=, >, >=), `= ANY`, and `<> ALL` quantified comparisons are supported",
-            ));
-        }
-    };
-    // x < ANY ⟺ < MAX; x > ANY ⟺ > MIN; x < ALL ⟺ < MIN; x > ALL ⟺ > MAX.
-    let bounds_below = bop.as_range_rel().is_some_and(|r| r.bounds_below());
-    let agg_func = if is_any != bounds_below {
-        AggFunc::Max
-    } else {
-        AggFunc::Min
+    let op = map_binop(compare_op)
+        .ok()
+        .filter(|op| op.as_cmp().is_some())
+        .ok_or_else(|| GnitzSqlError::rejected("a quantified comparison takes =, <>, <, <=, > or >="))?;
+    match (is_any, op) {
+        (true, BinOp::Eq) => return bind_exists_sub(cx, q, Some(left), false),
+        (false, BinOp::Ne) => return bind_exists_sub(cx, q, Some(left), true),
+        _ => {}
+    }
+    // x OP ALL S holds when x OP e holds for every extremum e of S, x OP ANY S when
+    // for some. An ordering OP is settled by one extremum — x < ANY ⟺ < MAX;
+    // x > ANY ⟺ > MIN; x < ALL ⟺ < MIN; x > ALL ⟺ > MAX — and `=`/`<>` by both.
+    let (func, also): (AggFunc, &[AggFunc]) = match op.as_range_rel() {
+        Some(r) if is_any != r.bounds_below() => (AggFunc::Max, &[]),
+        Some(_) => (AggFunc::Min, &[]),
+        None => (AggFunc::Min, &[AggFunc::Max]),
     };
     let ir = resolve_inner(cx, q)?;
-    let inner_col = ir.single_col("a range ANY/ALL subquery must select a single non-nullable column")?;
+    let inner_col = ir.single_col("a quantified subquery must select a single non-nullable column")?;
     if hircol_of(&ir.inner.combined, inner_col).def.is_nullable {
         return Err(GnitzSqlError::rejected(
-            "a range ANY/ALL subquery's column must be NOT NULL — a NULL in the set makes ANY/ALL \
-             three-valued in a way the MIN/MAX rewrite cannot reproduce",
+            "an ANY/ALL subquery's column must be NOT NULL: a NULL in the set makes the \
+             comparison three-valued, which its MIN/MAX cannot show; declare the column NOT NULL",
         ));
     }
-    let m = cx.record(scalar_leaf(cx, ir, agg_func, Some(inner_col))?);
-    let outer_leaf = ScopeLeaf::plain(cx.outer);
-    let x = bind_structural(left, &outer_leaf)?;
-    let cmp = BExpr::bin(x, bop, m.clone());
-    // ANY over ∅ = FALSE, ALL over ∅ = TRUE: `m` is NULL over no rows, so the
-    // null test makes the edge a definite constant, exact under negation.
+    let sub = scalar_leaf(cx, ir, func, also, Some(inner_col))?;
+    let also = sub.also.clone();
+    let m = cx.record(sub);
+    let x = bind_structural(left, &ScopeLeaf::plain(cx.outer))?;
+    let (each, empty) = if is_any {
+        (BinOp::Or, BinOp::And)
+    } else {
+        (BinOp::And, BinOp::Or)
+    };
+    let cmp = also.into_iter().fold(BExpr::bin(x.clone(), op, m.clone()), |acc, e| {
+        BExpr::bin(acc, each, BExpr::bin(x.clone(), op, BExpr::ColRef(e)))
+    });
+    // ANY over ∅ = FALSE, ALL over ∅ = TRUE: an extremum is NULL over no rows,
+    // so the null test makes the edge a definite constant, exact under negation.
     let m_test = BExpr::NullTest { inner: Box::new(m), want_null: !is_any };
-    Ok(BExpr::bin(m_test, if is_any { BinOp::And } else { BinOp::Or }, cmp))
+    Ok(BExpr::bin(m_test, empty, cmp))
 }
 
 /// Resolve `e` against `scope` as a bare column reference, returning its `ColId`.
@@ -309,14 +319,16 @@ fn bind_plain_col(e: &Expr, scope: &JoinScope, err: &str) -> Result<ColId, Gnitz
         .ok_or_else(|| GnitzSqlError::rejected(err))
 }
 
-/// A scalar subquery: `func(arg)` reduced per correlation group, finalized as its
-/// column. The groups are the inner-side column of each equality correlation
-/// conjunct; any other correlation is rejected (aggregation needs an equality
-/// GROUP BY key).
+/// A scalar subquery: `func`, and each of `also`, over `arg`, reduced per
+/// correlation group in one reduce and finalized as its column. `also` is typed
+/// as `func` is, and so holds no COUNT. The groups are the inner-side column of
+/// each equality correlation conjunct; any other correlation is rejected
+/// (aggregation needs an equality GROUP BY key).
 fn scalar_leaf(
     cx: SubCtx<'_>,
     ir: InnerResolved<'_>,
     func: AggFunc,
+    also: &[AggFunc],
     arg: Option<ColId>,
 ) -> Result<SubqueryRef, GnitzSqlError> {
     let (ids, inner_cols) = (cx.cx.ids, &ir.inner.combined);
@@ -338,23 +350,36 @@ fn scalar_leaf(
             }
         }
     }
-    let arg = arg.map_or(AggArg::Star, AggArg::All);
-    let agg = HirAgg::new(ids, func, arg, inner_cols, group_cols.is_empty(), &[])?;
-    // Typed as a grouped body's item is: its finalize over the reduce's columns.
-    let fin = agg.finalize();
-    let raw: Vec<HirCol> = agg.cols().map(|c| c.col.clone()).collect();
-    let (ty, nullable) = fin.declared(&raw[..]);
-    let value = HirCol::new(ids.next(), ColumnDef::new("_agg", ty, nullable).hidden());
+    let mut aggs: Vec<HirAgg> = Vec::with_capacity(1 + also.len());
     let mut items = ProjEntry::passthroughs(group_cols.iter().map(|&id| hircol_of(inner_cols, id).clone()));
-    items.push(ProjEntry { expr: fin, out: value.clone() });
+    let mut value = |func| -> Result<(ColId, ColType), GnitzSqlError> {
+        let fin = HirAgg::push_value(ids, inner_cols, group_cols.is_empty(), &mut aggs, func, arg)?;
+        // Typed as a grouped body's item is: its finalize over the reduce's columns.
+        let raw: Vec<HirCol> = aggs.iter().flat_map(HirAgg::cols).map(|c| c.col.clone()).collect();
+        let (ty, nullable) = fin.declared(&raw[..]);
+        let out = HirCol::new(ids.next(), ColumnDef::new("_agg", ty, nullable).hidden());
+        let id = out.id;
+        items.push(ProjEntry { expr: fin, out });
+        Ok((id, ty))
+    };
+    let (id, ty) = value(func)?;
+    let also = also
+        .iter()
+        .map(|&f| {
+            let (id, also_ty) = value(f)?;
+            debug_assert!(also_ty == ty && f != AggFunc::Count);
+            Ok(id)
+        })
+        .collect::<Result<_, GnitzSqlError>>()?;
     Ok(SubqueryRef {
-        id: value.id,
+        id,
+        also,
         kind: SubqueryKind::Scalar { ty, count: func == AggFunc::Count },
         rel: RelExpr::project(
             RelExpr::reduce(
                 ir.rel,
                 group_cols,
-                HirAgg::physical(std::slice::from_ref(&agg)),
+                HirAgg::physical(&aggs),
                 ReduceKind::Aggregate,
                 "a scalar subquery correlation",
             )?,

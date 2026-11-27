@@ -608,22 +608,6 @@ struct Spec {
     calls: Vec<Call>,
 }
 
-/// The value of aggregate `(func, arg)` over a relation of columns `env`,
-/// listed in `aggs` with the aggregates of the same reduce or window.
-fn agg_value(
-    ids: &ColIdGen,
-    env: &[HirCol],
-    is_global: bool,
-    aggs: &mut Vec<HirAgg>,
-    func: AggFunc,
-    arg: Option<ColId>,
-) -> Result<HirExpr, GnitzSqlError> {
-    let agg = HirAgg::new(ids, func, arg.map_or(AggArg::Star, AggArg::All), env, is_global, aggs)?;
-    let value = agg.finalize();
-    aggs.push(agg);
-    Ok(value)
-}
-
 /// `rows` under an ordered specification's running values, and each of its
 /// calls' values into `values` under the call's placeholder id.
 fn running_values(
@@ -643,7 +627,7 @@ fn running_values(
     for c in &calls {
         let value = match c.func {
             // A row's own frame holds the row, so no aggregate is one over no rows.
-            WinFunc::Agg(func) => agg_value(ids, &cols, false, &mut aggs, func, c.arg)?,
+            WinFunc::Agg(func) => HirAgg::push_value(ids, &cols, false, &mut aggs, func, c.arg)?,
             // ROW_NUMBER's order is total over a set, so each row is its own peer
             // group and its number is its RANK.
             WinFunc::Rank | WinFunc::RowNumber => number(&mut rank),
@@ -678,7 +662,7 @@ fn partition_values(
         let value = match c.func {
             WinFunc::Agg(func) => {
                 let arg = c.arg.map(|a| at[&a]);
-                agg_value(ids, &cols, keys.is_empty(), &mut aggs, func, arg)?
+                HirAgg::push_value(ids, &cols, keys.is_empty(), &mut aggs, func, arg)?
             }
             // Nothing orders the partition, so every row of it is first.
             _ => BExpr::LitInt(1),

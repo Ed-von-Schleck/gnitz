@@ -103,17 +103,18 @@ impl Placed {
 }
 
 /// `kind` less the preservation `preds` undo: a comparison with a bare column of
-/// one side as an operand is NULL on every row that side's columns are null-filled
-/// in, so a filter conjunct of that shape drops the other side's unmatched rows.
+/// one side as an operand is NULL, and an `IS NOT NULL` of one FALSE, on every row
+/// that side's columns are null-filled in, so a filter conjunct of either shape
+/// drops the other side's unmatched rows.
 fn narrowed(kind: JoinType, preds: &[HirExpr], cols: [&[HirCol]; 2]) -> JoinType {
     if !(kind.preserves(0) || kind.preserves(1)) {
         return kind;
     }
     let rejects_null = |side: usize| {
+        let of_side = |e: &HirExpr| e.as_col().is_some_and(|id| col_by_id(cols[side], id).is_some());
         preds.iter().any(|p| match p {
-            BExpr::BinOp(a, op, b) if op.as_cmp().is_some() => [a, b]
-                .iter()
-                .any(|e| e.as_col().is_some_and(|id| col_by_id(cols[side], id).is_some())),
+            BExpr::BinOp(a, op, b) if op.as_cmp().is_some() => of_side(a) || of_side(b),
+            BExpr::NullTest { inner, want_null: false } => of_side(inner),
             _ => false,
         })
     };

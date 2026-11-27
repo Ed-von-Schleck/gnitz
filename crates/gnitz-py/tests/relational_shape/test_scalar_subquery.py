@@ -67,6 +67,10 @@ _VIEWS = [
     "ne_count AS SELECT a.id FROM a WHERE a.v <> (SELECT COUNT(*) FROM b)",
     "global_ge_all AS SELECT a.id FROM a WHERE a.v >= ALL (SELECT w FROM b)",
     "not_global_lt_any AS SELECT a.id FROM a WHERE NOT (a.v < ANY (SELECT w FROM b))",
+    "eq_all AS SELECT a.id FROM a WHERE a.v = ALL (SELECT w FROM b WHERE b.k = a.k)",
+    "ne_any AS SELECT a.id FROM a WHERE a.v <> ANY (SELECT w FROM b WHERE b.k = a.k)",
+    "global_eq_all AS SELECT a.id FROM a WHERE a.k = ALL (SELECT k FROM b)",
+    "not_global_eq_all AS SELECT a.id FROM a WHERE NOT (a.k = ALL (SELECT k FROM b))",
     "avg_cmp AS SELECT a.id FROM a WHERE a.v < (SELECT AVG(w) FROM b)",
     "or_global AS SELECT a.id FROM a WHERE a.v = 0 OR a.v > (SELECT MIN(w) FROM b)",
     "shifted AS SELECT a.id FROM a WHERE a.v + 1 < (SELECT MAX(w) FROM b)",
@@ -82,6 +86,9 @@ _CHURN = [
     inserting("b", {1: (10, 4), 2: (10, 10)}),
     # A genuine 0 minimum over the whole of b.
     inserting("b", {3: (20, 0)}),
+    # Group 30 holds one value twice, which `= ALL` admits; then a second value.
+    inserting("b", {4: (30, 0), 5: (30, 0)}),
+    inserting("b", {6: (30, 1)}),
     inserting("n", {1: (10, 7, 1.5), 2: (10, -3, -2.25), 3: (20, 2147483647, 0.5)}),
     inserting("d", {1: (5,)}),
     inserting("d", {2: (None,)}),
@@ -92,7 +99,7 @@ _CHURN = [
     ("DELETE FROM n WHERE id = 2", "n", {2: None}),
     # Only a NULL left in d: SUM is NULL again.
     ("DELETE FROM d WHERE id = 1", "d", {1: None}),
-    ("DELETE FROM b", "b", {2: None, 3: None}),
+    ("DELETE FROM b", "b", {2: None, 3: None, 4: None, 5: None, 6: None}),
 ]
 
 
@@ -102,7 +109,9 @@ def test_a_scalar_subquery_reads_its_groups_ground_value_through_churn(client):
     with a second one — reads its group's value, and an outer row with no group
     reads the ground value. The ordering quantifiers become an extremum plus an
     existence conjunct, since ANY(∅) is a definite FALSE and ALL(∅) TRUE, which is
-    what makes a negated ANY over an empty group TRUE. The uncorrelated forms join
+    what makes a negated ANY over an empty group TRUE; `= ALL` and `<> ANY` compare
+    against both extrema of one reduce, so a group holding one value twice is
+    admitted and one holding two values is not. The uncorrelated forms join
     on the finalized ground value: NULL for MIN/MAX/SUM, so `v < MAX` and
     `v = MIN` admit nothing where a raw 0 would admit `v = 0` and `v < 0`, and 0
     for COUNT. A bare MIN/MAX item over an INT and a FLOAT column is stored at that
@@ -165,6 +174,13 @@ def test_a_scalar_subquery_reads_its_groups_ground_value_through_churn(client):
         assert bag(scanned(client, "ne_count"), "id") == ids(lambda i, k, v: v != len(b)), sql
         assert bag(scanned(client, "global_ge_all"), "id") == ids(lambda i, k, v: top is None or v >= top), sql
         assert bag(scanned(client, "not_global_lt_any"), "id") == ids(lambda i, k, v: not _GT(top, v)), sql
+        eq_all = lambda i, k, v: all(w == v for w in ws[i])  # noqa: E731
+        assert bag(scanned(client, "eq_all"), "id") == ids(eq_all), sql
+        assert bag(scanned(client, "ne_any"), "id") == ids(lambda i, k, v: not eq_all(i, k, v)), sql
+        global_eq_all = lambda i, k, v: all(bk == k for bk in b_keys)  # noqa: E731
+        assert bag(scanned(client, "global_eq_all"), "id") == ids(global_eq_all), sql
+        assert bag(scanned(client, "not_global_eq_all"), "id") == ids(
+            lambda i, k, v: not global_eq_all(i, k, v)), sql
         assert bag(scanned(client, "avg_cmp"), "id") == ids(
             lambda i, k, v: bool(every_w) and v < sum(every_w) / len(every_w)), sql
         assert bag(scanned(client, "or_global"), "id") == ids(lambda i, k, v: v == 0 or _GT(v, low)), sql

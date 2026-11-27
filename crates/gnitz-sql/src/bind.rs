@@ -836,7 +836,7 @@ fn bind_ceil_floor<R: Clone>(
 }
 
 /// sqlparser binary op → `BinOp` (the single, complete map).
-fn map_binop(op: &BinaryOperator) -> Result<BinOp, GnitzSqlError> {
+pub(crate) fn map_binop(op: &BinaryOperator) -> Result<BinOp, GnitzSqlError> {
     Ok(match op {
         BinaryOperator::Plus => BinOp::Add,
         BinaryOperator::Minus => BinOp::Sub,

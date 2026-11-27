@@ -1,6 +1,6 @@
 //! Joins in the subqueries a body reads, where the body's projection is built.
-//! Bind reads each subquery through its column ([`SubqueryRef::id`]); its join
-//! produces that column.
+//! Bind reads each subquery through its columns ([`SubqueryRef::produces`]);
+//! its join produces them.
 
 use super::super::{ColId, ColIdGen, ExistsKind, HirExpr, JoinType, ProjEntry, RelExpr};
 use super::subquery::{SubqueryKind, SubqueryRef};
@@ -86,7 +86,7 @@ struct Joins<'s> {
 
 impl<'s> Joins<'s> {
     fn find(&self, id: ColId) -> Option<&'s SubqueryRef> {
-        self.pending.iter().copied().find(|s| s.id == id)
+        self.pending.iter().copied().find(|s| s.produces(id))
     }
 
     /// Join `s` in as `kind` on its correlation. An IN over a nullable operand is

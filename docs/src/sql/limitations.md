@@ -53,6 +53,21 @@ CREATE VIEW idle AS
     SELECT id FROM customers c WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.customer = c.id);
 ```
 
+**`ANY`/`ALL` over a nullable column.** A quantified comparison other than
+`= ANY` (which is `IN`) and `<> ALL` (which is `NOT IN`) is computed from the
+subquery's minimum and maximum, and a `NULL` in the set changes its answer in
+a way those cannot show, so the subquery's column must be declared `NOT NULL`.
+A `WHERE … IS NOT NULL` does not make it so:
+
+```sql,refused
+CREATE VIEW biggest AS
+    SELECT id FROM customers WHERE id >= ALL (SELECT customer FROM orders);
+```
+
+```text
+WHERE: an ANY/ALL subquery's column must be NOT NULL: a NULL in the set makes the comparison three-valued, which its MIN/MAX cannot show; declare the column NOT NULL
+```
+
 **The same name in a query and its subquery.** The planner does not let an
 inner name shadow an outer one: give the same relation an alias in at least one
 of them, and qualify a column name both of them have.

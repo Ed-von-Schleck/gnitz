@@ -361,13 +361,16 @@ class Gen:
             sub = Select(((self.col(is_, {t}, notnull), "v"),), inner, self.maybe_where(is_))
             cond = InSub(self.col(os_, {t}, notnull), sub, k == "not_in")
         else:
-            types = sorted({c.type for _, c in self.cols(os_, {INT, DECIMAL, DATE})}
+            op, q = self.choice(("=", "<>", "<", "<=", ">", ">=")), self.choice(("ANY", "ALL"))
+            # `<> ALL` is NOT IN, which a nullable outer operand cannot take.
+            outer_notnull = (op, q) == ("<>", "ALL")
+            types = sorted({c.type for _, c in self.cols(os_, {INT, DECIMAL, DATE}, outer_notnull)}
                            & {c.type for _, c in self.cols(is_, {INT, DECIMAL, DATE}, True)})
             if not types:
                 return self.q_project()
             t = self.choice(types)
             sub = Select(((self.col(is_, {t}, True), "v"),), inner, self.maybe_where(is_))
-            cond = Quant(self.col(os_, {t}), self.choice(("=", "<", "<=", ">", ">=")), self.choice(("ANY", "ALL")), sub)
+            cond = Quant(self.col(os_, {t}, outer_notnull), op, q, sub)
         where = cond if not self.chance(3) else Logic("AND", cond, self.pred(os_, 0))
         return Select(self.items(os_), outer, where)
 

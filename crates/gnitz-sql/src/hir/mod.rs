@@ -432,6 +432,22 @@ pub(crate) struct HirAgg {
 }
 
 impl HirAgg {
+    /// The value of aggregate `(func, arg)` over a relation of columns `env`,
+    /// listed in `aggs` with the aggregates of the same reduce or window.
+    pub(crate) fn push_value(
+        ids: &ColIdGen,
+        env: &[HirCol],
+        is_global: bool,
+        aggs: &mut Vec<HirAgg>,
+        func: AggFunc,
+        arg: Option<ColId>,
+    ) -> Result<HirExpr, GnitzSqlError> {
+        let agg = HirAgg::new(ids, func, arg.map_or(AggArg::Star, AggArg::All), env, is_global, aggs)?;
+        let value = agg.finalize();
+        aggs.push(agg);
+        Ok(value)
+    }
+
     /// Mint an aggregate's columns, reusing any identical column of `prior`, the
     /// aggregates of the same reduce.
     pub(crate) fn new(

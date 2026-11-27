@@ -269,6 +269,10 @@ fn subquery_rules() {
         "SELECT a.id, (SELECT COUNT(*) FROM b) FROM a",
         "SELECT a.id FROM a WHERE a.v <> (SELECT COUNT(*) FROM b)",
         "SELECT a.v FROM a WHERE a.v < ALL (SELECT w FROM b)",
+        // An equality quantifier reads its MIN and MAX out of one reduce.
+        "SELECT a.v FROM a WHERE a.k = ALL (SELECT k FROM b)",
+        "SELECT a.v FROM a WHERE a.k <> ANY (SELECT k FROM b WHERE b.w = a.v)",
+        "SELECT a.v FROM a WHERE NOT (a.k = ALL (SELECT k FROM b WHERE b.w = a.v))",
         // A pure-range correlation runs the same threshold a pure-range LEFT
         // JOIN does, at the range pair's common width.
         "SELECT * FROM ty WHERE EXISTS (SELECT 1 FROM w WHERE w.big < ty.big)",
@@ -406,12 +410,8 @@ fn subquery_rules() {
                 "single aggregate over its correlation group",
             ),
             (
-                "SELECT a.v FROM a WHERE a.k = ALL (SELECT k FROM b)",
-                "`= ALL (SELECT …)` is not supported",
-            ),
-            (
-                "SELECT a.v FROM a WHERE a.k <> ANY (SELECT k FROM b)",
-                "`<> ANY (SELECT …)` is not supported",
+                "SELECT a.id FROM a WHERE a.k = ALL (SELECT k FROM n)",
+                "must be NOT NULL",
             ),
         ],
     );

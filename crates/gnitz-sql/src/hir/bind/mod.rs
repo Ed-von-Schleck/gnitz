@@ -763,7 +763,7 @@ impl LeafTyping<ColId> for ScopeLeaf<'_> {
     /// a COUNT never is NULL); every other column by its definition.
     fn decl(&self, id: &ColId) -> (ColType, bool) {
         let recorded = match self.sub {
-            SubPolicy::Bind { subs, .. } => subs.borrow().iter().find(|s| s.id == *id).map(|s| s.kind),
+            SubPolicy::Bind { subs, .. } => subs.borrow().iter().find(|s| s.produces(*id)).map(|s| s.kind),
             SubPolicy::Reject(_) => None,
         };
         match recorded {
