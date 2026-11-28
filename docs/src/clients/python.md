@@ -40,7 +40,7 @@ a dict told apart by its `"type"`:
 | `"Rows"` | `rows`: the rows of a `SELECT` |
 | `"RowsAffected"` | `count` |
 | `"Ddl"` | — |
-| `"TransactionStarted"`, `"TransactionCommitted"`, `"TransactionRolledBack"` | `lsn` for a commit |
+| `"TransactionStarted"`, `"TransactionCommitted"`, `"TransactionRolledBack"` | `lsn` for a commit: its position in the server's log |
 
 ```python
 conn.execute_sql("""
@@ -61,7 +61,9 @@ its count in `row._weight`.
 
 ## Pushing rows
 
-For loading data, push batches of rows instead of building `INSERT` text:
+For loading data, push batches of rows instead of building `INSERT` text. A
+batch is a `ZSetBatch` — gnitz calls a set of rows with weights a Z-set — built
+against the table's schema:
 
 ```python
 table_id, schema = conn.resolve_table("orders")
@@ -106,9 +108,9 @@ before sending raises a `TypeError` or `ValueError`:
 | — `GnitzDataError` | A value the request computes has none, such as a division by zero; nothing was written. |
 | — `GnitzConflictError` | Nothing was written; run it again. |
 | — `GnitzSalFullError` | The server's log had no room for the request; run it again. |
-| — `GnitzDeltaExpiredError` | The feed does not continue this delta cursor; discard the copy and bootstrap again. |
+| — `GnitzDeltaExpiredError` | A [delta feed](../sql/views.md#delta-feeds) no longer holds the changes since this cursor; discard what was built from it and read the view whole again. |
 | `GnitzConnectionError` | The connection is unusable: it failed, was lost, or was closed. |
-| `GnitzMirrorPoisonedError` | The mirror store may be torn; recovery is `close_mirror()` and nothing else. |
+| `GnitzMirrorPoisonedError` | A mirror — a local copy of a view kept up to date from its delta feed — may be torn; recovery is `close_mirror()` and nothing else. |
 
 ## asyncio
 

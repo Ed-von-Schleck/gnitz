@@ -1,15 +1,17 @@
 # Deployment
 
-A server is one process tree on one host: a master and a number of worker
-processes, a data directory, a Unix socket, and optionally a TLS listener.
+A server is one process tree on one host: a *master* process, which accepts
+clients and coordinates, and a number of *worker* processes, each holding a
+share of every table's rows and maintaining the views over that share. It
+keeps its data in a data directory and listens on a Unix socket, and
+optionally on a TLS address.
 
 ```sh
 gnitz-server --workers=auto /var/lib/gnitz /run/gnitz/gnitz.sock
 ```
 
-Run clients and the server of the same release: a client speaking another wire
-version than the server is refused, the refusal naming both releases. Pin
-versions together.
+Run clients and the server of the same release: a client of another release is
+refused, the refusal naming both releases. Pin versions together.
 
 ## Host requirements
 
@@ -36,10 +38,17 @@ redistributes the stored data onto the new count.
 
 ## Stopping
 
-`SIGTERM` or `SIGINT` drains, checkpoints and exits 0. Give the service manager
-a stop timeout longer than the largest checkpoint you expect — two minutes is a
-reasonable start. A `SIGKILL` or a crash loses no acknowledged write to a
-table; the next boot replays the log since the last checkpoint.
+Every write to a table is appended to the server's write-ahead log and synced
+to disk before it is acknowledged. A *checkpoint* persists the stored tables
+and views, after which the log before it is no longer needed; the server takes
+one whenever the log reaches
+[`GNITZ_CHECKPOINT_BYTES`](configuration.md#environment).
+
+`SIGTERM` or `SIGINT` finishes pending view updates, checkpoints and exits 0.
+Give the service manager a stop timeout longer than the largest checkpoint you
+expect — two minutes is a reasonable start. A `SIGKILL` or a crash loses no
+acknowledged write to a table; the next boot replays the log since the last
+checkpoint.
 
 ## systemd
 

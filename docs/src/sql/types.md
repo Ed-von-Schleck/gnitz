@@ -36,17 +36,18 @@ SELECT * FROM payments;
 
 - **Length limits.** `VARCHAR(n)` and `CHAR(n)` accept the length and do not
   enforce it; they are `TEXT`.
-- **`DECIMAL`.** The value is a 64-bit integer at scale `s`, so `p` is at most
-  18 and bounds nothing beyond what 64 bits hold; arithmetic whose result they
-  cannot hold is an error ([Functions](functions.md#operators)). `DECIMAL`
-  needs an explicit precision; `DECIMAL(p)` has scale 0. `DECIMAL`s of two
-  scales, or a `DECIMAL` and an integer, compare exactly, join on an equality,
-  and meet in a `UNION`, `INTERSECT` or `EXCEPT` at the finer scale, where a
-  value the finer scale cannot hold is the error any cast's is.
+- **`DECIMAL`.** The value is a 64-bit integer counting units of
+  10<sup>-s</sup>, so `p` is at most 18, and a value is bounded only by what 64
+  bits hold, not by `p`; arithmetic whose result does not fit is an error
+  ([Functions](functions.md#operators)). `DECIMAL` needs an explicit
+  precision; `DECIMAL(p)` has scale 0. Two `DECIMAL`s of different scales, or
+  a `DECIMAL` and an integer, are compared, joined on and combined by `UNION`,
+  `INTERSECT` or `EXCEPT` exactly, at the finer of the two scales; a value that
+  does not fit at that scale is an error, as in a cast.
 - **`TIMESTAMP`** carries no time zone; store UTC.
 - **`SERIAL`** columns are always numbered by the server: an `INSERT` leaves
-  them out, and one that supplies a value is refused. A `SERIAL` column must be the table's single-column primary key, so a table
-  has at most one.
+  them out, and one that supplies a value is refused. A `SERIAL` column must
+  be the table's single-column primary key, so a table has at most one.
 - **Literals.** Dates, timestamps and UUIDs are written as strings
   (`'2026-11-26'`, `'2026-11-26 10:30:00'`); `TRUE` and `FALSE` are booleans.
   A number with a decimal point or an exponent is a `DECIMAL` at the scale it
@@ -54,9 +55,9 @@ SELECT * FROM payments;
   `1.5e-3` scale 4 and `1e3` scale 0, so `3 * 0.1` is exactly `0.3`. A number
   with more than 18 fractional digits, or too large for 64 bits at its scale,
   is a `DOUBLE`, and so is `CAST(0.1 AS DOUBLE)`.
-- **128-bit types.** `UUID`, `HUGEINT` and `UHUGEINT` columns can be stored,
-  selected, keyed, indexed, grouped by and joined on, but not used in an
-  expression; see [Limitations](limitations.md#expressions).
+- **128-bit types.** `UUID`, `HUGEINT` and `UHUGEINT` columns cannot yet be
+  used in an expression; see [Limitations](limitations.md#expressions) for
+  what they do support.
 
 Types gnitz does not have: `TIME`, `INTERVAL` (write durations as
 microseconds), arrays, JSON, `TIMESTAMP WITH TIME ZONE`, enums and user-defined types.

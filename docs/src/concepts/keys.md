@@ -16,9 +16,11 @@ CREATE TABLE notes (body TEXT);
 primary key must name at least one column
 ```
 
-The primary key decides how rows are sorted on disk and, unless the table's
-[options](../sql/tables.md#options) say otherwise, which worker process holds
-them; a read that names the whole key finds its row directly.
+A server spreads the rows of each table over several *worker* processes (see
+[Deployment](../ops/deployment.md#workers)). The primary key decides how rows
+are sorted on disk and, unless the table's
+[options](../sql/tables.md#options) say otherwise, which worker holds each
+row; a read that names the whole key finds its row directly.
 
 ## Key columns are integers
 
@@ -44,9 +46,9 @@ column, or a `UUID` computed by the client — and keep the text as an ordinary
 column. gnitz cannot then enforce that the text is unique.
 
 `UNIQUE` columns and indexed columns follow the same type rule as primary keys,
-but may be nullable.
-Joins, `GROUP BY`, `SELECT DISTINCT` and window partitions take text columns,
-but no float:
+but may be nullable. The columns a view joins on, groups by, makes distinct or
+partitions a window by are less strict: they may be text, but not floats, for
+the same reason as above:
 
 ```sql
 CREATE TABLE people (id BIGINT PRIMARY KEY, name TEXT, score DOUBLE);
@@ -64,10 +66,10 @@ GROUP BY: float column 'score' cannot be a key (IEEE-754 -0.0/+0.0 and NaN break
 ## Identity is the whole row
 
 A table's primary key is unique, and inserting a second row with the same key
-is an error. Inside a view, though, gnitz identifies a row by all of its
-columns, not by a key, and a view's result may hold the same row more than
-once — a `UNION ALL` of two copies of a table holds each row twice. Each row
-carries a count of its copies, called its *weight*.
+is an error. A view, though, identifies a row by all of its columns, not by a
+key, and may hold the same row more than once — a `UNION ALL` of a table with
+itself holds each row twice. Each distinct row carries a count of its copies,
+its *weight*.
 
 The shell prints a row once per copy, and the Python client returns it once
 with its weight as `row._weight`, so weights are mostly invisible. They

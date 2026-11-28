@@ -9,8 +9,6 @@ CREATE VIEW big_orders AS SELECT id, customer, amount FROM orders WHERE amount >
 A view is materialized when it is created and kept up to date by every write
 to what it reads; see [Tables, views and streams](../concepts/relations.md#views).
 A view may read tables, streams, other views and the `_system` catalog.
-`CREATE OR REPLACE VIEW` and `ALTER VIEW` are refused while other views read
-the view.
 
 ```sql
 CREATE OR REPLACE VIEW big_orders AS SELECT id, customer, amount FROM orders WHERE amount > 500;
@@ -18,14 +16,17 @@ ALTER VIEW big_orders AS SELECT id, amount FROM orders WHERE amount > 500;
 DROP VIEW big_orders;
 ```
 
+`CREATE OR REPLACE VIEW` and `ALTER VIEW` replace the definition and compute
+the view again; both are refused while other views read the view.
+
 ## What a view body can contain
 
 **Filters and projections** — `WHERE`, expressions, `CASE`, casts and the
 [functions](functions.md).
 
-**Joins** — `INNER`, `LEFT`, `RIGHT` and `FULL` joins on equality, `INNER` and
-`LEFT` joins on a range alone (`<`, `<=`, `>`, `>=`), `INNER` cross joins and
-self-joins:
+**Joins** — `INNER`, `LEFT`, `RIGHT` and `FULL` joins on equality; `INNER` and
+`LEFT` joins whose only condition is a range comparison (`<`, `<=`, `>`, `>=`);
+`INNER` cross joins; and self-joins:
 
 ```sql
 CREATE VIEW order_names AS
@@ -92,18 +93,19 @@ CREATE VIEW running_total AS
 
 A window with an `ORDER BY` costs, per change, a pass over the changed row's
 partition — the rows before it are read and those after it are emitted again —
-so keep partitions small where rows change often. A `QUALIFY` that bounds a
-`ROW_NUMBER` nothing else reads is the exception: it keeps the top rows of each
-partition instead.
+so keep partitions small where rows change often. The exception is a `QUALIFY`
+that bounds a `ROW_NUMBER` used nowhere else, as in `largest_per_customer`
+above: that view keeps only the top rows of each partition and needs no such
+pass.
 An aggregate over a window with no `ORDER BY` needs its `PARTITION BY` columns
 to be `NOT NULL`. A window takes no frame clause (`ROWS BETWEEN …`).
 
 **The current time** — `NOW()` (or `CURRENT_TIMESTAMP`) is allowed in a view's
-`WHERE`, compared with an expression over one relation's columns, in one
-condition of the `WHERE`; a window with two ends is a view over a view with
-one each. The view moves
-as time passes: rows enter and leave it as the clock crosses their bound. With
-no `INTERVAL` type, a duration is written in microseconds:
+`WHERE`, in one `AND`-ed condition that compares it with an expression over
+the columns of one relation. A time range bounded at both ends is therefore
+two views, the outer one reading the inner. Such a view changes as time
+passes: rows enter and leave it as the clock crosses their bound. With no
+`INTERVAL` type, a duration is written in microseconds:
 
 ```sql
 CREATE TABLE sessions (id BIGINT PRIMARY KEY, last_seen TIMESTAMP NOT NULL);
@@ -146,7 +148,7 @@ again.
 A view with `capacity` keeps at most that many bytes of rows per worker in
 full; past it, rows are stored as keys only and read back by recomputing them
 from the view's sources. The view stays exact; reads of evicted rows cost more.
-Nothing can be built on a capacity-bounded view, and it cannot be indexed.
+No other view can read a capacity-bounded view, and it cannot be indexed.
 
 ```sql
 CREATE VIEW recent_orders WITH (capacity = '4 MB') AS

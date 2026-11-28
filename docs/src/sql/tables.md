@@ -12,8 +12,9 @@ CREATE TABLE analytics.visits (id BIGINT PRIMARY KEY, page TEXT);
 DROP SCHEMA analytics CASCADE;
 ```
 
-`DROP SCHEMA … CASCADE` drops everything in the schema, unless a view in
-another schema reads it; without `CASCADE` the schema must be empty. `_system` holds the [catalog](../concepts/relations.md#the-catalog)
+`DROP SCHEMA … CASCADE` drops everything in the schema; it is refused while a
+view in another schema reads anything in it. Without `CASCADE` the schema must
+be empty. `_system` holds the [catalog](../concepts/relations.md#the-catalog)
 and cannot be written.
 
 ## `CREATE TABLE`
@@ -56,7 +57,7 @@ There are no column defaults and no `CHECK` constraints.
 | Option | Effect |
 |---|---|
 | `stream = true` | The table is a [stream](../concepts/relations.md#streams): it keeps no rows. |
-| `replicated = true` | Every worker holds a full copy. For small tables that many views join against. |
+| `replicated = true` | Every [worker](../concepts/keys.md#every-table-has-a-primary-key) holds a full copy, so a join against it needs no rows moved between workers, while every write to it is made on every worker. For small tables that many views join against. |
 | `compress = true` | Text and byte values are compressed on disk, where that saves space. |
 
 `CLUSTER BY a, b, …` names a leading prefix of the primary key to distribute

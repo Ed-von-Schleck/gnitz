@@ -9,9 +9,9 @@ curl --proto '=https' --tlsv1.2 -LsSf https://github.com/Ed-von-Schleck/gnitz/re
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/Ed-von-Schleck/gnitz/releases/latest/download/gnitz-server-installer.sh | sh
 ```
 
-The server runs on Linux 6.7 or later, on aarch64 or on x86-64 from Haswell
-and Zen on (x86-64-v3). The shell runs on Linux and macOS; on macOS, connect
-it to a server elsewhere.
+The server runs on Linux 6.7 or later, on aarch64 or on x86-64 with AVX2
+(x86-64-v3: Intel Haswell, AMD Zen and later). The shell runs on Linux and
+macOS; on macOS, connect it to a server elsewhere.
 
 ## A first view
 
@@ -21,10 +21,11 @@ Start the shell:
 gnitz
 ```
 
-Given no server to connect to — no target argument and no `GNITZ_TARGET` —
-the shell runs a `gnitz-server` for the session and deletes its data when you
-exit. `gnitz --data DIR` keeps the data in `DIR`
-for the next session.
+A client names the server it connects to by a *target*: a Unix socket path or
+a `tls://host:port` address, given as an argument or in `GNITZ_TARGET`. Given
+neither, the shell runs a `gnitz-server` of its own for the session and deletes
+its data when you exit; `gnitz --data DIR` keeps the data in `DIR` for the next
+session.
 
 Create a table and a view over it:
 
@@ -68,7 +69,7 @@ SELECT * FROM revenue ORDER BY customer;
 ```
 
 The delete did not recompute the sum over `orders`; it subtracted 30 from
-`ann`'s total.
+`ann`'s stored total.
 
 ## From Python
 

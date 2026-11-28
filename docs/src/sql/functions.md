@@ -1,8 +1,7 @@
 # Functions and operators
 
-Every function here works in a plain `SELECT` and in a view body, unless it
-says otherwise. A function
-of a `NULL` argument is `NULL` unless it says otherwise.
+Every function here works in a plain `SELECT` and in a view body, and returns
+`NULL` for a `NULL` argument, unless it says otherwise.
 
 ```sql
 CREATE TABLE t (id INT PRIMARY KEY, x DOUBLE, n BIGINT, s TEXT, d DATE, ts TIMESTAMP);
@@ -19,24 +18,24 @@ INSERT INTO t VALUES (1, 2.5, 7, ' Hello ', '2026-11-26', '2026-11-26 10:30:00')
 | Null tests | `IS NULL`, `IS NOT NULL` |
 | Text | `\|\|` (concatenation), `LIKE`, `ILIKE` |
 
-Integer division truncates. A quotient
-with a `DECIMAL` operand is a `DOUBLE`: `1 / 3.0` is 0.3333333333333333.
-Arithmetic between a `DECIMAL` and a float is float arithmetic. `DATE + n` adds `n` days, and subtracting two
-dates gives days; subtracting a timestamp or a date from a timestamp gives
-microseconds.
+Integer division truncates. A quotient with a `DECIMAL` operand is a `DOUBLE`:
+`1 / 3.0` is 0.3333333333333333. Arithmetic between a `DECIMAL` and a float is
+float arithmetic. `DATE + n` adds `n` days, and subtracting two dates gives
+days; subtracting a timestamp or a date from a timestamp gives microseconds.
 
 ```sql
 SELECT n / 2, n % 3, d + 1, ts - d, s || '!', s ILIKE '%ell%' FROM t;
 ```
 
-An expression with no value for a row is an error, as in PostgreSQL: a
-division by zero, an integer or `DECIMAL` result outside its type's range,
-a cast of a value its target type cannot hold. A plain `SELECT` that meets
-one is refused, and so is an `INSERT` or `UPDATE`, which then writes nothing.
-A view is maintained after the write that changed it is acknowledged, when no
-client is left to refuse, so in a view the value is `NULL`. Only what a query
-evaluates counts: a `CASE` branch not taken, or an `AND` already false, raises
-nothing.
+An expression that has no value for a row — a division by zero, an integer or
+`DECIMAL` result outside its type's range, a cast of a value its target type
+cannot hold — is an error, as in PostgreSQL. A plain `SELECT` that meets one
+is refused, and so is an `INSERT` or `UPDATE`, which then writes nothing. In a
+view the expression is `NULL` instead: a view is updated after the write that
+changed it has been acknowledged, so no statement is left to refuse.
+
+Only what a query evaluates counts: a `CASE` branch not taken, or an `AND`
+already false, raises nothing.
 
 ```sql,refused
 SELECT n / 0 FROM t;
@@ -110,10 +109,11 @@ SELECT EXTRACT(YEAR FROM d), DATE_PART('hour', ts), DATE_TRUNC('month', ts) FROM
 
 ## Casts
 
-A `CAST` of a number, or a string, to an integer or float type that has no
-value for it is an error ([Operators](#operators)). A string casts to `DATE`, `TIMESTAMP`,
-`BOOLEAN` or `DECIMAL` only as a literal, and an invalid literal is an error.
-`TRY_CAST` and `SAFE_CAST` are the same as `CAST`. A float cast to an integer
+A `CAST` of a number or a string to an integer or float type that cannot hold
+the value is an error ([Operators](#operators)). Only a string literal casts to
+`DATE`, `TIMESTAMP`, `BOOLEAN` or `DECIMAL`, not a text column, and an invalid
+literal is an error. `TRY_CAST` and `SAFE_CAST` are the same as `CAST`: they
+raise the same errors rather than returning `NULL`. A float cast to an integer
 is rounded to the nearest integer, and a value halfway between two to the even
 one: 2.5 becomes 2, 3.5 becomes 4 and -2.5 becomes -2. A `DECIMAL`, a
 literal such as `2.5` included, is rounded half away from zero:
@@ -133,9 +133,9 @@ incrementally: `COUNT` and `SUM` by adding the change,
 `MIN` and `MAX` through an index of each group's values, so deleting the current
 minimum does not rescan the group.
 
-`SUM` of integers or `DECIMAL`s is exact; one past its type's range is the
-error an expression's is ([Operators](#operators)). Their `AVG` is a `DOUBLE`,
-which no total overflows. `SUM` and `AVG` of floating-point values depend on
+`SUM` of integers or `DECIMAL`s is exact; a total outside its type's range is
+an error, as for any expression ([Operators](#operators)). `AVG` of integers or
+`DECIMAL`s is a `DOUBLE`, and does not overflow. `SUM` and `AVG` of floating-point values depend on
 the order rows are added in, so the last digits can differ between two
 computations of the same data. Use `DECIMAL` or integers where exact totals
 matter.

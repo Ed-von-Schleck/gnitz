@@ -4,9 +4,12 @@ gnitz has three kinds of relation.
 
 | | Holds rows | Written by | Read by `SELECT` | Read in a view body |
 |---|---|---|---|---|
-| **Table** | yes | `INSERT`, `UPDATE`, `DELETE`, client pushes | yes | yes |
+| **Table** | yes | `INSERT`, `UPDATE`, `DELETE`, pushes | yes | yes |
 | **View** | yes, maintained | the engine | yes | yes |
-| **Stream** | no | `INSERT`, client pushes | no | yes |
+| **Stream** | no | `INSERT`, pushes | no | yes |
+
+A *push* is a batch of rows a client library sends without SQL, the fast way
+to load data; see [Python](../clients/python.md#pushing-rows).
 
 ## Tables
 
@@ -24,18 +27,17 @@ A view may read tables, streams and other views. Its cost is paid at write
 time and follows what a write changes: a one-row write to a large table costs
 a filtered or aggregated view about as much as one to a small table, while a
 write to one side of a join costs as much as the rows it matches on the other.
-In return the
-engine keeps state for a view — its own rows, and what a join or an aggregate
-needs of its inputs — so views cost disk space.
+The price is space: the engine keeps state for each view — its own rows, and
+what a join or an aggregate needs of its inputs — on disk.
 
 A view can be created before or after its sources hold data. Creating it over
 existing data computes it from that data first.
 
 ## Plain `SELECT`
 
-A plain `SELECT` reads one table or view: it can filter, group, aggregate, sort
-and limit, but it does not join. The idea is that a query worth asking
-repeatedly is worth maintaining:
+A plain `SELECT`, one outside a view, reads one table or view: it can filter,
+group, aggregate, sort and limit, but it does not join. The idea is that a
+query worth asking repeatedly is worth maintaining:
 
 ```sql
 CREATE TABLE customers (id BIGINT PRIMARY KEY, name TEXT, region TEXT);
@@ -95,10 +97,13 @@ A stream differs from a table in three more ways:
 
 ## The catalog
 
-The schema `_system` holds the catalog as ordinary relations: `schemas`,
-`tables`, `views`, `columns`, `indices`, `circuits` and `sequences`, and the
-one-row `clock` that `NOW()` reads. A `SELECT` reads them like any table, and a
-view may read any of them but `sequences`:
+The schema `_system` holds the catalog — the definitions of everything in the
+database — as ordinary relations: `schemas`, `tables`, `views`, `columns`,
+`indices`, `circuits` (each view's compiled form) and `sequences` (the
+counters behind ids and `SERIAL` columns), and the one-row `clock` that
+`NOW()` reads. A `SELECT` reads them like any table, and a view may read any of
+them but `sequences`. `_system` itself is schema 1, so this lists the user's
+tables:
 
 ```sql
 SELECT name, stream FROM _system.tables WHERE schema_id > 1;

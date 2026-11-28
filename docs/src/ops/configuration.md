@@ -30,7 +30,7 @@ server before it creates anything.
 
 ## Environment
 
-A variable that is set but cannot be read stops the server with exit code 64;
+A variable that is set but does not parse stops the server with exit code 64;
 unset takes the default.
 
 | Variable | |
@@ -59,7 +59,7 @@ relation and store; it reads only the files, so it runs beside a live server.
 | 0 | Clean shutdown. |
 | 1 | Boot failure, or a failed `--new-token` or `--disk-usage`. |
 | 2 | A worker process died while serving. |
-| 64 | The command line, or a `GNITZ_*` variable, was refused. A refused option stops the server before it creates anything. |
+| 64 | The command line, or a `GNITZ_*` variable, was refused. |
 | 65 | The data directory is of another release's storage format; none of its files was changed. See [upgrades](backup.md#upgrading). |
 | 134 | Fail-stop abort (128 + `SIGABRT`). |
 

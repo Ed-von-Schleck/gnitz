@@ -16,10 +16,10 @@ INSERT INTO stock VALUES (4, 'screw', 10) RETURNING id;
 INSERT INTO stock VALUES (7, 'clip', CAST('12' AS BIGINT));
 ```
 
-A `VALUES` cell is a constant: a literal, or a literal under signs and casts,
+A `VALUES` cell is a constant: a literal, possibly with a sign or inside casts,
 such as `CAST('0.50' AS DECIMAL(10, 2))`. A column left out is `NULL`, or a
-new number for a `SERIAL` column. Numbers
-are handed out to each connection in blocks, so they leave gaps.
+new number for a `SERIAL` column. `SERIAL` numbers are handed out to each
+connection in blocks, so they leave gaps.
 Inserting a key that already exists is an error, unless the statement says how
 to resolve it:
 
@@ -52,11 +52,11 @@ UPDATE stock SET qty = qty * 1.5 WHERE item = 'nut';
 DELETE FROM stock WHERE qty IS NULL;
 ```
 
-`SET` takes a constant or any expression over the row. A number is written
-into a numeric column of another type as a `CAST` to it converts the number,
-a float into an integer column rounded half to even and a `DECIMAL` half away
-from zero, but a value outside the column's range is an error, not `NULL`.
-`qty * 1.5` is a `DECIMAL`, since `1.5` is one.
+`SET` takes a constant or any expression over the row. A number of another
+numeric type is converted as a [`CAST`](functions.md#casts) to the column's
+type converts it, and a value outside the column's range is an error. Above,
+`qty * 1.5` is a `DECIMAL`, since `1.5` is one, and is rounded half away from
+zero into the `BIGINT` column.
 
 `UPDATE` cannot change a primary-key column; delete the row and insert it under
 its new key instead. The `WHERE` of an `UPDATE` or `DELETE` takes no subquery,
@@ -100,5 +100,5 @@ COMMIT;
 An `UPDATE` or `DELETE` reads the rows it changes. If another client writes
 any row of that table between the read and the `COMMIT`, the `COMMIT` is refused with
 nothing written, and the transaction is yours to run again. Outside a
-transaction the statement runs itself again a few times, and reports the
-conflict only when another client keeps writing the table.
+transaction the statement is retried a few times automatically, and reports
+the conflict only when another client keeps writing the table.
