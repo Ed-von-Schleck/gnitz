@@ -12,14 +12,29 @@ from __future__ import annotations
 import dataclasses
 
 from sqlast import (
-    BOOL, DATE, DECIMAL, DOUBLE, INT, RANKS, TEXT, Abstain, Agg, Arith, Between, Case, Cast,
-    Cmp, Col, Column, Concat, Derived, Exists, Func, InList, InSub, IsNull, Join, Like, Lit,
-    Logic, Neg, Not, Quant, Rel, Relation, Scalar, Select, SetOp, Write,
+    BOOL, DATE, DEC3, DECIMAL, DOUBLE, I16, I32, INT, INTEGRAL, NARROW_RANGE, RANKS, TEMPORAL, TEXT, can_raise,
+    TIMESTAMP, Abstain, Agg, Arith, Between, Case, Cast, Cmp, Col, Column, Concat, DateTrunc,
+    Derived, Exists, Extract, Func, InList, InSub, IsNull, Join, Like, Lit, Logic, Neg, Not, Order,
+    Quant, Rel, Relation, Scalar, Select, SetOp, Write,
 )
 
 
 def _neg_wrap(s: str) -> str:
     return f"({s})" if s.startswith("-") else s
+
+
+def widen(e):
+    """A node whose narrow result can leave its type ([`Expr.overflows`]) as
+    the same computation over BIGINT operands, typed BIGINT; a narrowing cast
+    as its operand."""
+    wide = lambda a: Cast(a, INT)   # noqa: E731
+    if isinstance(e, Cast):
+        return e.a
+    if isinstance(e, Arith):
+        return dataclasses.replace(e, a=wide(e.a), b=wide(e.b), type=INT)
+    if isinstance(e, Neg):
+        return Neg(wide(e.a))
+    return dataclasses.replace(e, args=tuple(wide(a) for a in e.args), type=INT)
 
 
 class Dialect:
@@ -39,8 +54,11 @@ class Dialect:
     def lit(self, v, t: str) -> str:
         if v is None:
             return "NULL"
-        if t == INT:
+        if t in (INT, I32):
+            # An INT where it fits one, in PostgreSQL and gnitz alike.
             return _neg_wrap(str(v))
+        if t == I16:
+            return f"CAST({v} AS {self.type_name(I16)})"
         if t == TEXT:
             return "'" + v.replace("'", "''") + "'"
         if t == BOOL:
@@ -50,10 +68,12 @@ class Dialect:
             # and a REAL in SQLite; the cast makes it the DOUBLE it is in every
             # engine.
             return f"CAST({float(v)!r} AS {self.type_name(DOUBLE)})"
-        if t == DECIMAL:
-            return f"CAST('{v}' AS {self.type_name(DECIMAL)})"
+        if t in (DECIMAL, DEC3):
+            return f"CAST('{v}' AS {self.type_name(t)})"
         if t == DATE:
             return self.date_lit(v)
+        if t == TIMESTAMP:
+            return f"CAST('{v.isoformat(sep=' ')}' AS {self.type_name(TIMESTAMP)})"
         raise AssertionError(t)
 
     def date_lit(self, v) -> str:
@@ -100,7 +120,14 @@ class Dialect:
         return f"({self.expr(e.a)} {'NOT ' if e.negated else ''}IN ({items}))"
 
     def e_Like(self, e: Like):
-        return f"({self.expr(e.a)} {'NOT ' if e.negated else ''}LIKE {self.lit(e.pattern, TEXT)})"
+        op = "ILIKE" if e.ci else "LIKE"
+        return f"({self.expr(e.a)} {'NOT ' if e.negated else ''}{op} {self.lit(e.pattern, TEXT)})"
+
+    def e_Extract(self, e: Extract):
+        return f"EXTRACT({e.field} FROM {self.expr(e.a)})"
+
+    def e_DateTrunc(self, e: DateTrunc):
+        return f"DATE_TRUNC('{e.unit}', {self.expr(e.a)})"
 
     def e_Func(self, e: Func):
         return f"{e.name}({', '.join(self.expr(a) for a in e.args)})"
@@ -116,8 +143,9 @@ class Dialect:
         the OVER clause each aggregate call takes."""
         return f"AVG({arg}){over}"
 
-    def order_item(self, expr: str, desc: bool) -> str:
-        return f"{expr} DESC" if desc else expr
+    def order_item(self, o: Order) -> str:
+        return (self.expr(o.expr) + (" DESC" if o.desc else "")
+                + (f" NULLS {o.nulls}" if o.nulls else ""))
 
     def e_Agg(self, e: Agg):
         over = ""
@@ -126,7 +154,7 @@ class Dialect:
             if e.partition:
                 parts.append("PARTITION BY " + ", ".join(self.expr(p) for p in e.partition))
             if e.order:
-                parts.append("ORDER BY " + ", ".join(self.order_item(self.expr(o), d) for o, d in e.order))
+                parts.append("ORDER BY " + ", ".join(self.order_item(o) for o in e.order))
             over = f" OVER ({' '.join(parts)})"
         if e.arg is None:
             return (f"{e.fn}()" if e.fn in RANKS else "COUNT(*)") + over
@@ -192,7 +220,7 @@ class Dialect:
         if q.qualify is not None:
             out += f" QUALIFY {self.expr(q.qualify)}"
         if q.order:
-            out += " ORDER BY " + ", ".join(self.order_item(self.expr(e), d) for e, d in q.order)
+            out += " ORDER BY " + ", ".join(self.order_item(o) for o in q.order)
         if q.limit is not None:
             out += f" LIMIT {q.limit}"
         if q.offset is not None:
@@ -212,8 +240,21 @@ class Dialect:
 
     # ── DDL ─────────────────────────────────────────────────────────────────
 
+    def column_def(self, rel: Relation, c: Column) -> str:
+        out = f"{c.name} {self.type_name(c.type)}{'' if c.nullable else ' NOT NULL'}"
+        if c.name in rel.unique:
+            out += " UNIQUE" + self.unique_suffix()
+        for col, target, key in rel.refs:
+            if col == c.name:
+                out += f" REFERENCES {target} ({key})"
+        return out
+
+    def unique_suffix(self) -> str:
+        """What follows a UNIQUE column's constraint."""
+        return ""
+
     def create_table(self, rel: Relation) -> str:
-        cols = [f"{c.name} {self.type_name(c.type)}{'' if c.nullable else ' NOT NULL'}" for c in rel.columns]
+        cols = [self.column_def(rel, c) for c in rel.columns]
         cols.append(f"PRIMARY KEY ({', '.join(rel.pk)})")
         return f"CREATE TABLE {rel.name} ({', '.join(cols)})"
 
@@ -257,7 +298,8 @@ class Dialect:
 
 class Gnitz(Dialect):
     name = "gnitz"
-    TYPES = {INT: "BIGINT", TEXT: "TEXT", DOUBLE: "DOUBLE", BOOL: "BOOLEAN", DECIMAL: "DECIMAL(12, 2)", DATE: "DATE"}
+    TYPES = {INT: "BIGINT", I32: "INT", I16: "SMALLINT", TEXT: "TEXT", DOUBLE: "DOUBLE", BOOL: "BOOLEAN",
+             DECIMAL: "DECIMAL(12, 2)", DEC3: "DECIMAL(6, 3)", DATE: "DATE", TIMESTAMP: "TIMESTAMP"}
 
     def native_qualify(self):
         return True
@@ -312,6 +354,15 @@ class RefDialect(Dialect):
     # view, and refuses a plain SELECT as Postgres does.
     in_view = False
 
+    def unique_suffix(self):
+        if self.gnitz_semantics("unique-checked-per-statement"):
+            return self.statement_unique()
+        return ""
+
+    def statement_unique(self) -> str:
+        """What makes a UNIQUE column checked at a statement's end."""
+        return ""
+
     def create_view(self, rel):
         self.in_view = True
         try:
@@ -323,16 +374,63 @@ class RefDialect(Dialect):
         """Whether this engine raises on `e`'s zero divisor, as Postgres does."""
         return True
 
+    def view_nulls(self) -> bool:
+        """Whether an expression with no value renders as gnitz's NULL here."""
+        return self.in_view and self.gnitz_semantics("evaluation-error-is-null")
+
+    def narrow_overflows(self, e) -> bool:
+        """Whether this engine raises on a narrow integer result outside its
+        type, as Postgres does."""
+        return True
+
+    def checked(self, wide: str, t: str) -> str:
+        """`wide`, a BIGINT, as the narrow type `t`, NULL outside it: what a
+        gnitz view reads for a result with no value."""
+        lo, hi = NARROW_RANGE[t]
+        return f"(CASE WHEN {wide} BETWEEN {lo} AND {hi} THEN CAST({wide} AS {self.type_name(t)}) END)"
+
+    def expr(self, e) -> str:
+        # A node whose narrow result can leave its type: in a view, the node
+        # computed at BIGINT and checked into its type, as gnitz reads it.
+        if e.overflows:
+            if self.view_nulls():
+                return self.checked(self.expr(widen(e)), e.type)
+            if not self.narrow_overflows(e):
+                raise Abstain(f"{self.name} does not raise on a {e.type} result outside its type")
+        return super().expr(e)
+
     def e_Arith(self, e):
+        if e.type in TEMPORAL or TEMPORAL & {e.a.type, e.b.type}:
+            self.temporal_arith(e)
         if e.op not in "/%":
             return super().e_Arith(e)
         b = self.expr(e.b)
-        if self.in_view and self.gnitz_semantics("evaluation-error-is-null"):
+        if self.view_nulls():
             b = f"NULLIF({b}, 0)"
         elif not self.in_view and not self.raises_on_zero(e):
             raise Abstain(f"{self.name} does not raise on a zero divisor of a {e.type} where Postgres does")
-        op = self.int_div() if (e.op == "/" and e.type == INT) else e.op
+        op = self.int_div() if (e.op == "/" and e.type in INTEGRAL) else e.op
         return f"({self.expr(e.a)} {op} {b})"
+
+    def temporal_arith(self, e):
+        """A dialect without date arithmetic abstains here."""
+
+    def e_Logic(self, e):
+        # gnitz's AND and OR raise only when the other operand does not decide
+        # them; a reference evaluates left to right, so the operand that cannot
+        # raise goes first, and with two that can, the order decides.
+        if self.in_view or not self.gnitz_semantics("connective-raises-only-undecided"):
+            return super().e_Logic(e)
+        a, b = can_raise(e.a), can_raise(e.b)
+        if a and b:
+            raise Abstain("both operands of AND/OR can raise, which a reference evaluates in order")
+        if a:
+            return f"({self.expr(e.b)} {e.op} {self.expr(e.a)})"
+        return super().e_Logic(e)
+
+    def e_Extract(self, e):
+        # Postgres's EXTRACT is a NUMERIC; gnitz's an integer.
+        return f"CAST({super().e_Extract(e)} AS {self.type_name(INT)})"
 
     def exact_avg(self, arg, over):
         if not self.gnitz_semantics("quotient-is-double"):
@@ -341,10 +439,12 @@ class RefDialect(Dialect):
         return (f"(CAST(SUM({arg}){over} AS {self.type_name(DOUBLE)}) "
                 f"/ NULLIF(COUNT({arg}){over}, 0))")
 
-    def order_item(self, expr, desc):
+    def order_item(self, o):
         # Postgres's NULL placement: last ascending, first descending. gnitz is
-        # rendered without one, which is what checks that its default is this.
-        return f"{expr} DESC NULLS FIRST" if desc else f"{expr} ASC NULLS LAST"
+        # rendered without one where none is written, which is what checks
+        # that its default is this.
+        nulls = o.nulls or ("FIRST" if o.desc else "LAST")
+        return f"{self.expr(o.expr)} {'DESC' if o.desc else 'ASC'} NULLS {nulls}"
 
     def rel(self, s):
         if s.rel.kind != "stream":
@@ -367,13 +467,32 @@ class RefDialect(Dialect):
 
 class Postgres(RefDialect):
     name = "postgres"
-    TYPES = {INT: "BIGINT", TEXT: "TEXT", DOUBLE: "DOUBLE PRECISION", BOOL: "BOOLEAN", DECIMAL: "NUMERIC(12, 2)", DATE: "DATE"}
+
+    def statement_unique(self):
+        return " DEFERRABLE"
+
+    TYPES = {INT: "BIGINT", I32: "INTEGER", I16: "SMALLINT", TEXT: "TEXT", DOUBLE: "DOUBLE PRECISION",
+             BOOL: "BOOLEAN", DECIMAL: "NUMERIC(12, 2)", DEC3: "NUMERIC(6, 3)", DATE: "DATE", TIMESTAMP: "TIMESTAMP"}
 
 
 class DuckDB(RefDialect):
     name = "duckdb"
-    TYPES = {INT: "BIGINT", TEXT: "VARCHAR", DOUBLE: "DOUBLE", BOOL: "BOOLEAN", DECIMAL: "DECIMAL(12, 2)", DATE: "DATE"}
+    TYPES = {INT: "BIGINT", I32: "INTEGER", I16: "SMALLINT", TEXT: "VARCHAR", DOUBLE: "DOUBLE", BOOL: "BOOLEAN",
+             DECIMAL: "DECIMAL(12, 2)", DEC3: "DECIMAL(6, 3)", DATE: "DATE", TIMESTAMP: "TIMESTAMP"}
     CANNOT = {"quotient-is-double": "DuckDB averages an integer as DOUBLE, not NUMERIC"}
+
+    def write(self, w):
+        if w.where is not None and can_raise(w.where):
+            # DuckDB makes an error in an UPDATE's or DELETE's WHERE no match.
+            raise Abstain("DuckDB's WHERE of a write swallows an error")
+        return super().write(w)
+
+    def create_table(self, rel):
+        if rel.unique or rel.refs:
+            # DuckDB checks a UNIQUE or foreign key over-eagerly within one
+            # statement, refusing writes Postgres takes.
+            raise Abstain("DuckDB's constraint checks")
+        return super().create_table(rel)
 
     def int_div(self):
         # DuckDB's `/` of two integers is a DOUBLE; `//` truncates as Postgres's `/` does.
@@ -381,7 +500,7 @@ class DuckDB(RefDialect):
 
     def raises_on_zero(self, e):
         # Its integer `//` and `%` raise; a float `/` is infinite.
-        return e.type == INT
+        return e.type in INTEGRAL
 
     def e_Func(self, e):
         if e.name in ("UPPER", "LOWER"):
@@ -392,8 +511,11 @@ class DuckDB(RefDialect):
 
 class SQLite(RefDialect):
     name = "sqlite"
-    # No DECIMAL: SQLite has no exact decimal type.
-    TYPES = {INT: "INTEGER", TEXT: "TEXT", DOUBLE: "REAL", BOOL: "INTEGER", DATE: "TEXT"}
+    # No DECIMAL: SQLite has no exact decimal type, nor a timestamp.
+    TYPES = {INT: "INTEGER", I32: "INTEGER", I16: "INTEGER", TEXT: "TEXT", DOUBLE: "REAL", BOOL: "INTEGER", DATE: "TEXT"}
+    # Functions SQLite has not, or has with another meaning.
+    NO_FUNCS = frozenset({"GREATEST", "LEAST", "MOD", "REVERSE", "LPAD", "RPAD", "SPLIT_PART", "LEFT", "RIGHT",
+                          "STRPOS", "CEIL", "FLOOR", "TRUNC", "SIGN", "CONCAT"})
     CANNOT = {
         "evaluation-error-is-null": "SQLite gives NULL on a zero divisor where Postgres raises",
         "quotient-is-double": "SQLite averages as REAL, not NUMERIC",
@@ -402,13 +524,41 @@ class SQLite(RefDialect):
     def raises_on_zero(self, e):
         return False
 
+    def narrow_overflows(self, e):
+        # Every SQLite integer is 64 bits.
+        return False
+
+    def statement_unique(self):
+        raise Abstain("SQLite checks a UNIQUE column row by row")
+
+    def temporal_arith(self, e):
+        raise Abstain("SQLite has no date arithmetic")
+
+    def e_Func(self, e):
+        if e.name in self.NO_FUNCS:
+            raise Abstain(f"SQLite has no {e.name}")
+        return super().e_Func(e)
+
+    def e_Extract(self, e):
+        raise Abstain("SQLite has no EXTRACT")
+
+    def e_DateTrunc(self, e):
+        raise Abstain("SQLite has no DATE_TRUNC")
+
+    def e_Like(self, e):
+        if e.ci:
+            raise Abstain("SQLite has no ILIKE")
+        return super().e_Like(e)
+
     def date_lit(self, v):
         # A date is ISO text in SQLite, which orders as the date does.
         return f"'{v.isoformat()}'"
 
     def e_Cast(self, e):
-        if e.a.type == DOUBLE and e.type == INT:
+        if e.a.type == DOUBLE and e.type in INTEGRAL:
             raise Abstain("SQLite truncates a DOUBLE cast to an integer where Postgres rounds")
+        if e.a.type == BOOL and e.type == TEXT:
+            raise Abstain("SQLite's BOOLEAN is the integer it is stored as")
         return super().e_Cast(e)
 
     def e_Quant(self, e):

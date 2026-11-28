@@ -53,6 +53,9 @@ fn each_op_answers_its_calendar_anchor() {
         (C::TruncDay, i64::MIN, true, i64::MIN),
         (C::TruncYear, i64::MIN, true, i64::MIN),
         (C::TruncHour, i64::MIN, true, i64::MIN),
+        // A day count's truncation saturates at DATE's least day.
+        (C::TruncYear, i64::from(i32::MIN), false, i64::from(i32::MIN)),
+        (C::TruncWeek, i64::from(i32::MIN), false, i64::from(i32::MIN)),
         // A day count is read at DATE's 32-bit width: `i64::MAX` is day -1.
         (C::Epoch, i64::MAX, false, -86_400),
         (C::Year, i64::MAX, false, 1969),

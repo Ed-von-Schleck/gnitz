@@ -32,9 +32,21 @@ CREATE TABLE IF NOT EXISTS accounts (id BIGINT PRIMARY KEY);
 - **`PRIMARY KEY`** is required, on one column or as `PRIMARY KEY (a, b)`. Key
   columns must be of a [key type](types.md) and are never null.
 - **`NOT NULL`** is enforced on every write.
-- **`UNIQUE`** on a key-type column is enforced on every write.
+- **`UNIQUE`** on a key-type column is enforced on every write, against the
+  statement's result, as the SQL standard checks it: a statement that swaps
+  two values is accepted, where PostgreSQL's non-deferrable `UNIQUE` refuses it.
 - **`REFERENCES t (col)`** declares a foreign key: a write whose value is not in
   `t` is refused, and so is deleting a referenced row.
+
+This swap of two `UNIQUE` values is accepted:
+
+```sql
+CREATE TABLE seats (id BIGINT PRIMARY KEY, seat BIGINT UNIQUE);
+INSERT INTO seats VALUES (1, 10), (2, 20);
+UPDATE seats SET seat = CASE WHEN id = 1 THEN 20 ELSE 10 END;
+```
+
+A foreign key refuses a value the referenced table lacks:
 
 ```sql
 CREATE TABLE ledger (id BIGINT PRIMARY KEY, account BIGINT REFERENCES accounts (id), amount BIGINT);

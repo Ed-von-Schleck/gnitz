@@ -22,6 +22,8 @@ PATH = Path(__file__).with_name("intentional.toml")
 KNOWN_IDS = frozenset({
     "evaluation-error-is-null",
     "quotient-is-double",
+    "unique-checked-per-statement",
+    "connective-raises-only-undecided",
 })
 
 
@@ -33,6 +35,7 @@ class Divergence:
     gnitz: str
     postgres: str
     setup: tuple[str, ...]
+    write: str | None                # a write gnitz takes, run before the query
     query: str
     expect_gnitz: list | None        # the rows gnitz returns, or
     expect_gnitz_error: str | None   # a substring of the error it raises
@@ -76,7 +79,7 @@ def load(path: Path = PATH) -> Registry:
             raise ValueError(f"{path.name}: witness of {d['id']!r} needs one of expect_gnitz, expect_gnitz_error")
         divs.append(Divergence(
             id=d["id"], status=d["status"], construct=d["construct"], gnitz=d["gnitz"],
-            postgres=d["postgres"], setup=tuple(w["setup"]), query=w["query"],
+            postgres=d["postgres"], setup=tuple(w["setup"]), write=w.get("write"), query=w["query"],
             expect_gnitz=json.loads(w["expect_gnitz"]) if "expect_gnitz" in w else None,
             expect_gnitz_error=w.get("expect_gnitz_error"),
         ))

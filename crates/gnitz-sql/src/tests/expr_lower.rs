@@ -128,6 +128,12 @@ fn the_string_forms_compute_their_values() {
             ("'x' IN (c1, c2)", &[Str("a"), Str("x")], Int(1)),
             ("NULLIF(c1, c2)", &[Str("x"), Str("x")], Null),
             ("NULLIF(c1, c2)", &[Str("x"), Str("y")], Str("x")),
+            // GREATEST and LEAST order strings by their bytes and skip a NULL.
+            ("GREATEST(c1, c2)", &[Str("ab"), Str("b")], Str("b")),
+            ("LEAST(c1, c2, 'aa')", &[Str("ab"), Str("b")], Str("aa")),
+            ("GREATEST(c1, c2)", &[Null, Str("b")], Str("b")),
+            ("LEAST(c1, c2)", &[Str("a"), Null], Str("a")),
+            ("GREATEST(c1, c2)", &[Null, Null], Null),
             ("COALESCE(c1, c2)", &[Null, Str("y")], Str("y")),
         ],
     );
@@ -293,11 +299,56 @@ fn the_numeric_forms_compute_their_values() {
             ("CAST(c1 AS DECIMAL(10, 2))", &[F64(2.675)], Int(268)),
         ],
     );
-    // A negation computes signed, so ABS over it computes too — even over an
-    // unsigned column, whose own ABS is the identity.
-    check(&[T::U32], &[("ABS(-c1)", &[Int(5)], Int(5))]);
-    // A DECIMAL is an i64, so a U64 at or above 2^63 has none.
-    check(&[T::U64], &[("CAST(c1 AS DECIMAL(10, 1))", &[Int(1 << 63)], Null)]);
+    // Integer arithmetic is typed at its operands' join, as in PostgreSQL, and
+    // has no value outside it: INT + INT overflows at INT, an integer literal
+    // is an INT, and BIGINT arithmetic over an INT does not.
+    let (imax, imin) = (i128::from(i32::MAX), i128::from(i32::MIN));
+    check(
+        &[T::I32],
+        &[
+            ("c1 + 1", &[Int(5)], Int(6)),
+            ("c1 + 1", &[Int(imax)], Null),
+            ("c1 * 2", &[Int(imin)], Null),
+            ("c1 - 1", &[Int(imin)], Null),
+            ("-c1", &[Int(imin)], Null),
+            ("ABS(c1)", &[Int(imin)], Null),
+            ("c1 / -1", &[Int(imin)], Null),
+            ("c1 % -1", &[Int(imin)], Int(0)),
+            ("CAST(c1 AS BIGINT) + 1", &[Int(imax)], Int(imax + 1)),
+            ("-CAST(c1 AS BIGINT)", &[Int(imin)], Int(-imin)),
+            ("CAST(c1 AS SMALLINT) * 2", &[Int(32767)], Int(65534)),
+            ("CAST(c1 AS SMALLINT) * CAST(2 AS SMALLINT)", &[Int(32767)], Null),
+            ("CASE WHEN c1 > 0 THEN c1 ELSE 0 END + 1", &[Int(imax)], Null),
+        ],
+    );
+    // A negation keeps its operand's type, so one of an unsigned value other
+    // than 0 has none — as a U64's never had.
+    check(
+        &[T::U32],
+        &[
+            ("-c1", &[Int(5)], Null),
+            ("-c1", &[Int(0)], Int(0)),
+            ("ABS(-CAST(c1 AS BIGINT))", &[Int(5)], Int(5)),
+            ("c1 - 6", &[Int(5)], Int(-1)),
+            ("c1 - CAST(6 AS INT UNSIGNED)", &[Int(5)], Null),
+            ("c1 + 1", &[Int(i128::from(u32::MAX))], Int(i128::from(u32::MAX) + 1)),
+            ("c1 + c1", &[Int(i128::from(u32::MAX))], Null),
+        ],
+    );
+    // A DECIMAL is an i64, so a U64 at or above 2^63 has none; a U64 that
+    // fits is read signed beside a signed operand.
+    check(
+        &[T::U64],
+        &[
+            ("CAST(c1 AS DECIMAL(10, 1))", &[Int(1 << 63)], Null),
+            ("CAST(5 AS BIGINT UNSIGNED) - 7.5", &[Int(0)], Int(-25)),
+            (
+                "DATE '1970-01-03' - CAST(c1 % 10 AS BIGINT UNSIGNED)",
+                &[Int(5)],
+                Int(-3),
+            ),
+        ],
+    );
 }
 
 /// The calendar reads a DATE in days and a TIMESTAMP in microseconds, and the
@@ -319,7 +370,9 @@ fn the_temporal_forms_compute_their_values() {
             ("CAST(c1 + 1 AS DATE) IN (2147483648, 5)", &[Int(2147483647)], Null),
             ("CAST(c1 + 1 AS DATE) = 2147483648", &[Int(2147483647)], Null),
             ("CAST(c1 + 1 AS DATE) = 2147483648", &[Int(5)], Int(0)),
-            ("COALESCE(c1, 3000000000) = 3000000000", &[Null], Int(1)),
+            // An integer blended into a DATE is range-checked into it.
+            ("COALESCE(c1, 3000000000) = 3000000000", &[Null], Null),
+            ("COALESCE(c1, 5) = 5", &[Null], Int(1)),
             // A DATE's text is its calendar date, never its day count.
             ("CAST(c1 AS TEXT)", &[Int(19723)], Str("2024-01-01")),
             ("CAST(c1 + 1 AS VARCHAR)", &[Int(19723)], Str("2024-01-02")),
@@ -638,11 +691,11 @@ fn each_refused_form_names_its_rule() {
             vec![t(T::Bool)],
             "operator Add is not supported on a BOOLEAN operand",
         ),
-        ("c1 = 1", vec![t(T::Bool)], "comparison Eq between BOOLEAN and BIGINT"),
+        ("c1 = 1", vec![t(T::Bool)], "comparison Eq between BOOLEAN and INT"),
         (
             "c1 IN (1, 0)",
             vec![t(T::Bool)],
-            "comparison Eq between BOOLEAN and BIGINT",
+            "comparison Eq between BOOLEAN and INT",
         ),
         ("c1 = TRUE", vec![t(T::I64)], "comparison Eq between BIGINT and BOOLEAN"),
         (
@@ -663,7 +716,7 @@ fn each_refused_form_names_its_rule() {
         (
             "GREATEST(c1, 1)",
             vec![t(T::Bool)],
-            "is BIGINT; CAST it to use it as BOOLEAN",
+            "is INT; CAST it to use it as BOOLEAN",
         ),
         ("ABS(c1)", vec![t(T::Bool)], "a numeric function takes a number"),
         ("LEFT('abc', c1)", vec![t(T::Bool)], "must be an integer expression"),
@@ -706,7 +759,7 @@ fn each_refused_form_names_its_rule() {
         ("-c1", vec![t(T::String)], "column \"c1\" is a string"),
         ("ABS(c1)", vec![t(T::String)], "column \"c1\" is a string"),
         ("ROUND(c1, 2)", vec![t(T::String)], "column \"c1\" is a string"),
-        ("GREATEST(c1, 'x')", vec![t(T::String)], "column \"c1\" is a string"),
+        ("GREATEST(c1, 1)", vec![t(T::String)], "expected a string value here"),
         (
             "SUBSTR(c1, c1)",
             vec![t(T::String)],

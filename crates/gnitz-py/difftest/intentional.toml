@@ -44,6 +44,35 @@ witness.setup = [
 witness.query = "SELECT AVG(a) AS x, AVG(d) AS y, SUM(d) / COUNT(*) AS z FROM w"
 witness.expect_gnitz = "[[1.6666666666666667, 1.6666666666666667, 1.6666666666666667]]"
 
+[[divergence]]
+id = "unique-checked-per-statement"
+status = "intentional"
+approved_on = "2026-11-27"
+construct = "a write whose rows collide on a UNIQUE column partway through the statement but not in its result, such as an UPDATE swapping two values"
+gnitz = "accepted: a UNIQUE column is checked against the statement's result, as the SQL standard checks it (tables.md)"
+postgres = "error: duplicate key value violates unique constraint; Postgres checks a non-deferrable UNIQUE row by row, a DEFERRABLE one at the statement's end"
+witness.setup = [
+    "CREATE TABLE w (id BIGINT PRIMARY KEY, seat BIGINT UNIQUE)",
+    "INSERT INTO w VALUES (1, 10), (2, 20)",
+]
+witness.write = "UPDATE w SET seat = CASE WHEN id = 1 THEN 20 ELSE 10 END"
+witness.query = "SELECT id, seat FROM w"
+witness.expect_gnitz = "[[1, 20], [2, 10]]"
+
+[[divergence]]
+id = "connective-raises-only-undecided"
+status = "intentional"
+approved_on = "2026-11-27"
+construct = "AND or OR with an operand that has no value (a division by zero, an integer result outside its type) on a row where the other operand decides it"
+gnitz = "no error: an AND already false or an OR already true raises nothing, whichever operand decides it (functions.md)"
+postgres = "error when the operand with no value is evaluated first: Postgres evaluates left to right, an order it documents as unspecified"
+witness.setup = [
+    "CREATE TABLE w (id BIGINT PRIMARY KEY, i INT)",
+    "INSERT INTO w VALUES (1, 2147483647)",
+]
+witness.query = "SELECT id FROM w WHERE (i + 1 = 0) OR (id = 1)"
+witness.expect_gnitz = "[[1]]"
+
 # Refusals the documentation states. A refusal matching none of these is
 # listed in the run's report as undocumented: a documentation finding.
 
@@ -54,6 +83,10 @@ documented_in = "concepts/keys.md: joins, GROUP BY, SELECT DISTINCT and window p
 [[refusal]]
 pattern = "NOT IN \\(SELECT …\\) requires the outer operand and the subquery column to be NOT NULL"
 documented_in = "sql/limitations.md: NOT IN over nullable columns"
+
+[[refusal]]
+pattern = "an ANY/ALL subquery's column must be NOT NULL"
+documented_in = "sql/limitations.md: ANY/ALL over a nullable column"
 
 [[refusal]]
 pattern = "window PARTITION BY: the key must be provably NOT NULL"

@@ -789,8 +789,12 @@ fn an_item_is_declared_by_whether_it_is_copied_or_computed() {
         ("SELECT id, k, CAST(k AS SMALLINT) FROM d", "_expr2", I16, true),
         ("SELECT DISTINCT CAST(k AS SMALLINT) AS c FROM d", "c", I16, true),
         ("SELECT id, CAST(k AS FLOAT) AS x FROM d", "x", F64, true),
-        ("SELECT id, w + 1 AS x FROM d", "x", I64, false),
-        ("SELECT id, w / 0 AS x FROM d", "x", I64, true),
+        // Arithmetic over an INT and an integer literal is an INT, which a sum
+        // can leave; over a BIGINT it is a BIGINT, which this one cannot.
+        ("SELECT id, w + 1 AS x FROM d", "x", I32, true),
+        ("SELECT id, CAST(w AS BIGINT) + 1 AS x FROM d", "x", I64, false),
+        ("SELECT id, w / 2 AS x FROM d", "x", I32, false),
+        ("SELECT id, w / 0 AS x FROM d", "x", I32, true),
         // A test is a BOOLEAN, stored as one.
         ("SELECT id, w > 1 AS x FROM d", "x", TypeCode::Bool, false),
         ("SELECT id, w > 1 AND k IS NULL AS x FROM d", "x", TypeCode::Bool, false),

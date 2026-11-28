@@ -18,10 +18,15 @@ INSERT INTO t VALUES (1, 2.5, 7, ' Hello ', '2026-11-26', '2026-11-26 10:30:00')
 | Null tests | `IS NULL`, `IS NOT NULL` |
 | Text | `\|\|` (concatenation), `LIKE`, `ILIKE` |
 
-Integer division truncates. A quotient with a `DECIMAL` operand is a `DOUBLE`:
-`1 / 3.0` is 0.3333333333333333. Arithmetic between a `DECIMAL` and a float is
-float arithmetic. `DATE + n` adds `n` days, and subtracting two dates gives
-days; subtracting a timestamp or a date from a timestamp gives microseconds.
+Arithmetic on two integers has the smallest integer type that holds both
+operands' ranges, as in PostgreSQL: `SMALLINT + INT` is an `INT`, and an
+integer literal is an `INT` where it fits one, so `int_col + 1` is an `INT` too.
+A result outside that type is an error (below); `CAST` an operand to `BIGINT`
+to compute wider. Integer division truncates. A quotient with a `DECIMAL`
+operand is a `DOUBLE`: `1 / 3.0` is 0.3333333333333333. Arithmetic between a
+`DECIMAL` and a float is float arithmetic. `DATE + n` adds `n` days, and
+subtracting two dates gives days; subtracting a timestamp or a date from a
+timestamp gives microseconds.
 
 ```sql
 SELECT n / 2, n % 3, d + 1, ts - d, s || '!', s ILIKE '%ell%' FROM t;
@@ -34,8 +39,10 @@ is refused, and so is an `INSERT` or `UPDATE`, which then writes nothing. In a
 view the expression is `NULL` instead: a view is updated after the write that
 changed it has been acknowledged, so no statement is left to refuse.
 
-Only what a query evaluates counts: a `CASE` branch not taken, or an `AND`
-already false, raises nothing.
+Only what a query evaluates counts: a `CASE` branch not taken raises nothing,
+and neither does an `AND` that another operand makes false or an `OR` that
+another makes true, whichever side that operand is on. PostgreSQL evaluates
+the operands left to right, so it raises when the failing one comes first.
 
 ```sql,refused
 SELECT n / 0 FROM t;

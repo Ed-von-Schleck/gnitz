@@ -144,8 +144,10 @@ class SQLiteRef(Reference):
         if self.conn is not None:
             self.conn.close()
         self.conn = sqlite3.connect(":memory:", isolation_level=None)
-        # Postgres's LIKE is case-sensitive; SQLite's is not unless told.
+        # Postgres's LIKE is case-sensitive; SQLite's is not unless told, and it
+        # enforces a foreign key only when told.
         self.conn.execute("PRAGMA case_sensitive_like = ON")
+        self.conn.execute("PRAGMA foreign_keys = ON")
 
 
 # ── the Postgres server a session runs ───────────────────────────────────────

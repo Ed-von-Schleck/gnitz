@@ -744,8 +744,8 @@ fn bind_scalar_call<R: Clone>(
             let b = bind_structural(args[1], leaf)?;
             Ok(BExpr::bin(a, op, b))
         }
-        // NULL skipping is the MAX2/MIN2 opcode's, so no argument needs a
-        // null-test rewrite and a computed argument is as good as a column.
+        // Lowering skips a NULL argument, so no argument needs a null-test
+        // rewrite and a computed argument is as good as a column.
         Call::MinMax(is_max) => Ok(BExpr::MinMaxN { is_max, args: bind_all(&args, leaf)? }),
         Call::Str(sf) => bind_str_call(sf, &args, leaf),
         Call::If => {

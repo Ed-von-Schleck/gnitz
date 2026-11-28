@@ -141,35 +141,6 @@ impl TypeCode {
         matches!(self, TypeCode::F32 | TypeCode::F64)
     }
 
-    /// The type of the register image the engine materializes for a computed
-    /// value of this source type: any float lands as `F64` (an `F32`
-    /// column widens on load), `U64` stays unsigned so a downstream compare
-    /// re-seeds the unsigned variant, and every other integer normalizes to
-    /// `I64`. A register sink stores that image whole, so a computed column typed
-    /// any narrower would ship the low half of an `f64` or wrap a negative value
-    /// into an unsigned slot.
-    ///
-    /// `STRING` maps to itself — the VM has a string register class beside the
-    /// scalar one — which is what makes the rule total enough for expression
-    /// typing to read it unconditionally; `BLOB` has a register of neither class
-    /// and falls in with the rest.
-    ///
-    /// A temporal, decimal or boolean type also maps to itself: the register
-    /// holds the 8-byte integer while the declared column keeps its type.
-    #[inline]
-    pub const fn register_image(self) -> TypeCode {
-        match self {
-            TypeCode::F32 | TypeCode::F64 => TypeCode::F64,
-            TypeCode::U64
-            | TypeCode::String
-            | TypeCode::Date
-            | TypeCode::Timestamp
-            | TypeCode::Decimal
-            | TypeCode::Bool => self,
-            _ => TypeCode::I64,
-        }
-    }
-
     /// The 16-byte integer-ish types (U128, UUID, I128), which have no i64 slot in
     /// the expression VM.
     #[inline(always)]
@@ -393,12 +364,6 @@ impl ColType {
             tc,
             scale: if matches!(tc, TypeCode::Decimal) { self.scale } else { 0 },
         }
-    }
-
-    /// [`TypeCode::register_image`] through [`Self::with_code`]: a computed
-    /// DECIMAL is still the same DECIMAL.
-    pub fn register_image(self) -> Self {
-        self.with_code(self.tc.register_image())
     }
 }
 

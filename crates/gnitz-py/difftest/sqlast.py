@@ -11,16 +11,55 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-INT, TEXT, DOUBLE, BOOL, DECIMAL, DATE = "int", "text", "double", "bool", "decimal", "date"
-TYPES = (INT, TEXT, DOUBLE, BOOL, DECIMAL, DATE)
+# INT is a BIGINT; I32 and I16 are INT and SMALLINT. DECIMAL is DECIMAL(12, 2)
+# and DEC3 DECIMAL(6, 3).
+INT, I32, I16 = "int", "int32", "int16"
+TEXT, DOUBLE, BOOL, DECIMAL, DEC3, DATE, TIMESTAMP = "text", "double", "bool", "decimal", "dec3", "date", "timestamp"
+TYPES = (INT, I32, I16, TEXT, DOUBLE, BOOL, DECIMAL, DEC3, DATE, TIMESTAMP)
 
+INTEGRAL = frozenset({INT, I32, I16})
+# A narrow integer type's least and greatest values, past which its arithmetic
+# overflows.
+NARROW_RANGE = {I32: (-2**31, 2**31 - 1), I16: (-2**15, 2**15 - 1)}
+NARROW = frozenset(NARROW_RANGE)
+DECIMALS = frozenset({DECIMAL, DEC3})
+EXACT = INTEGRAL | DECIMALS
+TEMPORAL = frozenset({DATE, TIMESTAMP})
 # Types a join, GROUP BY, DISTINCT, set operation or window partition takes as
 # a key: every type but the floats (keys.md).
-KEYABLE = frozenset({INT, TEXT, BOOL, DECIMAL, DATE})
+KEYABLE = frozenset(TYPES) - {DOUBLE}
 # Types a primary-key, UNIQUE or indexed column may have, of those generated.
-STORED_KEY = frozenset({INT, DATE})
-INDEXABLE = frozenset({INT, DECIMAL, DATE})
-NUMERIC = frozenset({INT, DOUBLE, DECIMAL})
+STORED_KEY = INTEGRAL | TEMPORAL
+INDEXABLE = EXACT | TEMPORAL
+NUMERIC = EXACT | {DOUBLE}
+# The width order of the exact types: an operation over two of them is typed
+# at the later, as PostgreSQL and gnitz type it.
+_EXACT_ORDER = (I16, I32, INT, DECIMAL, DEC3)
+
+
+def narrows_int(a: str, b: str) -> bool:
+    """Whether an integer of type `a` brought to the integer type `b` can leave it."""
+    return a in INTEGRAL and b in INTEGRAL and _EXACT_ORDER.index(a) > _EXACT_ORDER.index(b)
+
+
+def family(t: str) -> frozenset[str]:
+    """The types `t` compares, joins and meets in a set operation with."""
+    if t in EXACT:
+        return EXACT
+    if t in TEMPORAL:
+        return TEMPORAL
+    return frozenset({t})
+
+
+def join_type(a: str, b: str) -> str:
+    """The type two operands of one family meet at."""
+    if a == b:
+        return a
+    if a in EXACT and b in EXACT:
+        return max(a, b, key=_EXACT_ORDER.index)
+    if a in TEMPORAL and b in TEMPORAL:
+        return TIMESTAMP
+    raise AssertionError((a, b))
 
 
 class Abstain(Exception):
@@ -45,6 +84,9 @@ class Relation:
     sources: frozenset[str] = frozenset()
     opts: dict = field(default_factory=dict)   # gnitz's WITH options, and CLUSTER BY
     query: Any = None               # a view's body
+    unique: tuple[str, ...] = ()    # a table's UNIQUE columns
+    # A table's foreign keys: (column, referenced table, its key column).
+    refs: tuple[tuple[str, str, str], ...] = ()
 
     def col(self, name: str) -> Column:
         return next(c for c in self.columns if c.name == name)
@@ -67,6 +109,9 @@ class Relation:
 class Expr:
     type: str
     nullable: bool
+    # Whether the node's narrow integer result can leave its type: no value,
+    # which a gnitz view reads as NULL and a plain query raises on.
+    overflows = False
 
     def children(self) -> tuple["Expr", ...]:
         return ()
@@ -78,11 +123,12 @@ class Expr:
 
 
 class Strict(Expr):
-    """A node that is NULL exactly when one of its operands is."""
+    """A node that is NULL exactly when one of its operands is, or its result
+    overflows."""
 
     @property
     def nullable(self) -> bool:
-        return any(c.nullable for c in self.children())
+        return self.overflows or any(c.nullable for c in self.children())
 
 
 @dataclass(frozen=True)
@@ -111,8 +157,15 @@ class Arith(Strict):
     type: str
 
     @property
+    def overflows(self) -> bool:
+        # A sum, difference or product can, and a quotient by -1.
+        if self.type not in NARROW:
+            return False
+        return self.op in "+-*" or (self.op == "/" and (not isinstance(self.b, Lit) or self.b.value == -1))
+
+    @property
     def nullable(self) -> bool:
-        # A zero divisor gives NULL in gnitz.
+        # A zero divisor gives NULL in a gnitz view.
         return super().nullable or self.op in "/%"
 
     def children(self):
@@ -126,6 +179,11 @@ class Neg(Strict):
     @property
     def type(self):
         return self.a.type
+
+    @property
+    def overflows(self):
+        # The least value of a narrow integer negates out of its type.
+        return self.type in NARROW
 
     def children(self):
         return (self.a,)
@@ -210,6 +268,7 @@ class Like(Strict):
     a: Expr
     pattern: str
     negated: bool
+    ci: bool = False                # ILIKE
     type: str = BOOL
 
     def children(self):
@@ -219,19 +278,48 @@ class Like(Strict):
 @dataclass(frozen=True)
 class Func(Strict):
     """A scalar function whose NULL behaviour is "NULL in, NULL out", except
-    COALESCE, which is NULL only when every argument is."""
-    name: str                       # ABS UPPER LOWER LENGTH SUBSTR COALESCE ROUND
+    COALESCE, GREATEST and LEAST, which are NULL only when every argument is,
+    CONCAT, which skips a NULL, and NULLIF, which makes one."""
+    name: str
     args: tuple[Expr, ...]
     type: str
 
     @property
     def nullable(self):
-        if self.name == "COALESCE":
+        if self.name in ("COALESCE", "GREATEST", "LEAST"):
             return all(a.nullable for a in self.args)
+        if self.name == "CONCAT":
+            return False
+        if self.name == "NULLIF":
+            return True
         return super().nullable
+
+    @property
+    def overflows(self):
+        return self.name == "ABS" and self.type in NARROW
 
     def children(self):
         return self.args
+
+
+@dataclass(frozen=True)
+class Extract(Strict):
+    field: str                      # YEAR MONTH DAY HOUR MINUTE DOW DOY QUARTER
+    a: Expr
+    type: str = INT
+
+    def children(self):
+        return (self.a,)
+
+
+@dataclass(frozen=True)
+class DateTrunc(Strict):
+    unit: str                       # year month day hour
+    a: Expr
+    type: str = TIMESTAMP
+
+    def children(self):
+        return (self.a,)
 
 
 @dataclass(frozen=True)
@@ -258,15 +346,27 @@ class Cast(Strict):
     type: str
 
     @property
+    def overflows(self):
+        return narrows_int(self.a.type, self.type)
+
+    @property
     def nullable(self):
-        # A value that does not fit the target type casts to NULL in gnitz.
-        return super().nullable or (self.a.type == DOUBLE and self.type == INT)
+        # A value that does not fit the target type casts to NULL in a gnitz view.
+        return super().nullable or (self.type in INTEGRAL and self.a.type not in INTEGRAL)
 
     def children(self):
         return (self.a,)
 
 
 RANKS = frozenset({"ROW_NUMBER", "RANK", "DENSE_RANK"})
+
+
+@dataclass(frozen=True)
+class Order:
+    """One ORDER BY item: `nulls` is "FIRST", "LAST" or None for the default."""
+    expr: Expr
+    desc: bool
+    nulls: str | None = None
 
 
 @dataclass(frozen=True)
@@ -278,7 +378,7 @@ class Agg(Expr):
     distinct: bool = False
     window: bool = False
     partition: tuple[Expr, ...] = ()
-    order: tuple[tuple[Expr, bool], ...] = ()   # (expr, descending)
+    order: tuple["Order", ...] = ()
 
     @property
     def type(self):
@@ -286,6 +386,9 @@ class Agg(Expr):
             return INT
         if self.fn == "AVG":
             return DOUBLE
+        if self.fn == "SUM" and self.arg.type in INTEGRAL:
+            # A sum of integers is a BIGINT, whatever their width.
+            return INT
         return self.arg.type
 
     @property
@@ -294,7 +397,7 @@ class Agg(Expr):
 
     def children(self):
         arg = (self.arg,) if self.arg is not None else ()
-        return (*self.partition, *(e for e, _ in self.order), *arg)
+        return (*self.partition, *(o.expr for o in self.order), *arg)
 
 
 @dataclass(frozen=True)
@@ -391,7 +494,7 @@ class Select:
     having: Expr | None = None
     distinct: bool = False
     qualify: Expr | None = None
-    order: tuple[tuple[Expr, bool], ...] = ()
+    order: tuple[Order, ...] = ()
     limit: int | None = None
     offset: int | None = None
 
@@ -404,6 +507,13 @@ class SetOp:
     right: Select
 
 
+def can_raise(e: Expr) -> bool:
+    """Whether evaluating `e` outside a view can be an error: a division by
+    what may be zero, or a narrow integer result outside its type."""
+    return any(n.overflows or (isinstance(n, Arith) and n.op in "/%" and not (
+        isinstance(n.b, Lit) and n.b.value not in (0, None))) for n in e.walk())
+
+
 def is_constant(e: Expr) -> bool:
     """No column and no subquery in it: the same value for every row."""
     return not any(isinstance(n, (Col, Exists, InSub, Quant, Scalar)) for n in e.walk())
@@ -412,7 +522,7 @@ def is_constant(e: Expr) -> bool:
 def output_columns(q) -> list[Column]:
     if isinstance(q, SetOp):
         left, right = output_columns(q.left), output_columns(q.right)
-        return [Column(a.name, a.type, a.nullable or b.nullable) for a, b in zip(left, right)]
+        return [Column(a.name, join_type(a.type, b.type), a.nullable or b.nullable) for a, b in zip(left, right)]
     return [Column(alias, e.type, e.nullable) for e, alias in q.items]
 
 

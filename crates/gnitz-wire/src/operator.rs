@@ -6,7 +6,7 @@
 //! `CIRCUIT_VERSION`, which moves `WIRE_VERSION` through `SYS_SCHEMA_DIGEST`.
 
 use crate::codec::{Reader, Wire, Writer};
-use crate::{MAX_COLUMNS, ScalarKind, TypeCode};
+use crate::{MAX_COLUMNS, TypeCode};
 
 wire_enum! {
     /// Aggregate function discriminant. The values are durable catalog state and
@@ -74,8 +74,9 @@ impl AggFunc {
     /// or `None` when that type does not admit it — the one rule both the
     /// planner's declared schema and the engine's emitted batch read.
     ///
-    /// A sum is typed as its 8-byte register image, so SUM over U64 is U64: the
-    /// wrapping i64 accumulator's bits are the true sum mod 2^64.
+    /// A sum is typed at 8 bytes: a float's is an F64, a DECIMAL's its own
+    /// type, a U64's a U64 — the wrapping i64 accumulator's bits are the true
+    /// sum mod 2^64 — and every other integer's an I64.
     pub const fn output_type(self, src_tc: TypeCode) -> Option<TypeCode> {
         match self {
             AggFunc::Count | AggFunc::CountNonNull => Some(TypeCode::I64),
@@ -83,16 +84,25 @@ impl AggFunc {
             AggFunc::FiniteSum if src_tc.is_float() => Some(TypeCode::F64),
             AggFunc::CountPosInf | AggFunc::CountNegInf | AggFunc::FiniteSum => None,
             // Adding two calendar values, or two truth values, is meaningless.
-            AggFunc::Sum => {
-                if ScalarKind::from_type_code(src_tc).is_some()
-                    && !src_tc.is_temporal()
-                    && !matches!(src_tc, TypeCode::Bool)
-                {
-                    Some(src_tc.register_image())
-                } else {
-                    None
-                }
-            }
+            AggFunc::Sum => match src_tc {
+                TypeCode::F32 | TypeCode::F64 => Some(TypeCode::F64),
+                TypeCode::U64 | TypeCode::Decimal => Some(src_tc),
+                TypeCode::I8
+                | TypeCode::U8
+                | TypeCode::I16
+                | TypeCode::U16
+                | TypeCode::I32
+                | TypeCode::U32
+                | TypeCode::I64 => Some(TypeCode::I64),
+                TypeCode::Bool
+                | TypeCode::Date
+                | TypeCode::Timestamp
+                | TypeCode::U128
+                | TypeCode::UUID
+                | TypeCode::I128
+                | TypeCode::String
+                | TypeCode::Blob => None,
+            },
             // An exact sum over a column stored as a 64-bit integer, or over
             // its own I128 output; narrowed, the column's own type.
             AggFunc::WideSum if matches!(src_tc, TypeCode::I128) => Some(TypeCode::I128),

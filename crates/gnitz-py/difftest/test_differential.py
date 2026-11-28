@@ -193,6 +193,17 @@ class Differential(RuleBasedStateMachine):
             self.finding(GnitzFinding, f"{what}: {got[0]} in gnitz, {want[0]} in the reference\n"
                                        f"  gnitz: {_outcome(got)}\n  reference: {_outcome(want)}")
 
+    def constrained_by(self, t: Relation) -> set[str]:
+        """The tables a write to `t` reads to check its constraints: those its
+        foreign keys name, and those whose foreign keys name it."""
+        out = {target for _, target, _ in t.refs}
+        out |= {r.name for r in self.of_kind("table") if any(target == t.name for _, target, _ in r.refs)}
+        return out
+
+    def unconstrained(self) -> list[Relation]:
+        """The tables no UNIQUE column or foreign key can make a write to fail."""
+        return [t for t in self.of_kind("table") if not t.unique and not self.constrained_by(t)]
+
     def write(self, w: Write):
         t = w.table
         if w.push and w.kind == "delete":
@@ -203,7 +214,8 @@ class Differential(RuleBasedStateMachine):
             sql, run = self.gd.write(w), self.gnitz.execute
         step = self.begin(sql)
         got = run_script(run, sql)
-        self.judge("write", got, self.on_refs(step, lambda d: d.write(w), {t.name}, {t.name}))
+        reads = {t.name} | self.constrained_by(t)
+        self.judge("write", got, self.on_refs(step, lambda d: d.write(w), reads, {t.name}))
 
     def compare(self, sql: str, render, reads: set[str], ordered: bool, what: str, refusable=False) -> bool:
         """Read `sql` in gnitz and `render` in the references and hold one to
@@ -294,7 +306,7 @@ class Differential(RuleBasedStateMachine):
     @guarded
     def create_table(self, data):
         stream = not self.of_kind("stream") and data.draw(st.integers(0, 3)) == 0
-        rel = G.table_schema(data.draw, self.fresh("s" if stream else "t"), stream)
+        rel = G.table_schema(data.draw, self.fresh("s" if stream else "t"), stream, self.of_kind("table"))
         step = self.admitted(self.gd.create_table(rel))
         if step is None:
             return
@@ -404,17 +416,18 @@ class Differential(RuleBasedStateMachine):
             scope = [(None, c) for c in t.columns]
             self.write(Write("delete", t, where=g.pred(scope, 1) if data.draw(st.integers(0, 5)) else None))
 
-    @precondition(lambda self: self.of_kind("table"))
+    @precondition(lambda self: self.unconstrained())
     @rule(data=st.data(), commit=st.booleans())
     @guarded
     def transaction(self, data, commit):
         """BEGIN, one to three writes that cannot fail, then COMMIT or ROLLBACK.
-        Inserted keys are ones a reference does not hold, so the writes are
-        valid whatever gnitz holds; a failure anywhere is then gnitz's or the
-        harness's, and is compared like any write's."""
+        Inserted keys are ones a reference does not hold, and no table written
+        has a constraint, so the writes are valid whatever gnitz holds; a
+        failure anywhere is then gnitz's or the harness's, and is compared like
+        any write's."""
         writes = []
         for _ in range(data.draw(st.integers(1, 3))):
-            t = data.draw(st.sampled_from(self.of_kind("table")))
+            t = data.draw(st.sampled_from(self.unconstrained()))
             kind = data.draw(st.sampled_from(("insert", "update", "delete")))
             g = G.Gen(data.draw, [])
             scope = [(None, c) for c in t.columns]
@@ -493,6 +506,8 @@ def test_witnesses(difftest):
             g.connect(schema=f"w{i}")
             for s in w.setup:
                 g.execute(s)
+            if w.write is not None:
+                g.execute(w.write)
             if w.expect_gnitz_error is not None:
                 got = run_script(g.execute, w.query)
                 if got[0] != "err" or w.expect_gnitz_error not in got[1]:
@@ -506,6 +521,9 @@ def test_witnesses(difftest):
                 pg.reset()
                 for s in w.setup:
                     pg.rows(s)
+                if w.write is not None:
+                    # Postgres may refuse it: that is the divergence.
+                    run_script(pg.rows, w.write)
                 pg_got = run_script(pg.rows, w.query)
                 if pg_got[0] == "ok":
                     pg_got = ("ok", Counter(pg_got[1]))

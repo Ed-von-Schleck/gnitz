@@ -1084,7 +1084,7 @@ fn a_grouped_guard_refuses_a_read_as_it_does_a_view() {
         // A number is no condition, and nor is an aggregate that is not a BOOLEAN.
         (
             "SELECT g FROM t GROUP BY g HAVING 1",
-            "this operand is BIGINT; a condition must be BOOLEAN",
+            "this operand is INT; a condition must be BOOLEAN",
         ),
         (
             "SELECT g FROM t GROUP BY g HAVING SUM(g)",

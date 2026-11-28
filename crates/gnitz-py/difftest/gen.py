@@ -6,9 +6,12 @@ recorded, not failed (report.py).
 
 Values come from small domains on purpose: keys collide, groups repeat, joins
 match, and a retraction hits a row that is there. Doubles are multiples of 1/4
-of small magnitude and integers stay small, so every sum, product and average
-is exact or rounds identically in every engine, whatever order rows are added
-in; no aggregate can overflow.
+of small magnitude, so every sum, product and average is exact or rounds
+identically in every engine, whatever order rows are added in. A narrow
+integer column sometimes holds its type's least or greatest value, so its
+arithmetic overflows the type; a BIGINT, a DECIMAL and an aggregate never overflow, which
+is what each product's bounded operand (a literal, or a column or literal at
+depth 0) keeps them from.
 """
 
 from __future__ import annotations
@@ -19,24 +22,36 @@ from decimal import Decimal
 from hypothesis import strategies as st
 
 from sqlast import (
-    BOOL, DATE, DECIMAL, DOUBLE, INT, KEYABLE, NUMERIC, RANKS, STORED_KEY, TEXT, TYPES, Agg,
-    Arith, Between, Case, Cast, Cmp, Col, Column, Concat, Derived, Exists, Func, InList, InSub,
-    IsNull, Join, Like, Lit, Logic, Neg, Not, Quant, Rel, Relation, Scalar, Select, SetOp,
-    is_constant,
+    BOOL, DATE, DEC3, DECIMAL, DECIMALS, DOUBLE, EXACT, I16, I32, INT, INTEGRAL, KEYABLE, NARROW,
+    NARROW_RANGE, NUMERIC, RANKS, STORED_KEY, TEMPORAL, TEXT, TIMESTAMP, TYPES, Agg, Arith, Between, Case, Cast,
+    Cmp, Col, Column, Concat, DateTrunc, Derived, Exists, Extract, Func, InList, InSub, IsNull,
+    Join, Like, Lit, Logic, Neg, Not, Order, Quant, Rel, Relation, Scalar, Select, SetOp,
+    family, is_constant, join_type, narrows_int,
 )
 
-TEXTS = ("", "a", "b", "A", "B", "_", "ab", "a_b", "é", "ba")
+TEXTS = ("", "a", "b", "A", "B", "_", "ab", "a_b", "é", "ba", " a", "b ", "a,b")
 LIKE_PATTERNS = ("a%", "%b", "_", "%", "a_b", "%_%", "B%", "")
 DATE0 = datetime.date(2026, 1, 1)
-PAYLOAD_TYPES = (INT, INT, TEXT, DOUBLE, BOOL, DECIMAL, DATE)
-ORDERED = frozenset({INT, DOUBLE, DECIMAL, DATE, TEXT})   # types with a range order
+TS0 = datetime.datetime(2026, 1, 1)
+PAYLOAD_TYPES = (INT, INT, I32, I16, TEXT, DOUBLE, BOOL, DECIMAL, DEC3, DATE, TIMESTAMP)
+ORDERED = frozenset(TYPES) - {BOOL}                    # types with a range order
+# EXTRACT fields: PostgreSQL takes no time-of-day field from a DATE.
+DATE_FIELDS = ("YEAR", "MONTH", "DAY", "DOW", "DOY", "QUARTER")
+TS_FIELDS = DATE_FIELDS + ("HOUR", "MINUTE")
+TRUNC_UNITS = ("year", "month", "day", "hour")
 
 
-def value(draw, t: str, key: bool = False):
-    if t == INT:
+def value(draw, t: str, key: bool = False, edges: bool = True):
+    """A value of type `t`; with `edges` a narrow integer sometimes its type's
+    least or greatest value."""
+    if t in INTEGRAL:
         if key:
-            return draw(st.integers(0, 7))
-        return draw(st.one_of(st.integers(-5, 5), st.sampled_from((-1000, 1000))))
+            return draw(st.integers(-3, 7))
+        if t in NARROW and edges and draw(st.integers(0, 3)) == 0:
+            lo, hi = NARROW_RANGE[t]
+            return draw(st.sampled_from((lo, lo + 1, hi - 1, hi)))
+        return draw(st.one_of(st.integers(-5, 5), st.sampled_from((-1000, 1000))) if t == INT
+                    else st.integers(-5, 5))
     if t == TEXT:
         return draw(st.sampled_from(TEXTS))
     if t == DOUBLE:
@@ -45,8 +60,13 @@ def value(draw, t: str, key: bool = False):
         return draw(st.booleans())
     if t == DECIMAL:
         return Decimal(draw(st.integers(-999, 999))).scaleb(-2)
+    if t == DEC3:
+        return Decimal(draw(st.integers(-9999, 9999))).scaleb(-3)
     if t == DATE:
         return DATE0 + datetime.timedelta(days=draw(st.integers(0, 9)))
+    if t == TIMESTAMP:
+        return TS0 + datetime.timedelta(days=draw(st.integers(0, 9)), hours=draw(st.sampled_from((0, 1, 13, 23))),
+                                        minutes=draw(st.sampled_from((0, 30))))
     raise AssertionError(t)
 
 
@@ -81,7 +101,9 @@ class Gen:
         return self.draw(st.integers(0, k - 1)) == 0
 
     def lit(self, t: str) -> Lit:
-        return Lit(value(self.draw, t), t)
+        # No edge value: Postgres folds a constant subexpression when it plans
+        # a query, raising on an overflow in it even where no row reaches it.
+        return Lit(value(self.draw, t, edges=False), t)
 
     def cols(self, scope, types=None, notnull=False):
         return [(q, c) for q, c in scope
@@ -114,53 +136,123 @@ class Gen:
             return self.lit(t)
         return self.compound(scope, t, depth - 1)
 
+    def operand(self, scope, t: str):
+        """A column or a literal of type `t`: a product's bounded operand."""
+        return self.expr(scope, t, 0)
+
     def compound(self, scope, t: str, depth: int):
         if t == BOOL:
             return self.pred(scope, depth)
         e = lambda tt=t: self.expr(scope, tt, depth)   # noqa: E731
+        null = Lit(None, t)
         shapes = [lambda: Case(self.pred(scope, depth), e(), e()),
-                  lambda: Func("COALESCE", (e(), e()), t)]
+                  lambda: Case(self.pred(scope, depth), e(), null),
+                  lambda: Func("COALESCE", (e(), e()), t),
+                  lambda: Func("COALESCE", (null, e()), t),
+                  lambda: Func("NULLIF", (e(), e()), t)]
+        if t in ORDERED:
+            shapes.append(lambda: Func(self.choice(("GREATEST", "LEAST")), (e(), e()), t))
         if t in NUMERIC:
             shapes.append(lambda: Func("ABS", (e(),), t))
-        if t in (INT, DECIMAL):
+        if t in EXACT:
             shapes.append(lambda: Neg(e()))
-        if t == INT:
-            shapes += [
-                lambda: Arith(self.choice("+-*"), e(), e(), INT),
-                lambda: Arith(self.choice("+-*"), e(), e(), INT),
-                lambda: Arith("/", e(), Lit(self.choice((2, 3, -2, 5)), INT), INT),
-                lambda: Arith("%", e(), Lit(self.choice((2, 3, 5)), INT), INT),
-                lambda: Arith(self.choice("/%"), e(), e(), INT),
-                lambda: Func("LENGTH", (e(TEXT),), INT),
-                lambda: Cast(e(DOUBLE), INT),
-            ]
+        if t in INTEGRAL:
+            shapes += self.integral_shapes(scope, t, depth)
         elif t == DOUBLE:
+            # No DECIMAL operand: its hundredths are no binary fraction, and a
+            # float sum of them depends on the order rows are added in.
             shapes += [
                 lambda: Arith(self.choice("+-"), e(), e(), DOUBLE),
                 lambda: Arith("*", e(), Lit(self.choice((0.5, 2.0, -0.25, 3.0)), DOUBLE), DOUBLE),
-                lambda: Arith("*", self.expr(scope, DOUBLE, 0), self.expr(scope, DOUBLE, 0), DOUBLE),
-                lambda: Arith(self.choice("+-*"), self.expr(scope, INT, 0), self.expr(scope, DOUBLE, 0), DOUBLE),
+                lambda: Arith("*", self.operand(scope, DOUBLE), self.operand(scope, DOUBLE), DOUBLE),
+                lambda: Arith(self.choice("+-*"), self.operand(scope, INT), self.operand(scope, DOUBLE), DOUBLE),
                 lambda: Cast(e(INT), DOUBLE),
                 lambda: Arith("/", e(), Lit(self.choice((2.0, 4.0)), DOUBLE), DOUBLE),
+                lambda: Func(self.choice(("CEIL", "FLOOR", "SIGN")), (e(),), DOUBLE),
             ]
-        elif t == DECIMAL:
+        elif t in DECIMALS:
+            # DECIMAL(6, 3) meets nothing that leaves its 999.999 when stored.
+            partner = (lambda: self.operand(scope, DECIMAL)) if t == DEC3 else \
+                (lambda: self.operand(scope, self.choice(sorted(INTEGRAL))))
             shapes += [
-                lambda: Arith(self.choice("+-"), e(), e(), DECIMAL),
-                lambda: Arith("*", e(), Lit(self.choice((2, 3, -1)), INT), DECIMAL),
-                lambda: Func("ROUND", (e(),), DECIMAL),
+                lambda: Arith(self.choice("+-"), e(), e(), t),
+                lambda: Arith(self.choice("+-"), partner(), e(), t),
+                lambda: Arith("*", e(), Lit(self.choice((2, 3, -1)), INT), t),
+                lambda: Func("ROUND", (e(),), t),
+                lambda: Func("ROUND", (e(), Lit(1, INT)), t),
+                lambda: Func(self.choice(("CEIL", "FLOOR", "TRUNC")), (e(),), t),
+                lambda: Cast(e(DEC3 if t == DECIMAL else DECIMAL), t),
             ]
+            if t == DECIMAL:
+                shapes.append(lambda: Cast(self.operand(scope, INT), DECIMAL))
         elif t == TEXT:
             shapes += [
                 lambda: Concat(e(), e()),
                 lambda: Func("UPPER", (e(),), TEXT),
                 lambda: Func("LOWER", (e(),), TEXT),
                 lambda: Func("SUBSTR", (e(), Lit(1, INT), Lit(self.choice((1, 2)), INT)), TEXT),
+                lambda: Func(self.choice(("TRIM", "LTRIM", "RTRIM", "REVERSE")), (e(),), TEXT),
+                lambda: Func("REPLACE", (e(), Lit(self.choice(("a", " ")), TEXT), Lit(self.choice(("", "zz")), TEXT)), TEXT),
+                lambda: Func(self.choice(("LPAD", "RPAD")),
+                             (e(), Lit(self.choice((1, 3)), INT), Lit(self.choice(("*", "xy")), TEXT)), TEXT),
+                lambda: Func("SPLIT_PART", (e(), Lit(self.choice((",", "a", " ")), TEXT), Lit(self.choice((1, 2)), INT)), TEXT),
+                lambda: Func(self.choice(("LEFT", "RIGHT")), (e(), Lit(self.choice((1, 2)), INT)), TEXT),
+                lambda: Func("CONCAT", (e(), e(self.choice((TEXT, INT)))), TEXT),
+                lambda: Cast(e(self.choice((INT, I32, DECIMAL, DATE, TIMESTAMP, BOOL))), TEXT),
+            ]
+        elif t == DATE:
+            shapes += [
+                lambda: Arith(self.choice("+-"), e(), Lit(self.choice((1, 7, -3, 30)), I32), DATE),
+                lambda: Arith("+", e(), self.operand(scope, I16), DATE),
+                lambda: Cast(e(TIMESTAMP), DATE),
+            ]
+        elif t == TIMESTAMP:
+            shapes += [
+                lambda: DateTrunc(self.choice(TRUNC_UNITS), e()),
+                lambda: Cast(e(DATE), TIMESTAMP),
             ]
         return self.choice(shapes)()
+
+    def integral_shapes(self, scope, t: str, depth: int) -> list:
+        e = lambda tt=t: self.expr(scope, tt, depth)   # noqa: E731
+        small = lambda vals: Lit(self.choice(vals), t)  # noqa: E731
+        narrower = sorted(x for x in INTEGRAL if narrows_int(t, x))
+        wider = sorted(x for x in INTEGRAL if narrows_int(x, t))
+        shapes = [
+            lambda: Arith(self.choice("+-"), e(), e(), t),
+            lambda: Arith("*", e(), small((2, 3, -2, 5)), t),
+            lambda: Arith("*", e(), self.operand(scope, t), t),
+            lambda: Arith("/", e(), small((2, 3, -2, 5, -1)), t),
+            lambda: Arith("%", e(), small((2, 3, 5)), t),
+            lambda: Arith(self.choice("/%"), e(), e(), t),
+            lambda: Func("MOD", (e(), small((2, 3, 5))), t),
+            lambda: Cast(e(DOUBLE), t),
+            lambda: Cast(e(DECIMAL), t),
+        ]
+        if narrower:
+            shapes += [lambda: Arith(self.choice("+-"), self.expr(scope, self.choice(narrower), depth), e(), t),
+                       lambda: Cast(self.expr(scope, self.choice(narrower), depth), t)]
+        if wider:
+            shapes.append(lambda: Cast(self.expr(scope, self.choice(wider), depth), t))
+        if t == INT:
+            shapes += [
+                lambda: Func("LENGTH", (e(TEXT),), INT),
+                lambda: Func("STRPOS", (e(TEXT), Lit(self.choice(("a", "b")), TEXT)), INT),
+                lambda: Extract(self.choice(DATE_FIELDS), e(DATE)),
+                lambda: Extract(self.choice(TS_FIELDS), e(TIMESTAMP)),
+                lambda: Arith("-", e(DATE), e(DATE), INT),
+            ]
+        return shapes
 
     def comparable_type(self, scope) -> str:
         present = sorted({c.type for _, c in scope})
         return self.choice(present) if present else INT
+
+    def partner_type(self, scope, t: str) -> str:
+        """The type compared with an operand of type `t`: mostly `t`, now and
+        then another of its family the scope has a column of."""
+        others = sorted({c.type for _, c in scope} & family(t))
+        return self.choice(others) if others and self.chance(3) else t
 
     def pred(self, scope, depth: int = 1):
         kinds = ["cmp", "cmp", "cmp", "isnull", "between", "inlist"]
@@ -174,7 +266,7 @@ class Gen:
         if k == "cmp":
             t = self.comparable_type(scope)
             op = self.choice(("=", "<>") if t == BOOL else ("=", "<>", "<", "<=", ">", ">="))
-            return Cmp(op, self.expr(scope, t, 1), self.expr(scope, t, 0))
+            return Cmp(op, self.expr(scope, t, 1), self.expr(scope, self.partner_type(scope, t), 0))
         if k == "isnull":
             c = self.col(scope) or self.lit(INT)
             return IsNull(c, self.draw(st.booleans()))
@@ -186,7 +278,8 @@ class Gen:
             items = tuple(self.lit(t) for _ in range(self.draw(st.integers(1, 3))))
             return InList(self.expr(scope, t, 0), items, self.draw(st.booleans()))
         if k == "like":
-            return Like(self.col(scope, {TEXT}), self.choice(LIKE_PATTERNS), self.draw(st.booleans()))
+            return Like(self.col(scope, {TEXT}), self.choice(LIKE_PATTERNS), self.draw(st.booleans()),
+                        ci=self.chance(3))
         if k == "boolcol":
             return self.col(scope, {BOOL})
         if k == "not":
@@ -210,6 +303,11 @@ class Gen:
             out.append((e, f"c{i}"))
         return tuple(out)
 
+    def order(self, e, desc: bool | None = None) -> Order:
+        """`e` in an ORDER BY, its NULL placement written now and then."""
+        return Order(e, self.draw(st.booleans()) if desc is None else desc,
+                     self.choice((None, None, "FIRST", "LAST")))
+
     # ── sources ─────────────────────────────────────────────────────────────
 
     def rel_src(self, need_key=False) -> Rel:
@@ -225,10 +323,26 @@ class Gen:
             src = self.joined(src, c, self.choice(("INNER", "LEFT")))
         return src
 
+    def key_pair(self, ls, rs):
+        """An equality of a left and a right key: one type, or two exact
+        numbers of different types; an integer one now and then shifted."""
+        types = self.shared_types(ls, rs, KEYABLE)
+        lex, rex = self.cols(ls, EXACT), self.cols(rs, EXACT)
+        if lex and rex and (not types or self.chance(3)):
+            a, b = self.col(ls, EXACT), self.col(rs, EXACT)
+        elif types:
+            t = self.choice(types)
+            a, b = self.col(ls, {t}), self.col(rs, {t})
+        else:
+            return None
+        if a.type in INTEGRAL and self.chance(6):
+            a = Arith("+", a, Lit(1, I32), join_type(a.type, I32))
+        return Cmp("=", a, b)
+
     def joined(self, left, right, kind):
         ls, rs = left.scope(), right.scope()
         if kind.startswith("RANGE"):
-            types = self.shared_types(ls, rs, {INT, DECIMAL, DATE})
+            types = self.shared_types(ls, rs, INTEGRAL | DECIMALS | {DATE})
             if types:
                 t = self.choice(types)
                 on = Cmp(self.choice(("<", "<=", ">", ">=")), self.col(ls, {t}), self.col(rs, {t}))
@@ -236,14 +350,16 @@ class Gen:
             kind = "CROSS"
         if kind == "CROSS":
             return Join("CROSS", left, right, None)
-        types = self.shared_types(ls, rs, KEYABLE)
-        if not types:
+        on = self.key_pair(ls, rs)
+        if on is None:
             return Join("CROSS", left, right, None)
-        t = self.choice(types)
-        on = Cmp("=", self.col(ls, {t}), self.col(rs, {t}))
-        if self.chance(4):
-            t2 = self.choice(types)
-            on = Logic("AND", on, Cmp("=", self.col(ls, {t2}), self.col(rs, {t2})))
+        if self.chance(4) and (second := self.key_pair(ls, rs)) is not None:
+            on = Logic("AND", on, second)
+        # A condition on the side an outer join fills with NULLs, or on either
+        # side of an inner one, which narrows the rows that match.
+        residual = {"INNER": ls + rs, "LEFT": rs, "RIGHT": ls}.get(kind)
+        if residual is not None and self.chance(4):
+            on = Logic("AND", on, self.pred(residual, 0))
         return Join(kind, left, right, on)
 
     # ── query shapes ────────────────────────────────────────────────────────
@@ -270,6 +386,14 @@ class Gen:
         scope = src.scope()
         return Select(self.items(scope, 1, 5), src, self.maybe_where(scope))
 
+    def agg_arg(self, scope, types):
+        """An aggregate's argument: mostly a column, now and then an expression."""
+        if self.chance(3):
+            t = self.choice(sorted(types or TYPES))
+            if t != BOOL:
+                return self.expr(scope, t, 1)
+        return self.col(scope, types)
+
     def aggregate_over(self, src, allow_distinct=True):
         scope = src.scope()
         group = []
@@ -280,8 +404,8 @@ class Gen:
         if group and self.chance(4):
             # A group key that is an expression, written the same in the list.
             g = self.choice(group)
-            if g.type == INT:
-                group[group.index(g)] = Arith("%", g, Lit(3, INT), INT)
+            if g.type in INTEGRAL:
+                group[group.index(g)] = Arith("%", g, Lit(3, I32), join_type(g.type, I32))
         distinct_arg = None
         aggs = []
         for _ in range(self.draw(st.integers(1, 3))):
@@ -290,7 +414,7 @@ class Gen:
                 aggs.append(Agg("COUNT", None))
                 continue
             types = NUMERIC if fn in ("SUM", "AVG") else ORDERED if fn in ("MIN", "MAX") else None
-            arg = self.col(scope, types)
+            arg = self.agg_arg(scope, types)
             if arg is None:
                 aggs.append(Agg("COUNT", None))
                 continue
@@ -302,7 +426,7 @@ class Gen:
         having = None
         if self.chance(3):
             a = self.choice(aggs)
-            if a.type in (INT, DECIMAL):
+            if a.type in EXACT:
                 having = Cmp(self.choice((">", ">=", "<", "<>")), a, self.lit(a.type))
         return Select(items, src, self.maybe_where(scope), tuple(group), having)
 
@@ -331,7 +455,9 @@ class Gen:
             want.append(c.type)
         b = self.rel_src()
         sb = b.scope()
-        right_items = tuple(((self.col(sb, {t}) or self.lit(t)), f"c{i}") for i, t in enumerate(want))
+        # An exact column meets any exact one, at the finer type.
+        meets = lambda t: (EXACT if t in EXACT else {t}) if self.chance(3) else {t}
+        right_items = tuple((self.col(sb, meets(t)) or self.lit(t), f"c{i}") for i, t in enumerate(want))
         left = Select(tuple(left_items), a, self.maybe_where(sa))
         right = Select(right_items, b, self.maybe_where(sb))
         return SetOp(self.choice(("UNION", "INTERSECT", "EXCEPT")), self.draw(st.booleans()), left, right)
@@ -364,8 +490,9 @@ class Gen:
             op, q = self.choice(("=", "<>", "<", "<=", ">", ">=")), self.choice(("ANY", "ALL"))
             # `<> ALL` is NOT IN, which a nullable outer operand cannot take.
             outer_notnull = (op, q) == ("<>", "ALL")
-            types = sorted({c.type for _, c in self.cols(os_, {INT, DECIMAL, DATE}, outer_notnull)}
-                           & {c.type for _, c in self.cols(is_, {INT, DECIMAL, DATE}, True)})
+            quantifiable = EXACT | TEMPORAL
+            types = sorted({c.type for _, c in self.cols(os_, quantifiable, outer_notnull)}
+                           & {c.type for _, c in self.cols(is_, quantifiable, True)})
             if not types:
                 return self.q_project()
             t = self.choice(types)
@@ -393,7 +520,7 @@ class Gen:
         return Select(items, outer, self.maybe_where(os_))
 
     def q_derived(self):
-        inner = self.choice((self.q_project, self.q_aggregate, self.q_join))()
+        inner = self.choice((self.q_project, self.q_aggregate, self.q_join, self.q_setop))()
         d = Derived(inner, self.alias(), self.draw(st.booleans()))
         scope = d.scope()
         return Select(self.items(scope, 1, 3), d, self.maybe_where(scope))
@@ -411,7 +538,7 @@ class Gen:
         names a position in some engines, `(-1)` included): rows equal on it
         are equal rows, so a cut at any position keeps the same bag in every
         engine."""
-        return tuple((e, self.draw(st.booleans())) for e, _ in items if not is_constant(e))
+        return tuple(self.order(e) for e, _ in items if not is_constant(e))
 
     def q_topn(self, src=None, cut=True):
         """An ORDER BY with a LIMIT (with `cut` unset, perhaps none) and perhaps an OFFSET."""
@@ -437,10 +564,10 @@ class Gen:
             ordered = True
         order = ()
         if ordered:
-            order = ((self.col(scope, ORDERED) or key[0], self.draw(st.booleans())),)
+            order = (self.order(self.col(scope, ORDERED) or key[0]),)
             if fn == "ROW_NUMBER":
                 # Numbering among ties is arbitrary in SQL; the key makes it total.
-                order += tuple((k, False) for k in key)
+                order += tuple(Order(k, False) for k in key)
         arg = None
         if not ranked and not (fn == "COUNT" and self.chance(2)):
             arg = self.col(scope, NUMERIC if fn in ("SUM", "AVG") else ORDERED)
@@ -480,30 +607,44 @@ class Gen:
 
 # ── schemas ──────────────────────────────────────────────────────────────────
 
-def table_schema(draw, name: str, stream: bool) -> Relation:
+def table_schema(draw, name: str, stream: bool, tables: list[Relation]) -> Relation:
+    """A table or stream. A table sometimes has a UNIQUE column, and a foreign
+    key onto the single-column key of a table that exists."""
     compound = draw(st.integers(0, 3)) == 0
-    pk_cols = [Column("id", INT, False)]
+    pk_cols = [Column("id", draw(st.sampled_from((INT, INT, I32, I16))), False)]
     if compound:
         pk_cols = [Column("k1", INT, False), Column("k2", draw(st.sampled_from(sorted(STORED_KEY))), False)]
     payload = []
     for i in range(draw(st.integers(1, 4))):
         t = draw(st.sampled_from(PAYLOAD_TYPES))
         payload.append(Column(f"{t[0]}{i}", t, draw(st.integers(0, 2)) != 0))
-    opts = {}
+    opts, unique, refs = {}, (), ()
     if not stream:
         if compound and draw(st.booleans()):
             opts["cluster_by"] = ("k1",)
         else:
             opts["replicated"] = draw(st.integers(0, 3)) == 0
             opts["compress"] = draw(st.integers(0, 3)) == 0
+        keyed = [c.name for c in payload if c.type in STORED_KEY]
+        if keyed and draw(st.integers(0, 3)) == 0:
+            unique = (draw(st.sampled_from(keyed)),)
+        targets = [t for t in tables if t.kind == "table" and len(t.pk) == 1]
+        if targets and draw(st.integers(0, 3)) == 0:
+            target = draw(st.sampled_from(targets))
+            fk = Column("fk", target.col(target.pk[0]).type, draw(st.booleans()))
+            payload.append(fk)
+            refs = ((fk.name, target.name, target.pk[0]),)
     return Relation(name, "stream" if stream else "table", tuple(pk_cols + payload),
-                    pk=tuple(c.name for c in pk_cols), opts=opts)
+                    pk=tuple(c.name for c in pk_cols), opts=opts, unique=unique, refs=refs)
 
 
 def rows(draw, rel: Relation, n: int, distinct_keys: bool) -> tuple[tuple, ...]:
+    """`n` rows of `rel`, a foreign key drawn from the keys a target holds or
+    might."""
+    keyed = set(rel.pk) | {fk for fk, _, _ in rel.refs}
     out, seen = [], set()
     for _ in range(n):
-        row = tuple(cell(draw, c, key=c.name in rel.pk) for c in rel.columns)
+        row = tuple(cell(draw, c, key=c.name in keyed) for c in rel.columns)
         key = rel.key_of(row)
         if distinct_keys and key in seen:
             continue

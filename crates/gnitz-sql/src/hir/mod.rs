@@ -756,9 +756,7 @@ fn set_op_common_type(l: ColType, r: ColType) -> Option<ColType> {
     if let Some(t) = crate::ir::finer_exact_type((l, r)) {
         return Some(t);
     }
-    let t = l.tc.join_key_common_type(r.tc).ok()?;
-    let widens = |src: TypeCode| src.is_widening_promotion(t);
-    (widens(l.tc) && widens(r.tc)).then_some(ColType::of(t))
+    crate::ir::int_join(l.tc, r.tc).map(ColType::of)
 }
 
 /// Whether a set operation's column of type `from` is CAST to its pair's

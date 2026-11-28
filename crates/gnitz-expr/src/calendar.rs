@@ -91,7 +91,9 @@ impl CalendarOp {
 /// Apply `op` to `v`: microseconds when `micros`, otherwise a DATE's day count
 /// read at its 32-bit storage width. The flag is set when the result is NULL,
 /// which only an op whose [`CalendarOp::may_null`] holds can raise; a
-/// truncation whose unit starts before `i64::MIN` saturates there.
+/// truncation whose unit starts before its type's least value — `i64::MIN`
+/// microseconds, `i32::MIN` days — saturates there, so a truncated value is
+/// always one of its type.
 #[inline(always)]
 pub(crate) fn eval(op: CalendarOp, v: i64, micros: bool) -> (i64, bool) {
     use CalendarOp as C;
@@ -100,7 +102,10 @@ pub(crate) fn eval(op: CalendarOp, v: i64, micros: bool) -> (i64, bool) {
     } else {
         (i64::from(v as i32), 0)
     };
-    let in_days = |d: i64| if micros { d.saturating_mul(MICROS_PER_DAY) } else { d };
+    let in_days = |d: i64| match micros {
+        true => d.saturating_mul(MICROS_PER_DAY),
+        false => d.max(i64::from(i32::MIN)),
+    };
     let ymd = || civil_from_days(days);
     let val = match op {
         C::Year => ymd().0,

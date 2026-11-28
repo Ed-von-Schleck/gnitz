@@ -309,5 +309,4 @@ fn a_floats_order_image_is_the_total_order() {
 fn with_code_keeps_a_scale_only_on_a_decimal() {
     assert_eq!(ColType::decimal(3).with_code(TypeCode::I64), ColType::of(TypeCode::I64));
     assert_eq!(ColType::decimal(3).with_code(TypeCode::Decimal), ColType::decimal(3));
-    assert_eq!(ColType::decimal(3).register_image(), ColType::decimal(3));
 }

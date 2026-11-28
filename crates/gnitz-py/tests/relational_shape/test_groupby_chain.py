@@ -126,16 +126,16 @@ def test_a_reduce_over_a_fan_out_join_keeps_each_group_apart(client):
 def test_a_computed_group_input_is_declared_as_the_value_it_computes(client):
     """A grouped view declares a column for each computed group key and aggregate
     argument, and the declared type must be the value the expression computes: a
-    negation of a narrow integer lives in a 64-bit register (`-(-2^31)` leaves
-    INT, `-q` over an unsigned column goes negative), a cast to REAL computes a
-    double, and a narrowing cast is its target. Each view equals its ad-hoc
-    SELECT, which reads the register directly — but where a narrowing cast has
-    no value, which the view reads as NULL and the SELECT is refused."""
+    negation keeps its operand's type, so `-(-2^31)` over an INT has no value,
+    and one widened first does (`-q` over an unsigned column cast to BIGINT goes
+    negative); a cast to REAL computes a double, and a narrowing cast is its
+    target. Each view equals its ad-hoc SELECT — but where a key has no value,
+    which the view reads as NULL and the SELECT is refused."""
     client.execute_sql(
         "CREATE TABLE n (id BIGINT NOT NULL PRIMARY KEY, g BIGINT NOT NULL, q INT UNSIGNED NOT NULL, "
         "i INT NOT NULL, x BIGINT NOT NULL)")
     bodies = {
-        "neg_sum": ("SELECT g, SUM(-q) AS s FROM n GROUP BY g", ("g", "s")),
+        "neg_sum": ("SELECT g, SUM(-CAST(q AS BIGINT)) AS s FROM n GROUP BY g", ("g", "s")),
         "neg_key": ("SELECT -i AS k, COUNT(*) AS c FROM n GROUP BY -i", ("k", "c")),
         "real_sum": ("SELECT g, SUM(CAST(x AS REAL)) AS s FROM n GROUP BY g", ("g", "s")),
         "narrow_key": ("SELECT CAST(x AS SMALLINT) AS k, COUNT(*) AS c FROM n GROUP BY CAST(x AS SMALLINT)",
@@ -145,7 +145,7 @@ def test_a_computed_group_input_is_declared_as_the_value_it_computes(client):
         client.execute_sql(f"CREATE VIEW {view} AS {body}")
 
     ty = gnitz.TypeCode
-    for view, col, want in (("neg_sum", "s", ty.I64), ("neg_key", "k", ty.I64), ("real_sum", "s", ty.F64),
+    for view, col, want in (("neg_sum", "s", ty.I64), ("neg_key", "k", ty.I32), ("real_sum", "s", ty.F64),
                             ("narrow_key", "k", ty.I16)):
         assert declared(client, view)[col] == (want, 0), view
 
@@ -153,7 +153,7 @@ def test_a_computed_group_input_is_declared_as_the_value_it_computes(client):
         for view, (body, cols) in bodies.items():
             got = bag(scanned(client, view), *cols)
             assert got == expected[view], view
-            if view == "narrow_key":
+            if view in ("neg_key", "narrow_key"):
                 with pytest.raises(gnitz.GnitzRefusedError, match="value out of range"):
                     rows(client, body)
             else:
@@ -164,14 +164,14 @@ def test_a_computed_group_input_is_declared_as_the_value_it_computes(client):
         "(3, 2, 10, -2147483648, -3)")
     check({
         "neg_sum": {(1, -4000000003): 1, (2, -10): 1},
-        "neg_key": {(2147483648, 2): 1, (-7, 1): 1},
+        "neg_key": {(None, 2): 1, (-7, 1): 1},
         "real_sum": {(1, 70005.0): 1, (2, -3.0): 1},
         "narrow_key": {(5, 1): 1, (None, 1): 1, (-3, 1): 1},
     })
     client.execute_sql("DELETE FROM n WHERE id = 1")
     check({
         "neg_sum": {(1, -3): 1, (2, -10): 1},
-        "neg_key": {(2147483648, 1): 1, (-7, 1): 1},
+        "neg_key": {(None, 1): 1, (-7, 1): 1},
         "real_sum": {(1, 70000.0): 1, (2, -3.0): 1},
         "narrow_key": {(None, 1): 1, (-3, 1): 1},
     })

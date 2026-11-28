@@ -55,10 +55,12 @@ _CONVERSIONS = {
     "CAST(f AS FLOAT)": (F64, [F32_2_7, None, 0.0, 1.5, 0.0]),
     "CAST(i AS DOUBLE)": (F64, [100.0, 300.0, -1.0, float(I64_MIN), float(I64_MAX)]),
     "-g": (F64, [-F32_2_7, 0.25, -0.0, -1.5, -2.0]),
-    # A U32 lands on I64 because every U32 value fits there, and a U32 sum
-    # cannot reach 2^63.
-    "-w": (I64, [-3000000000, 0, -1, -4, -7]),
-    "w + w": (I64, [6000000000, 0, 2, 8, 14]),
+    # Arithmetic keeps a U32 a U32: a negation of one other than 0 and a sum
+    # past 2^32 have no value; a U32 widened first has.
+    "-w": (U32, [None, 0, None, None, None]),
+    "w + w": (U32, [None, 0, 2, 8, 14]),
+    "-CAST(w AS BIGINT)": (I64, [-3000000000, 0, -1, -4, -7]),
+    "CAST(w AS BIGINT) + w": (I64, [6000000000, 0, 2, 8, 14]),
     # A parse that does not consume the whole trimmed input is a NULL: a
     # fraction, trailing garbage, and a value that fits BIGINT but not INT.
     "CAST(s AS BIGINT)": (I64, [42, -7, None, None, 3000000000]),

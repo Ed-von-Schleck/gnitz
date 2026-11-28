@@ -11,7 +11,7 @@ use std::sync::Arc;
 use crate::error::GnitzSqlError;
 use crate::ir::{
     BExpr, BOOL, BinOp, BoundExpr, F64Bits, NumFunc, NumLit, RangeStep, RegClass, STRING, StrArg, StrFunc, bin_types,
-    blended, case_results, check_decimal_scale, finer_exact_type, operand_ty_pair, range_step, reads_unsigned,
+    blended, case_results, check_decimal_scale, finer_exact_type, is_plain_int, operand_ty_pair, range_step,
 };
 use crate::literal::{Compared, Placed, assign, invalid_literal, place};
 use gnitz_core::{Schema, ZSetBatch};
@@ -86,11 +86,6 @@ impl Lowering<'_> {
         e.infer_ty(self.cols)
     }
 
-    /// Whether every value `e`'s register can hold is a value of `fi`.
-    fn within(&self, e: &BoundExpr, fi: FixedInt) -> bool {
-        e.within(fi, self.cols)
-    }
-
     fn col_ref(&mut self, idx: usize) -> Result<Reg, GnitzSqlError> {
         // The rejection exists for its wording: the engine refuses these columns
         // too, but names them by position only.
@@ -157,6 +152,19 @@ impl Lowering<'_> {
         }
     }
 
+    /// `r` taken through `step`.
+    fn stepped(&mut self, r: Reg, step: RangeStep) -> Reg {
+        match step {
+            RangeStep::None => r,
+            RangeStep::ToMicros => self.eb.emit(L::Calendar {
+                op: CalendarOp::ToMicros,
+                a: r,
+                micros: false,
+            }),
+            RangeStep::Cast(fi) => self.eb.emit(L::IntCast { a: r, fi }),
+        }
+    }
+
     /// Lower `e` as a value of type `to` — the one implicit coercion, which
     /// every operand a node combines with another is read through. A literal
     /// is the constant it spells in `to`: lowering is eager, so a NULL takes
@@ -185,15 +193,7 @@ impl Lowering<'_> {
         }
         let from = self.ty(e);
         let r = self.lower(e)?;
-        let r = match range_step(from, to, self.within(e, FixedInt::U64)) {
-            RangeStep::None => r,
-            RangeStep::ToMicros => self.eb.emit(L::Calendar {
-                op: CalendarOp::ToMicros,
-                a: r,
-                micros: false,
-            }),
-            RangeStep::Cast(fi) => self.eb.emit(L::IntCast { a: r, fi }),
-        };
+        let r = self.stepped(r, range_step(from, to, || e.int_range(self.cols)));
         Ok(match (RegClass::of(from), class) {
             (RegClass::Str, RegClass::Str)
             | (RegClass::Int, RegClass::Int)
@@ -365,7 +365,8 @@ impl Lowering<'_> {
             _ => None,
         };
         if let Some(op) = int_op {
-            return Ok(self.eb.emit(L::IntUnary { op, a: r }));
+            let r = self.eb.emit(L::IntUnary { op, a: r });
+            return Ok(self.eb.checked_into(r, out.tc));
         }
         // What is left rounds: it drops the digits the result's scale has no
         // place for, which over an integer, and for an unsigned ABS, is none.
@@ -468,16 +469,21 @@ impl Lowering<'_> {
         Ok(acc)
     }
 
-    /// GREATEST/LEAST as a left fold of 2-ary extremum opcodes.
+    /// GREATEST/LEAST as a left fold of 2-ary extremum opcodes. Strings have
+    /// none, so each step selects: `b` where the running extreme is NULL or `b`
+    /// beats it, else the extreme — which a NULL `b`, comparing as NULL, keeps.
     fn min_max_n(&mut self, is_max: bool, args: &[BoundExpr]) -> Result<Reg, GnitzSqlError> {
-        let (types, ty) = blended(args.iter(), self.cols);
-        if let Some((a, _)) = args.iter().zip(&types).find(|(_, t)| t.tc == TypeCode::String) {
-            return Err(self.not_scalar(a));
-        }
+        let ty = blended(args.iter(), self.cols);
         let mut acc = self.lower_blended(&args[0], ty)?;
         for a in &args[1..] {
             let b = self.lower_blended(a, ty)?;
-            acc = if ty.tc.is_float() {
+            acc = if ty.tc == TypeCode::String {
+                let op = if is_max { CmpOp::Gt } else { CmpOp::Lt };
+                let beats = self.eb.emit(L::StrCmp { op, a: b, b: acc });
+                let kept = self.eb.emit(L::StrSelect { cond: beats, a: b, b: acc });
+                let empty = self.eb.emit(L::IsNullReg { a: acc, invert: false });
+                self.eb.emit(L::StrSelect { cond: empty, a: b, b: kept })
+            } else if ty.tc.is_float() {
                 self.eb.emit(L::FloatMinMax2 { a: acc, b, is_max })
             } else {
                 self.eb.emit(L::IntMinMax2 { a: acc, b, is_max })
@@ -501,14 +507,13 @@ impl Lowering<'_> {
                 "CAST of a string to {to} is supported for a literal only"
             )));
         }
-        let plain_int = |t: ColType| FixedInt::exact(t.tc).is_some();
         match (from_class, RegClass::of(to)) {
             (_, RegClass::Str) => return self.as_text(expr),
             // A BOOLEAN is the integer 0 or 1, and an integer is true where it
             // is not zero; a fraction and a calendar value are neither.
             (RegClass::Bool, RegClass::Bool) => return self.lower(expr),
-            (_, RegClass::Bool) if plain_int(from) => return self.binop(expr, BinOp::Ne, &BoundExpr::LitInt(0)),
-            (RegClass::Bool, _) if plain_int(to) => {}
+            (_, RegClass::Bool) if is_plain_int(from.tc) => return self.binop(expr, BinOp::Ne, &BoundExpr::LitInt(0)),
+            (RegClass::Bool, _) if is_plain_int(to.tc) => {}
             (RegClass::Bool, _) | (_, RegClass::Bool) => {
                 return Err(GnitzSqlError::rejected(format!(
                     "CAST of {from} to {to} is not supported"
@@ -529,9 +534,6 @@ impl Lowering<'_> {
                 });
             }
             (_, RegClass::Int) => {}
-        }
-        if (from.tc, to.tc) == (TypeCode::Date, TypeCode::Timestamp) {
-            return self.lower_to(expr, to);
         }
         let a = self.lower(expr)?;
         if (from.tc, to.tc) == (TypeCode::Timestamp, TypeCode::Date) {
@@ -555,15 +557,7 @@ impl Lowering<'_> {
                     self.eb.emit(L::IntCast { a: whole, fi })
                 }
             }
-            // Elided where the register already holds only values of `to`, read
-            // with `to`'s signedness: the engine tracks a register as U64 iff
-            // its type is U64, so an elided cast must not change that.
-            RegClass::Int | RegClass::Bool
-                if self.within(expr, fi) && (fi == FixedInt::U64) == reads_unsigned(from) =>
-            {
-                a
-            }
-            RegClass::Int | RegClass::Bool => self.eb.emit(L::IntCast { a, fi }),
+            RegClass::Int | RegClass::Bool => self.stepped(a, range_step(from, to, || expr.int_range(self.cols))),
         })
     }
 
@@ -571,7 +565,7 @@ impl Lowering<'_> {
     /// WHEN wins. `Select` blends raw bit patterns, so every result is lowered
     /// at the type they blend to.
     fn case(&mut self, branches: &[(BoundExpr, BoundExpr)], else_: &BoundExpr) -> Result<Reg, GnitzSqlError> {
-        let (_, ty) = blended(case_results(branches, else_), self.cols);
+        let ty = blended(case_results(branches, else_), self.cols);
         let mut arms = Vec::with_capacity(branches.len());
         for (cond, result) in branches {
             arms.push((self.lower_bool(cond)?, self.lower_blended(result, ty)?));
@@ -595,11 +589,7 @@ impl Lowering<'_> {
     fn in_list(&mut self, inner: &BoundExpr, items: &[BoundExpr]) -> Result<Reg, GnitzSqlError> {
         let ty = self.ty(inner);
         if let Some(fi) = FixedInt::from_type_code(ty.tc) {
-            let placed = items
-                .iter()
-                .map(|i| place(i, ty))
-                .collect::<Option<Vec<Placed>>>()
-                .filter(|ps| self.within(inner, fi) || ps.iter().all(|p| !p.is_outside()));
+            let placed = items.iter().map(|i| place(i, ty)).collect::<Option<Vec<Placed>>>();
             if let Some(placed) = placed {
                 let values: Vec<i64> = placed
                     .iter()
@@ -654,9 +644,6 @@ impl Lowering<'_> {
                 _ => Ok(None),
             };
         };
-        if p.is_outside() && !self.within(other, fi) {
-            return Ok(None);
-        }
         let a = self.lower(other)?;
         let (op, b) = match p.compare(cmp) {
             Compared::Cmp(op, v) => {
@@ -801,10 +788,7 @@ impl Lowering<'_> {
                 L::IntArith { op, a, b }
             }
         });
-        Ok(match t.result_check() {
-            Some(fi) => self.eb.emit(L::IntCast { a: r, fi }),
-            None => r,
-        })
+        Ok(self.eb.checked_into(r, t.out.tc))
     }
 }
 

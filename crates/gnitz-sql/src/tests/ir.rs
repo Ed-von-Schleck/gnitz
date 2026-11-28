@@ -34,10 +34,14 @@ fn each_node_types_as_the_value_it_computes() {
     let (t, dec) = (ColType::of, ColType::decimal);
     let s = typed();
     for (sql, want) in [
-        // Literals. NULL is the blend's neutral I64; a wide literal a U64 register
-        // holds is U64; a fraction or an exponent a DECIMAL at its written scale
-        // while one holds it, else a DOUBLE.
+        // Literals. NULL is I64 alone; an integer is an INT where one holds it,
+        // else a BIGINT; a wide literal a U64 register holds is U64; a fraction
+        // or an exponent a DECIMAL at its written scale while one holds it, else
+        // a DOUBLE.
         ("NULL", t(I64)),
+        ("1", t(I32)),
+        ("-2147483648", t(I32)),
+        ("2147483648", t(I64)),
         ("1.5", dec(1)),
         ("1.50", dec(2)),
         ("1.5e-3", dec(4)),
@@ -62,14 +66,23 @@ fn each_node_types_as_the_value_it_computes() {
         ("u IS NOT NULL", t(Bool)),
         ("u IN (1, 2)", t(Bool)),
         ("s LIKE 'a%'", t(Bool)),
-        // Arithmetic keeps U64, so a materialized column re-seeds a downstream
-        // unsigned compare; a narrow integer computes in I64.
+        // Integer arithmetic is typed at the narrowest integer holding both
+        // operand types, and a U64 beside a signed one at U64.
         ("u + u", t(U64)),
+        ("u + i", t(U64)),
         ("u + f", t(F64)),
-        ("u32 + u32", t(I64)),
+        ("u32 + u32", t(U32)),
+        ("u32 + i8", t(I64)),
+        ("i8 * i8", t(I8)),
+        ("i8 + 1", t(I32)),
+        // A NULL takes its sibling's type, but a DECIMAL's scale only once.
+        ("i8 + NULL", t(I8)),
+        ("NULL * q", dec(3)),
+        ("NULL + q", dec(3)),
+        ("i8 + 2147483648", t(I64)),
         ("POWER(i, 2)", t(F64)),
-        ("-u32", t(I64)),
-        ("-i8", t(I64)),
+        ("-u32", t(U32)),
+        ("-i8", t(I8)),
         ("-f32", t(F64)),
         ("-u", t(U64)),
         ("-p", dec(2)),
@@ -128,12 +141,14 @@ fn each_node_types_as_the_value_it_computes() {
         ("ABS(q)", dec(3)),
         ("SQRT(q)", t(F64)),
         ("SIGN(q)", t(I64)),
-        // The rounding family and ABS keep the argument's register image, the
-        // transcendentals lift to F64, SIGN is I64 over an integer and F64 over a float.
+        // The rounding family and ABS keep an integer argument's type and make a
+        // float an F64, the transcendentals lift to F64, SIGN is I64 over an
+        // integer and F64 over a float.
         ("ABS(u)", t(U64)),
-        ("FLOOR(u32)", t(I64)),
+        ("ABS(i8)", t(I8)),
+        ("FLOOR(u32)", t(U32)),
         ("CEIL(f32)", t(F64)),
-        ("TRUNC(i8)", t(I64)),
+        ("TRUNC(i8)", t(I8)),
         ("ROUND(u, 2)", t(U64)),
         ("ROUND(i, -1)", t(F64)),
         ("LN(i)", t(F64)),
@@ -146,8 +161,9 @@ fn each_node_types_as_the_value_it_computes() {
     }
 }
 
-/// The blend of two types, in either order: String > F64 > DECIMAL > U64 > I64,
-/// a temporal type absorbing I64 and DATE meeting TIMESTAMP at TIMESTAMP.
+/// The blend of two types, in either order: String > F64 > DECIMAL > the
+/// integers, which meet at the narrowest integer holding both, a temporal type
+/// absorbing an integer and DATE meeting TIMESTAMP at TIMESTAMP.
 #[test]
 fn unify_blend_type_rule() {
     use TypeCode::*;
@@ -160,8 +176,12 @@ fn unify_blend_type_rule() {
         (dec(2), t(U64), dec(2)),
         (t(U64), t(I64), t(U64)),
         (t(I64), t(I64), t(I64)),
-        // A narrow unsigned value stays below 2^63.
-        (t(U32), t(U16), t(I64)),
+        (t(U32), t(U16), t(U32)),
+        (t(I8), t(U8), t(I16)),
+        (t(I32), t(U32), t(I64)),
+        (t(I16), t(I64), t(I64)),
+        (t(U8), t(U64), t(U64)),
+        (t(I8), t(U64), t(U64)),
         (t(Date), t(I64), t(Date)),
         (t(Bool), t(I64), t(Bool)),
         (t(Bool), t(Bool), t(Bool)),
@@ -212,17 +232,28 @@ fn never_null_follows_the_kernels_that_make_a_null() {
     let never_null = |sql: &str| bind_sql(sql, &s).never_null(s.columns());
     let mut proven = Vec::new();
     for (shape, over_not_null, (x, nx)) in [
-        // A result outside the 64-bit register is NULL: a sum over two 32-bit
-        // values never is, one over a 64-bit value can be.
-        ("{x} + 1", true, INT32),
-        ("{x} * {x} - {x}", true, INT32),
+        // A result outside its type is NULL: INT + INT is an INT, which a sum
+        // can leave, and BIGINT + INT a BIGINT, which a sum over two INTs cannot.
+        ("{x} + 1", false, INT32),
+        ("CAST({x} AS BIGINT) + 1", true, INT32),
+        ("CAST({x} AS BIGINT) * {x}", true, INT32),
+        // A computed BIGINT holds the exact interval of what it computes, so a
+        // further sum over INTs stays inside BIGINT too.
+        ("CAST({x} AS BIGINT) * {x} - {x}", true, INT32),
         ("{x} + 1", false, INT),
         ("POWER({x}, 2)", true, INT),
         ("NOT {x}", true, BOOL),
-        ("ABS({x})", true, INT32),
+        // ABS and a negation of the type's least value leave it, as does its
+        // quotient by -1.
+        ("ABS({x})", false, INT32),
+        ("ABS(CAST({x} AS SMALLINT))", false, INT32),
+        ("ABS(CAST({x} AS BIGINT))", true, INT32),
         ("ABS({x})", false, INT),
         ("-{x}", false, INT),
-        ("{x} / -1", true, INT32),
+        ("-CAST({x} AS BIGINT)", true, INT32),
+        ("{x} / -1", false, INT32),
+        ("{x} % -1", true, INT32),
+        ("CAST({x} AS BIGINT) / -1", true, INT32),
         ("{x} / -1", false, INT),
         ("{x} LIKE 'a%'", true, STR),
         ("TRIM({x})", true, STR),

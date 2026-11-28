@@ -199,14 +199,14 @@ def test_every_window_moves_with_the_data(client):
 
 def test_a_computed_window_argument_or_key_is_declared_as_the_value_it_computes(client):
     """A window hoists each computed argument and key into a column of its own,
-    declared as the value it computes: `-q` over an unsigned column is a negative
-    64-bit value, a cast to REAL a double. A date difference over a NOT NULL date
+    declared as the value it computes: `-q` over an unsigned column widened to
+    BIGINT is a negative 64-bit value, a cast to REAL a double. A date difference over a NOT NULL date
     is a provably NOT NULL key — a date literal is never NULL — and partitions
     exactly as the date does."""
     client.execute_sql(
         "CREATE TABLE w (id BIGINT NOT NULL PRIMARY KEY, g BIGINT NOT NULL, q INT UNSIGNED NOT NULL, "
         "x BIGINT NOT NULL, d DATE NOT NULL); "
-        "CREATE VIEW neg AS SELECT id, g, SUM(-q) OVER (PARTITION BY g) AS s FROM w; "
+        "CREATE VIEW neg AS SELECT id, g, SUM(-CAST(q AS BIGINT)) OVER (PARTITION BY g) AS s FROM w; "
         "CREATE VIEW reals AS SELECT id, g, SUM(CAST(x AS REAL)) OVER (PARTITION BY g) AS s FROM w; "
         "CREATE VIEW by_day AS SELECT id, COUNT(*) OVER (PARTITION BY d - DATE '2020-01-01') AS c FROM w; "
         "CREATE VIEW by_d AS SELECT id, COUNT(*) OVER (PARTITION BY d) AS c FROM w")

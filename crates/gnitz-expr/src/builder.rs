@@ -108,16 +108,23 @@ impl ExprBuilder {
         self.add_const_bytes(gnitz_wire::as_le_bytes(&values))
     }
 
-    /// The sink storing `reg` into an output slot of type `slot`: through a range
-    /// check into the slot's integer type unless a map already admits `reg` there.
+    /// The sink storing `reg` into an output slot of type `slot`: `reg`
+    /// [`Self::checked_into`] it.
     pub fn slot_sink(&mut self, reg: Reg, slot: TypeCode) -> Sink {
+        Sink::Reg(self.checked_into(reg, slot))
+    }
+
+    /// `reg` brought to a value of type `ty`: through a range check into its
+    /// integer type unless a map already admits `reg` into a `ty` slot — a
+    /// BOOLEAN, an 8-byte type, or a register already checked into it.
+    pub fn checked_into(&mut self, reg: Reg, ty: TypeCode) -> Reg {
         let admitted = self
             .instrs
             .get(reg.0 as usize)
-            .is_some_and(|i| EmitStore::for_slot(slot, i).is_some());
-        match FixedInt::from_type_code(slot) {
-            Some(fi) if !admitted => Sink::Reg(self.emit(LogicalInstr::IntCast { a: reg, fi })),
-            _ => Sink::Reg(reg),
+            .is_some_and(|i| EmitStore::for_slot(ty, i).is_some());
+        match FixedInt::from_type_code(ty) {
+            Some(fi) if !admitted => self.emit(LogicalInstr::IntCast { a: reg, fi }),
+            _ => reg,
         }
     }
 

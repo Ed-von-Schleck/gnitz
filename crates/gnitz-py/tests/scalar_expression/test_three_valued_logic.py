@@ -20,6 +20,7 @@ import gnitz
 from _exprs import filtered, projected
 
 I64 = (gnitz.TypeCode.I64, 0)
+I32 = (gnitz.TypeCode.I32, 0)
 
 # 500 integers ending at 0: one set-membership opcode whatever the list's
 # length, where a per-item comparison chain would spend a register each and fail
@@ -90,8 +91,9 @@ def test_a_predicate_follows_the_three_valued_table_across_a_retraction(client):
 # Each branch form against its value on ids 1..6, over the `(a, b)` rows
 # (20, NULL), (1, 2), (2, NULL), (-3, -3), (NULL, NULL), (0, 0).
 _BRANCHES = {
-    "CASE WHEN a > 10 THEN 100 WHEN a > 0 THEN 10 ELSE 0 END": (I64, [100, 10, 10, 0, 0, 0]),
-    "CASE a WHEN 1 THEN 111 WHEN 2 THEN 222 ELSE 999 END": (I64, [999, 111, 222, 999, 999, 999]),
+    # Every result an integer literal, so the CASE is an INT, as in PostgreSQL.
+    "CASE WHEN a > 10 THEN 100 WHEN a > 0 THEN 10 ELSE 0 END": (I32, [100, 10, 10, 0, 0, 0]),
+    "CASE a WHEN 1 THEN 111 WHEN 2 THEN 222 ELSE 999 END": (I32, [999, 111, 222, 999, 999, 999]),
     # With no ELSE the result is NULL, and the row still appears at weight 1.
     "CASE WHEN a > 10 THEN a END": (I64, [20, None, None, None, None, None]),
     # `a + b` is NULL on id 1 and 3, so COALESCE steps to `a`; on id 5 every
