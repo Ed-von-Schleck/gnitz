@@ -4,8 +4,10 @@ use WireAggFunc as W;
 
 /// An aggregate's physical ops: a count over a NOT NULL argument counts rows, a
 /// count companion rides exactly where null-ness needs one, a float SUM or AVG
-/// sums the finite values, and only SUM and AVG are refused a type — MIN, MAX
-/// and COUNT select or count a row of any.
+/// sums the finite values, and a truth aggregate sums its BOOLEAN. Only SUM,
+/// AVG and the truth aggregates are refused a type — SUM and AVG take no
+/// BOOLEAN, a truth aggregate nothing else; MIN, MAX and COUNT select or count
+/// a row of any.
 #[test]
 fn agg_ops_picks_the_value_op_and_the_count_its_nullness_needs() {
     use AggFunc::*;
@@ -18,6 +20,7 @@ fn agg_ops_picks_the_value_op_and_the_count_its_nullness_needs() {
         col("u", TypeCode::UUID),
         col("s", TypeCode::String),
     );
+    let (truth, maybe) = (col("t", TypeCode::Bool), ncol("m", TypeCode::Bool));
     for (func, arg, ungrouped, want) in [
         (Count, None, false, (W::Count, None)),
         (Count, Some(&nullable), false, (W::CountNonNull, None)),
@@ -40,6 +43,11 @@ fn agg_ops_picks_the_value_op_and_the_count_its_nullness_needs() {
         (Min, Some(&string), false, (W::Min, None)),
         (Max, Some(&uuid), false, (W::Max, None)),
         (Max, Some(&blob), false, (W::Max, None)),
+        (BoolOr, Some(&truth), false, (W::Sum, None)),
+        (BoolOr, Some(&truth), true, (W::Sum, Some(W::Count))),
+        (BoolOr, Some(&maybe), false, (W::Sum, Some(W::CountNonNull))),
+        (BoolAnd, Some(&truth), false, (W::Sum, Some(W::Count))),
+        (BoolAnd, Some(&maybe), false, (W::Sum, Some(W::CountNonNull))),
     ] {
         assert_eq!(agg_ops(func, arg, ungrouped).unwrap(), want, "{func:?}({arg:?})");
     }
@@ -47,6 +55,10 @@ fn agg_ops_picks_the_value_op_and_the_count_its_nullness_needs() {
         (Sum, &blob, "SUM: not supported on BLOB column 'b'"),
         (Avg, &uuid, "AVG: not supported on UUID column 'u'"),
         (Sum, &string, "SUM: not supported on TEXT column 's'"),
+        (Sum, &truth, "SUM: not supported on BOOLEAN column 't'"),
+        (Avg, &maybe, "AVG: not supported on BOOLEAN column 'm'"),
+        (BoolAnd, &not_null, "BOOL_AND: not supported on BIGINT column 'y'"),
+        (BoolOr, &float, "BOOL_OR: not supported on FLOAT column 'f'"),
     ] {
         assert_eq!(rejected(agg_ops(func, Some(arg), false)), want);
     }

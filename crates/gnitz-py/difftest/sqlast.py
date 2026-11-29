@@ -373,7 +373,7 @@ class Order:
 class Agg(Expr):
     """An aggregate, or with `window` set a window call over `partition` and
     `order`; a rank is a window call only."""
-    fn: str                         # COUNT SUM MIN MAX AVG, or a rank; arg None = COUNT(*)
+    fn: str                         # COUNT SUM MIN MAX AVG BOOL_AND BOOL_OR, or a rank; arg None = COUNT(*)
     arg: Expr | None
     distinct: bool = False
     window: bool = False

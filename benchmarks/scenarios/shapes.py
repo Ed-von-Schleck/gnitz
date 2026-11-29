@@ -194,6 +194,13 @@ class Bounded(Shape):
         assert got["v_bounded"] == got["v_twin"], "a read of the bounded view returns what its twin's does"
 
 
+def flags(n, rng):
+    """Most rows true, so a group's conjunction flips as its few false rows come and go."""
+    return [], {"flags": Fact(lambda k: dict(
+        id=k + 1, grp=rng.randrange(max(n // 50, 1)), b=rng.random() < 0.97,
+        n=None if rng.random() < 0.3 else rng.random() < 0.5))}
+
+
 SCENARIOS = [
     Shape(
         "strings_repeated", "shape",
@@ -359,4 +366,12 @@ SCENARIOS = [
          "CREATE VIEW v_bounded WITH (capacity = '1 MB') AS SELECT id, body FROM messages WHERE kind < 3",
          "CREATE VIEW v_twin AS SELECT id, body FROM messages WHERE kind < 3"],
         messages_wide),
+    Shape(
+        "bools", "shape",
+        "two BOOLEAN columns, one nullable, under a view folding each group's conjunction and disjunction",
+        BYTES,
+        ["CREATE TABLE flags (id BIGINT NOT NULL PRIMARY KEY, grp INT NOT NULL, b BOOLEAN NOT NULL, n BOOLEAN)",
+         "CREATE VIEW v_truth AS SELECT grp, BOOL_AND(b) AS all_b, BOOL_OR(b) AS any_b, "
+         "BOOL_AND(n) AS all_n, BOOL_OR(n) AS any_n FROM flags GROUP BY grp"],
+        flags),
 ]

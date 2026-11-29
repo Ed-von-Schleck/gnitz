@@ -78,9 +78,10 @@ impl Grouping {
 }
 
 /// Whether dedup cannot move this aggregate's value: `MIN`/`MAX` read the same
-/// extremum from a set as from the multiset it collapses.
+/// extremum, and `BOOL_AND`/`BOOL_OR` the same truth, from a set as from the
+/// multiset it collapses.
 fn dedup_is_inert(func: AggFunc) -> bool {
-    matches!(func, AggFunc::Min | AggFunc::Max)
+    matches!(func, AggFunc::Min | AggFunc::Max | AggFunc::BoolAnd | AggFunc::BoolOr)
 }
 
 /// Bind the GROUP BY / aggregate / HAVING suffix over `input`, producing
@@ -184,9 +185,12 @@ fn per_distinct_value(
     let is_set = RelExpr::project(Rc::clone(&input), st.items_for(&keys))
         .unique_key()
         .is_some();
-    // A MIN/MAX column is never a DISTINCT call's (binding drops its DISTINCT),
-    // so the two sides share no column.
-    let on_set = |c: &HirAgg| is_set || c.arg.is_distinct() || c.arg == AggArg::All(d) && dedup_is_inert(c.func);
+    // A MIN/MAX column is read by no other aggregate, so the two sides share
+    // none; a truth aggregate's sum and count are SUM's and COUNT's, which read
+    // the raw rows.
+    let on_set = |c: &HirAgg| {
+        is_set || c.arg.is_distinct() || c.arg == AggArg::All(d) && matches!(c.func, AggFunc::Min | AggFunc::Max)
+    };
     let (on_set, raw): (Vec<HirAgg>, Vec<HirAgg>) = st.aggs.iter().cloned().partition(on_set);
     let mut outer = HirAgg::physical(&on_set);
     if raw.is_empty() {

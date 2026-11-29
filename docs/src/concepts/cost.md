@@ -16,7 +16,7 @@ What one changed input row costs, and what the view keeps:
 | Filter, projection, `CASE`, functions | That row | The view's rows |
 | Join on equality or a range | The rows it matches on the other side | Each input, by the join key |
 | Cross join | Every row of the other side | Each input |
-| `COUNT`, `SUM`, `AVG` | Adding the change to its group's value | One row per group |
+| `COUNT`, `SUM`, `AVG`, `BOOL_AND`, `BOOL_OR` | Adding the change to its group's value | One row per group |
 | `MIN`, `MAX` | A comparison with the group's value, and a lookup of the next one when the current one is deleted | An index of each group's values |
 | `DISTINCT`, `UNION`, `INTERSECT`, `EXCEPT` | A lookup of that row's count | The rows' counts |
 | Window with `ORDER BY` | Reading its partition before it, and emitting every row after it again | Each partition, in order |

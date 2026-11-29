@@ -15,6 +15,9 @@ decisions are only real at W > 1.
 import math
 from collections import Counter
 
+import gnitz
+import pytest
+
 from _read import bag, canon, rows as select_rows, scanned
 from _shapes import agg, groups
 from _sql import churn, inserting, values
@@ -515,3 +518,70 @@ def test_an_aggregate_filter_folds_only_the_rows_it_admits(client):
         win = {g: [r[1] for r in (tuple(x[1:]) for x in rs) if passes(r)] for g, rs in by_g.items()}
         assert bag(scanned(client, "win_f"), "pk", "w", "wc") == \
             {(pk, agg("SUM", win[r[0]]), len(win[r[0]])): 1 for pk, r in rows.items()}, sql
+
+
+def test_bool_and_or_fold_the_truth_of_every_surface(client):
+    """`BOOL_AND` is true while no non-NULL row is false, `BOOL_OR` while one is
+    true, and both are NULL over no non-NULL row — so a group whose last false
+    (or true) row leaves flips, and an all-NULL group reads NULL while it lives.
+    Grouped, global, filtered, DISTINCT (which changes neither, beside a plain
+    COUNT of the same column), under HAVING, a scalar subquery's, windowed over
+    the partition and running in order, and a plain SELECT's all fold the same
+    way. Neither takes a non-BOOLEAN argument,
+    and a BOOLEAN takes no SUM."""
+    client.execute_sql(
+        "CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, g BIGINT NOT NULL, "
+        "b BOOLEAN NOT NULL, n BOOLEAN); "
+        "CREATE TABLE gs (g BIGINT NOT NULL PRIMARY KEY); INSERT INTO gs VALUES (1), (2), (3), (4); "
+        "CREATE VIEW f AS SELECT g, BOOL_AND(b) AS ab, BOOL_OR(b) AS ob, BOOL_AND(n) AS an, "
+        "BOOL_OR(n) AS on_, bool_and(n) FILTER (WHERE pk > 2) AS anf, "
+        "BOOL_OR(DISTINCT n) AS ond, COUNT(DISTINCT n) AS cdn, COUNT(n) AS cn FROM t GROUP BY g; "
+        "CREATE VIEW glob AS SELECT BOOL_AND(b) AS ab, BOOL_OR(n) AS on_ FROM t; "
+        "CREATE VIEW hav AS SELECT g FROM t GROUP BY g HAVING BOOL_OR(n); "
+        "CREATE VIEW sub AS SELECT g, (SELECT BOOL_AND(n) FROM t WHERE t.g = gs.g) AS an FROM gs; "
+        "CREATE VIEW win AS SELECT pk, BOOL_AND(b) OVER (PARTITION BY g) AS wab, "
+        "BOOL_OR(n) OVER (PARTITION BY g ORDER BY pk) AS ron FROM t")
+
+    rows = {}
+    for sql in churn(client, {"t": rows}, [
+        (None, {}),
+        inserting("t", {1: (1, True, True), 2: (1, True, None), 3: (1, False, False),
+                        4: (2, True, None), 5: (2, True, None), 6: (3, False, False),
+                        7: (3, False, True)}),
+        # g=1's one false `b` leaves, and with it its one non-NULL false `n`.
+        ("DELETE FROM t WHERE pk = 3", "t", {3: None}),
+        # g=3's one true `n` turns false.
+        ("UPDATE t SET n = FALSE WHERE pk = 7", "t", {7: (3, False, False)}),
+        # g=2's first non-NULL `n` arrives, then leaves again.
+        inserting("t", {8: (2, False, True)}),
+        ("UPDATE t SET n = NULL WHERE pk = 8", "t", {8: (2, False, None)}),
+        ("DELETE FROM t WHERE g = 3", "t", {6: None, 7: None}),
+        inserting("t", {9: (1, True, False)}),
+    ]):
+        by_g = groups(([pk, *r] for pk, r in rows.items()), lambda r: r[1])
+        want = {}
+        for g, rs in by_g.items():
+            bs, ns = [r[2] for r in rs], [r[3] for r in rs]
+            want[g] = (agg("BOOL_AND", bs), agg("BOOL_OR", bs), agg("BOOL_AND", ns),
+                       agg("BOOL_OR", ns), agg("BOOL_AND", [r[3] for r in rs if r[0] > 2]),
+                       agg("BOOL_OR", ns), len({v for v in ns if v is not None}), agg("COUNT", ns))
+        assert bag(scanned(client, "f"), "g", "ab", "ob", "an", "on_", "anf", "ond", "cdn", "cn") == \
+            {(g, *v): 1 for g, v in want.items()}, sql
+        assert bag(select_rows(client, "SELECT g, BOOL_AND(b) AS ab, BOOL_OR(n) AS on_ FROM t GROUP BY g"),
+                   "g", "ab", "on_") == {(g, v[0], v[3]): 1 for g, v in want.items()}, sql
+        assert bag(scanned(client, "glob"), "ab", "on_") == \
+            {(agg("BOOL_AND", [r[1] for r in rows.values()]),
+              agg("BOOL_OR", [r[2] for r in rows.values()])): 1}, sql
+        assert bag(scanned(client, "hav"), "g") == {(g,): 1 for g, v in want.items() if v[3]}, sql
+        assert bag(scanned(client, "sub"), "g", "an") == \
+            {(g, want[g][2] if g in want else None): 1 for g in (1, 2, 3, 4)}, sql
+        assert bag(scanned(client, "win"), "pk", "wab", "ron") == {
+            (pk, want[r[0]][0], agg("BOOL_OR", [x[2] for p, x in rows.items() if x[0] == r[0] and p <= pk])): 1
+            for pk, r in rows.items()}, sql
+
+    for bad, why in [("SELECT g, BOOL_AND(pk) FROM t GROUP BY g", "BOOL_AND: not supported on BIGINT"),
+                     ("SELECT g, BOOL_OR(pk) OVER (PARTITION BY g) FROM t", "BOOL_OR: not supported on BIGINT"),
+                     ("SELECT g, SUM(b) FROM t GROUP BY g", "SUM: not supported on BOOLEAN"),
+                     ("SELECT AVG(n) FROM t", "AVG: not supported on BOOLEAN")]:
+        with pytest.raises(gnitz.GnitzRefusedError, match=why):
+            client.execute_sql(f"CREATE VIEW bad AS {bad}")

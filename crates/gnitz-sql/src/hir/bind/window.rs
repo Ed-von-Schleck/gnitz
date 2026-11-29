@@ -391,7 +391,8 @@ impl<L: ItemLeaf> WindowLeaf<'_, L> {
                 nulls_first: *nulls_first,
             })
             .collect();
-        let (ty, is_nullable) = call_typing(func, arg.map(|a| def_of(&st.w, a)))?;
+        let arg_col = arg.map(|a| HirCol::new(a, def_of(&st.w, a).clone()));
+        let (ty, is_nullable) = call_typing(self.ids, func, arg_col)?;
 
         let same = |c: &&Call| c.func == func && c.arg == arg && c.partition == partition_cols && c.order == order;
         if let Some(call) = st.calls.iter().find(same) {
@@ -414,20 +415,19 @@ impl<L: ItemLeaf> WindowLeaf<'_, L> {
 }
 
 /// A call's output type and nullability over its argument column. The type is
-/// the aggregate's own; the nullability is not, because a window frame always
-/// contains the current row, so an aggregate over a NOT NULL argument is never
-/// NULL.
-fn call_typing(func: WinFunc, arg: Option<&ColumnDef>) -> Result<(ColType, bool), GnitzSqlError> {
-    let WinFunc::Agg(agg) = func else {
+/// the aggregate's own finalize; the nullability is not, because a window frame
+/// always contains the current row, so an aggregate over a NOT NULL argument is
+/// never NULL.
+fn call_typing(ids: &ColIdGen, func: WinFunc, arg: Option<HirCol>) -> Result<(ColType, bool), GnitzSqlError> {
+    let WinFunc::Agg(func) = func else {
         return Ok((ColType::of(TypeCode::I64), false));
     };
-    let (op, _) = crate::agg::agg_ops(agg, arg, false)?;
-    let raw = crate::agg::agg_col_def(op, arg, false).ty;
-    let nullable = match agg {
-        AggFunc::Count => false,
-        _ => arg.is_some_and(|d| d.is_nullable),
-    };
-    Ok((crate::agg::agg_view_type(agg, raw), nullable))
+    let nullable = func != AggFunc::Count && arg.as_ref().is_some_and(|a| a.def.is_nullable);
+    let env = Vec::from_iter(arg);
+    let arg = env.first().map_or(AggArg::Star, |a| AggArg::All(a.id));
+    let agg = HirAgg::new(ids, func, arg, &env, false, &[])?;
+    let raw: Vec<HirCol> = agg.cols().map(|c| c.col.clone()).collect();
+    Ok((agg.finalize().declared(&raw[..]).0, nullable))
 }
 
 impl<L: ItemLeaf> LeafTyping<ColId> for WindowLeaf<'_, L> {

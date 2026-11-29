@@ -1,7 +1,8 @@
 use super::*;
 
 /// COUNT is always I64, and MIN/MAX select an existing row, so they keep the
-/// source type. A SUM needs a scalar register, and a calendar value does not add.
+/// source type. A SUM needs a scalar register, a calendar value does not add,
+/// and a truth value adds as 0 or 1.
 #[test]
 fn output_type_is_count_i64_min_max_identity_and_sum_widening() {
     use TypeCode::*;
@@ -18,7 +19,7 @@ fn output_type_is_count_i64_min_max_identity_and_sum_widening() {
         // downstream unsigned compare re-seeds right.
         (U64, Some(U64)),
         (Decimal, Some(Decimal)),
-        (Bool, None),
+        (Bool, Some(I64)),
         (String, None),
         (Blob, None),
         (U128, None),

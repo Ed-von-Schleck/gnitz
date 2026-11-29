@@ -536,8 +536,10 @@ impl HirAgg {
     /// The SELECT/HAVING value over this aggregate's raw reduce column(s): the
     /// raw value when it has no count companion ([`crate::agg::agg_ops`]), else
     /// NULL on a zero count and otherwise the raw value — AVG's divided by the
-    /// count, in float. A float SUM or AVG over a row of +inf is +inf,
-    /// over one of -inf is -inf, and over both, or over a NaN, is NaN.
+    /// count, in float. A truth aggregate's raw value is its count of TRUEs:
+    /// BOOL_AND's is the whole count, BOOL_OR's more than none. A float SUM or
+    /// AVG over a row of +inf is +inf, over one of -inf is -inf, and over both,
+    /// or over a NaN, is NaN.
     pub(crate) fn finalize(&self) -> HirExpr {
         let col = |c: &AggCol| BExpr::ColRef(c.col.id);
         let f64 = |e: HirExpr| BExpr::Cast {
@@ -545,30 +547,32 @@ impl HirAgg {
             to: ColType::of(TypeCode::F64),
         };
         let float = |v: f64| BExpr::LitFloat { v: F64Bits(v), dec: None };
-        let value = match &self.companion {
-            None => col(&self.out),
-            // NULL on a zero count, the division a float one; an average of
-            // a wide sum is of its float image, which no row count overflows.
-            Some(count) => {
-                let value = match self.func {
-                    AggFunc::Avg => {
-                        // A wide sum holds raw integers, a DECIMAL's scaled
-                        // once, as a cast of the whole sum scales it.
-                        let total = match (self.out.op, self.arg_scale) {
-                            (WireAggFunc::WideSum, s @ 1..) => {
-                                BExpr::bin(f64(col(&self.out)), BinOp::Div, float(10f64.powi(i32::from(s))))
-                            }
-                            _ => f64(col(&self.out)),
-                        };
-                        BExpr::bin(total, BinOp::Div, col(count))
+        let count = || col(self.companion.as_ref().expect("agg_ops gives AVG and BOOL_AND a count"));
+        let value = match self.func {
+            AggFunc::BoolAnd => BExpr::bin(col(&self.out), BinOp::Eq, count()),
+            AggFunc::BoolOr => BExpr::bin(col(&self.out), BinOp::Gt, BExpr::LitInt(0)),
+            // An average of a wide sum is of its float image, which no row
+            // count overflows.
+            AggFunc::Avg => {
+                // A wide sum holds raw integers, a DECIMAL's scaled once, as
+                // a cast of the whole sum scales it.
+                let total = match (self.out.op, self.arg_scale) {
+                    (WireAggFunc::WideSum, s @ 1..) => {
+                        BExpr::bin(f64(col(&self.out)), BinOp::Div, float(10f64.powi(i32::from(s))))
                     }
-                    _ => col(&self.out),
+                    _ => f64(col(&self.out)),
                 };
-                BExpr::Case {
-                    branches: vec![(BExpr::bin(col(count), BinOp::Ne, BExpr::LitInt(0)), value)],
-                    else_: Box::new(BExpr::LitNull),
-                }
+                BExpr::bin(total, BinOp::Div, count())
             }
+            _ => col(&self.out),
+        };
+        // NULL on a zero count.
+        let value = match &self.companion {
+            None => value,
+            Some(n) => BExpr::Case {
+                branches: vec![(BExpr::bin(col(n), BinOp::Ne, BExpr::LitInt(0)), value)],
+                else_: Box::new(BExpr::LitNull),
+            },
         };
         let Some([pos, neg]) = &self.infs else {
             return value;

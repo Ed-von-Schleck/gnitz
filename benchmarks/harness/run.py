@@ -27,7 +27,8 @@ from . import counters, disk, profile
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
 WIDTHS = {"U8": 1, "I8": 1, "U16": 2, "I16": 2, "U32": 4, "I32": 4, "F32": 4, "U64": 8, "I64": 8,
-          "F64": 8, "U128": 16, "UUID": 16, "I128": 16, "DATE": 4, "TIMESTAMP": 8, "DECIMAL": 8}
+          "F64": 8, "U128": 16, "UUID": 16, "I128": 16, "DATE": 4, "TIMESTAMP": 8, "DECIMAL": 8,
+          "BOOLEAN": 1}
 
 @dataclass(frozen=True)
 class Regime:

@@ -114,8 +114,8 @@ CREATE VIEW reach AS
 DISTINCT aggregates: every DISTINCT aggregate of one query must read the same argument
 ```
 
-- **`STRING_AGG`, `ARRAY_AGG`, `BOOL_AND`/`BOOL_OR`, percentiles, `STDDEV`,
-  `VARIANCE`, `MEDIAN`** are not available.
+- **`STRING_AGG`, `ARRAY_AGG`, percentiles, `STDDEV`, `VARIANCE`, `MEDIAN`**
+  are not available.
 - **`LAG`, `LEAD`, `NTILE`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`,
   `PERCENT_RANK`, `CUME_DIST`** are not available as window functions.
 

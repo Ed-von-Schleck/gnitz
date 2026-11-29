@@ -26,7 +26,7 @@ from sqlast import (
     NARROW_RANGE, NUMERIC, RANKS, STORED_KEY, TEMPORAL, TEXT, TIMESTAMP, TYPES, Agg, Arith, Between, Case, Cast,
     Cmp, Col, Column, Concat, DateTrunc, Derived, Exists, Extract, Func, InList, InSub, IsNull,
     Join, Like, Lit, Logic, Neg, Not, Order, Quant, Rel, Relation, Scalar, Select, SetOp,
-    family, is_constant, join_type, narrows_int,
+    can_raise, family, is_constant, join_type, narrows_int,
 )
 
 TEXTS = ("", "a", "b", "A", "B", "_", "ab", "a_b", "é", "ba", " a", "b ", "a,b")
@@ -35,6 +35,10 @@ DATE0 = datetime.date(2026, 1, 1)
 TS0 = datetime.datetime(2026, 1, 1)
 PAYLOAD_TYPES = (INT, INT, I32, I16, TEXT, DOUBLE, BOOL, DECIMAL, DEC3, DATE, TIMESTAMP)
 ORDERED = frozenset(TYPES) - {BOOL}                    # types with a range order
+TRUTH_AGGS = ("BOOL_AND", "BOOL_OR")
+# The argument types each aggregate takes; COUNT takes any.
+AGG_TYPES = {"SUM": NUMERIC, "AVG": NUMERIC, "MIN": ORDERED, "MAX": ORDERED,
+             **dict.fromkeys(TRUTH_AGGS, frozenset({BOOL}))}
 # EXTRACT fields: PostgreSQL takes no time-of-day field from a DATE.
 DATE_FIELDS = ("YEAR", "MONTH", "DAY", "DOW", "DOY", "QUARTER")
 TS_FIELDS = DATE_FIELDS + ("HOUR", "MINUTE")
@@ -211,7 +215,10 @@ class Gen:
                 lambda: DateTrunc(self.choice(TRUNC_UNITS), e()),
                 lambda: Cast(e(DATE), TIMESTAMP),
             ]
-        return self.choice(shapes)()
+        out = self.choice(shapes)()
+        # Postgres evaluates a constant while it plans, a CASE branch's too, so
+        # one that can raise raises over no rows, where gnitz evaluates nothing.
+        return self.lit(t) if is_constant(out) and can_raise(out) else out
 
     def integral_shapes(self, scope, t: str, depth: int) -> list:
         e = lambda tt=t: self.expr(scope, tt, depth)   # noqa: E731
@@ -390,8 +397,7 @@ class Gen:
         """An aggregate's argument: mostly a column, now and then an expression."""
         if self.chance(3):
             t = self.choice(sorted(types or TYPES))
-            if t != BOOL:
-                return self.expr(scope, t, 1)
+            return self.pred(scope, 1) if t == BOOL else self.expr(scope, t, 1)
         return self.col(scope, types)
 
     def aggregate_over(self, src, allow_distinct=True):
@@ -409,12 +415,11 @@ class Gen:
         distinct_arg = None
         aggs = []
         for _ in range(self.draw(st.integers(1, 3))):
-            fn = self.choice(("COUNT", "COUNT", "SUM", "MIN", "MAX", "AVG"))
+            fn = self.choice(("COUNT", "COUNT", "SUM", "MIN", "MAX", "AVG", *TRUTH_AGGS))
             if fn == "COUNT" and self.chance(2):
                 aggs.append(Agg("COUNT", None))
                 continue
-            types = NUMERIC if fn in ("SUM", "AVG") else ORDERED if fn in ("MIN", "MAX") else None
-            arg = self.agg_arg(scope, types)
+            arg = self.agg_arg(scope, AGG_TYPES.get(fn))
             if arg is None:
                 aggs.append(Agg("COUNT", None))
                 continue
@@ -506,8 +511,9 @@ class Gen:
         os_ = outer.scope()
         inner = self.rel_src()
         is_ = inner.scope()
-        fn = self.choice(("SUM", "COUNT", "MIN", "MAX"))
-        arg = self.col(is_, NUMERIC if fn == "SUM" else ORDERED - {DOUBLE})
+        fn = self.choice(("SUM", "COUNT", "MIN", "MAX", *TRUTH_AGGS))
+        types = AGG_TYPES.get(fn, ORDERED)
+        arg = self.col(is_, types if fn == "SUM" else types - {DOUBLE})
         if arg is None:
             fn, arg = "COUNT", None
         where = None
@@ -552,7 +558,7 @@ class Gen:
     def window(self, src: Rel, fn: str | None = None) -> Agg:
         scope = src.scope()
         key = src.key()
-        fn = fn or self.choice(("ROW_NUMBER", "RANK", "DENSE_RANK", "SUM", "COUNT", "MIN", "MAX", "AVG"))
+        fn = fn or self.choice(("ROW_NUMBER", "RANK", "DENSE_RANK", "SUM", "COUNT", "MIN", "MAX", "AVG", *TRUTH_AGGS))
         ranked = fn in RANKS
         ordered = ranked or not self.chance(3)
         part = ()
@@ -570,7 +576,7 @@ class Gen:
                 order += tuple(Order(k, False) for k in key)
         arg = None
         if not ranked and not (fn == "COUNT" and self.chance(2)):
-            arg = self.col(scope, NUMERIC if fn in ("SUM", "AVG") else ORDERED)
+            arg = self.col(scope, AGG_TYPES.get(fn, ORDERED))
             if arg is None:
                 fn, arg = "COUNT", None
         return Agg(fn, arg, window=True, partition=part, order=order)

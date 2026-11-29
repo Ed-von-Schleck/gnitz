@@ -83,19 +83,20 @@ impl AggFunc {
             AggFunc::CountPosInf | AggFunc::CountNegInf if src_tc.is_float() => Some(TypeCode::I64),
             AggFunc::FiniteSum if src_tc.is_float() => Some(TypeCode::F64),
             AggFunc::CountPosInf | AggFunc::CountNegInf | AggFunc::FiniteSum => None,
-            // Adding two calendar values, or two truth values, is meaningless.
+            // Adding two calendar values is meaningless; a truth value adds as
+            // 0 or 1, so a sum of them counts the TRUEs.
             AggFunc::Sum => match src_tc {
                 TypeCode::F32 | TypeCode::F64 => Some(TypeCode::F64),
                 TypeCode::U64 | TypeCode::Decimal => Some(src_tc),
-                TypeCode::I8
+                TypeCode::Bool
+                | TypeCode::I8
                 | TypeCode::U8
                 | TypeCode::I16
                 | TypeCode::U16
                 | TypeCode::I32
                 | TypeCode::U32
                 | TypeCode::I64 => Some(TypeCode::I64),
-                TypeCode::Bool
-                | TypeCode::Date
+                TypeCode::Date
                 | TypeCode::Timestamp
                 | TypeCode::U128
                 | TypeCode::UUID

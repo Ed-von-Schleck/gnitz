@@ -52,7 +52,8 @@ def agg(kind, vals):
         return len(live)
     if not live:
         return None
-    return {"SUM": sum, "MIN": min, "MAX": max, "AVG": lambda v: sum(v) / len(v)}[kind](live)
+    return {"SUM": sum, "MIN": min, "MAX": max, "AVG": lambda v: sum(v) / len(v),
+            "BOOL_AND": all, "BOOL_OR": any}[kind](live)
 
 
 def known(op):

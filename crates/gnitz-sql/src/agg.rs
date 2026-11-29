@@ -13,6 +13,8 @@ pub(crate) enum AggFunc {
     Min,
     Max,
     Avg,
+    BoolAnd,
+    BoolOr,
 }
 
 /// An aggregate call's argument. `COUNT(*)` is the only argument-less shape and
@@ -76,12 +78,14 @@ impl<T> AggArg<T> {
 /// The one SQL-name ↔ aggregate map, read in both directions by
 /// [`agg_func_from_name`] and [`agg_func_name`] — a bijection, so a name can
 /// never drift between the two directions.
-const AGG_NAMES: [(&str, AggFunc); 5] = [
+const AGG_NAMES: [(&str, AggFunc); 7] = [
     ("count", AggFunc::Count),
     ("sum", AggFunc::Sum),
     ("min", AggFunc::Min),
     ("max", AggFunc::Max),
     ("avg", AggFunc::Avg),
+    ("bool_and", AggFunc::BoolAnd),
+    ("bool_or", AggFunc::BoolOr),
 ];
 
 /// The names of [`AGG_NAMES`].
@@ -89,8 +93,7 @@ pub(crate) fn agg_names() -> impl Iterator<Item = &'static str> {
     AGG_NAMES.into_iter().map(|(n, _)| n)
 }
 
-/// The `AggFunc` a function name denotes (`count`, `sum`, `min`, `max`, `avg`),
-/// matched case-insensitively without allocating; `None` for any other name.
+/// The `AggFunc` a function name of [`AGG_NAMES`] denotes, matched case-insensitively without allocating; `None` for any other name.
 pub(crate) fn agg_func_from_name(name: &str) -> Option<AggFunc> {
     AGG_NAMES
         .into_iter()
@@ -142,11 +145,20 @@ pub(crate) fn agg_ops(
         AggFunc::Min => (WireAggFunc::Min, None),
         AggFunc::Max => (WireAggFunc::Max, None),
         // A raw SUM is 0 over no non-null row: its count says whether there was one.
-        AggFunc::Sum => (sum, (nullable || ungrouped).then_some(count)),
-        AggFunc::Avg => (avg, Some(count)),
+        // A BOOLEAN sums as its count of TRUEs, so BOOL_OR is SUM's columns,
+        // and BOOL_AND, true while every counted row is, AVG's.
+        AggFunc::Sum | AggFunc::BoolOr => (sum, (nullable || ungrouped).then_some(count)),
+        AggFunc::Avg | AggFunc::BoolAnd => (avg, Some(count)),
+    };
+    // The engine sums a BOOLEAN; SQL's SUM and AVG take none, and a truth
+    // aggregate takes nothing else.
+    let sql_admits = |tc: TypeCode| match func {
+        AggFunc::Sum | AggFunc::Avg => tc != TypeCode::Bool,
+        AggFunc::BoolAnd | AggFunc::BoolOr => tc == TypeCode::Bool,
+        AggFunc::Count | AggFunc::Min | AggFunc::Max => true,
     };
     if let Some(c) = arg
-        && ops.0.output_type(c.ty.tc).is_none()
+        && !(sql_admits(c.ty.tc) && ops.0.output_type(c.ty.tc).is_some())
     {
         return Err(GnitzSqlError::rejected(format!(
             "{}: not supported on {} column '{}'",
@@ -171,15 +183,6 @@ pub(crate) fn agg_col_def(op: WireAggFunc, src: Option<&ColumnDef>, ungrouped: b
 pub(crate) fn group_pk_def() -> ColumnDef {
     let col = ReduceOutSlot::SYNTHETIC_KEY_COL;
     ColumnDef::new("_group_pk", col.type_code, col.nullable).hidden()
-}
-
-/// AVG divides to F64; every other aggregate renders its raw value type.
-pub(crate) fn agg_view_type(func: AggFunc, raw: ColType) -> ColType {
-    if func == AggFunc::Avg {
-        ColType::of(TypeCode::F64)
-    } else {
-        raw
-    }
 }
 
 #[cfg(test)]

@@ -539,6 +539,11 @@ class SQLite(RefDialect):
             raise Abstain(f"SQLite has no {e.name}")
         return super().e_Func(e)
 
+    def e_Agg(self, e):
+        # No BOOL_AND/BOOL_OR; a BOOLEAN is an INTEGER 0 or 1 here, ordered as FALSE < TRUE.
+        truth = {"BOOL_AND": "MIN", "BOOL_OR": "MAX"}.get(e.fn)
+        return super().e_Agg(dataclasses.replace(e, fn=truth) if truth else e)
+
     def e_Extract(self, e):
         raise Abstain("SQLite has no EXTRACT")
 
