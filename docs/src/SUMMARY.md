@@ -30,3 +30,4 @@
 
 - [The shell](clients/shell.md)
 - [Python](clients/python.md)
+- [Mirrors](clients/mirrors.md)

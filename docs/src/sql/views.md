@@ -143,7 +143,9 @@ positive for copies of a row added and negative for copies removed — `+1` and
 fixed order, so a copy built from a feed has to sum the weights of each row
 (see [Rows that repeat](../concepts/keys.md#rows-that-repeat)). The shell's
 [`\watch`](../clients/shell.md#watching-a-view) prints the changes, and the
-Python client [reads them](../clients/python.md#following-a-view).
+Python client [reads them](../clients/python.md#following-a-view) or keeps a
+[mirror](../clients/mirrors.md) of the view: a copy that answers reads inside
+the application's process.
 
 ```sql
 CREATE VIEW order_feed WITH (delta = '32 MB') AS SELECT id, customer, amount FROM orders;
@@ -151,7 +153,7 @@ CREATE VIEW order_feed WITH (delta = '32 MB') AS SELECT id, customer, amount FRO
 
 The feed keeps changes up to its size, and only until the server restarts. A
 client that falls further behind is told so, and must read the whole view
-again.
+again; a mirror does that by itself.
 
 ### Capacity
 

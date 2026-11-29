@@ -108,33 +108,15 @@ seconds for some. `subscription(sql)` plans a `SELECT` over the view that keeps
 only some of its rows and columns, as the shell's `\watch SELECT` does, and
 returns the view's id, a schema and a `spec` to pass to either call.
 
-A *mirror* keeps local copies of delta-fed views in a directory and answers
-reads of them — `execute_sql`, `scan` — in this process, as of the last `sync`,
-without asking the server; reads of anything else still go to the server:
+A [mirror](mirrors.md) keeps a copy of a delta-fed view on local disk and
+answers reads of it in this process, without asking the server:
 
 ```python
 conn.mirror_at("/var/cache/myapp/gnitz")
 conn.mirror_view("order_feed")
-conn.mirror_subscription("big_orders", "SELECT id, amount FROM order_feed WHERE amount > 100")
-conn.sync()
-conn.execute_sql("SELECT * FROM _local.big_orders")
+conn.sync()                                   # fetch the changes since
+conn.execute_sql("SELECT * FROM order_feed")  # answered from the copy
 ```
-
-`mirror_subscription` mirrors only what a `SELECT` over one view keeps, under
-an *alias* in the schema `_local`. The server holds no such relation, so an
-alias is read only off its copy. A read of `order_feed` itself still returns
-the whole view.
-
-When the feed can no longer bring a copy up to date, the copy is discarded and
-read whole again. That view's entry in `sync().mirrored` has `reseeded` set,
-and anything the application built from the copy must be rebuilt.
-
-A copy does not show this connection's own writes until a `sync` carries them.
-`mirror_at(path, read_your_writes=True)` makes every read show the writes this
-connection has sent: until a `sync` carries them, a read of a
-mirrored view goes to the server, and a read of an alias raises
-`GnitzMirrorBehindError`. Writes through other connections are not this
-connection's.
 
 ## Transactions
 
@@ -151,7 +133,9 @@ run the transaction again.
 ## Errors
 
 A failed request raises a `gnitz.GnitzError`; an argument the client rejects
-before sending raises a `TypeError` or `ValueError`:
+before sending raises a `TypeError` or `ValueError`. A `GnitzClient` runs one
+call at a time, and a call from another thread while one runs raises
+`RuntimeError`:
 
 | Exception | Meaning |
 |---|---|
@@ -161,10 +145,10 @@ before sending raises a `TypeError` or `ValueError`:
 | — `GnitzDataError` | A value the request computes has none, such as a division by zero; nothing was written. |
 | — `GnitzConflictError` | Nothing was written; run it again. |
 | — `GnitzSalFullError` | The server's log had no room for the request; run it again. |
-| — `GnitzMirrorBehindError` | A [mirror](#following-a-view) alias's copy is not up to date for the read yet; `sync()` and read it again. |
+| — `GnitzMirrorBehindError` | A [mirror](mirrors.md#reading-your-own-writes) alias's copy is not up to date for the read yet; `sync()` and read it again. |
 | — `GnitzDeltaExpiredError` | A [delta feed](../sql/views.md#delta-feeds) no longer holds the changes since this cursor; discard what was built from it and read the view whole again. |
 | `GnitzConnectionError` | The connection is unusable: it failed, was lost, or was closed. |
-| `GnitzMirrorPoisonedError` | A [mirror](#following-a-view) may be torn; recovery is `close_mirror()` and nothing else. |
+| `GnitzMirrorPoisonedError` | A [mirror](mirrors.md#stopping) may be torn; recovery is `close_mirror()` and nothing else. |
 
 ## asyncio
 

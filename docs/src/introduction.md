@@ -19,7 +19,9 @@ row carries an integer *weight*, the number of copies of it, and every write is
 a change to those weights — an insert adds `+1`, a delete `-1`, and an update
 both, `-1` for the old row and `+1` for the new. You rarely see the weights
 directly; they show up when you follow a view's changes as a
-[delta feed](sql/views.md#delta-feeds).
+[delta feed](sql/views.md#delta-feeds). A delta feed also keeps a
+[mirror](clients/mirrors.md) current: a copy of a view inside a client's
+process, which answers reads of it without asking the server.
 
 gnitz is **pre-alpha**. The server runs on one Linux host and stores its data
 on local disk; the shell also runs on macOS. A client and the server it
