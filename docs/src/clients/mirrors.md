@@ -7,7 +7,8 @@ current, so updating it costs what changed, not the size of the view. While
 the server is unreachable, the copy keeps answering with the rows it last
 received.
 
-The Python client mirrors; the shell does not.
+The Python and [Rust](rust.md#mirrors) clients mirror; the shell does not.
+This page names the Python client's calls.
 
 ## Mirroring a view
 

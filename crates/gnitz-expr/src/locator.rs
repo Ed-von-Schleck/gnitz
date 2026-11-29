@@ -130,6 +130,21 @@ impl ColumnLocator {
         }
     }
 
+    /// The fixed-width value in `row`, native and zero-extended from its width:
+    /// the form [`gnitz_wire::ValueText`] prints. A STRING/BLOB has no such value.
+    #[inline(always)]
+    pub fn native_u128(&self, mb: &impl RowSource, row: usize) -> u128 {
+        let cell = self.bytes(mb, row);
+        match *self {
+            ColumnLocator::Pk { type_code, .. } => gnitz_wire::decode_opk_u128(cell, type_code),
+            ColumnLocator::Payload { .. } => {
+                let mut native = [0u8; 16];
+                native[..cell.len()].copy_from_slice(cell);
+                u128::from_le_bytes(native)
+            }
+        }
+    }
+
     /// The ≤8-byte integer value in `row`, widened to `i64`. `fi` is the
     /// column's own type.
     #[inline(always)]

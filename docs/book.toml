@@ -8,3 +8,7 @@ edit-url-template = "https://github.com/Ed-von-Schleck/gnitz/edit/main/docs/src/
 site-url = "/gnitz/"
 additional-css = ["assets/gnitz.css"]
 additional-js = ["assets/gnitz.js"]
+
+# The playground has none of gnitz's crates, so a Rust example cannot run there.
+[output.html.playground]
+runnable = false

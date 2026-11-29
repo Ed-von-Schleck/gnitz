@@ -113,7 +113,7 @@ impl Schema {
     /// the position in the full schema, so a hidden column does not shift the
     /// ones after it.
     #[inline]
-    pub fn visible_columns(&self) -> impl Iterator<Item = (usize, &ColumnDef)> {
+    pub fn visible_columns(&self) -> impl DoubleEndedIterator<Item = (usize, &ColumnDef)> {
         self.columns.iter().enumerate().filter(|(_, c)| !c.is_hidden)
     }
 

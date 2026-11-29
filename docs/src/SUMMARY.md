@@ -33,4 +33,5 @@
 
 - [The shell](clients/shell.md)
 - [Python](clients/python.md)
+- [Rust](clients/rust.md)
 - [Mirrors](clients/mirrors.md)

@@ -287,31 +287,25 @@ fn cell_to_py(
     if loc.is_null(batch, row) {
         return Ok(py.None());
     }
-    let mut scratch = [0u8; 16];
-    let b = loc.native_le_bytes(batch, row, &mut scratch);
-    let int = || {
-        loc.decode_i64(
-            batch,
-            row,
-            gnitz_wire::FixedInt::from_type_code(ty.tc).expect("an integer-stored type"),
-        )
-    };
+    let v = loc.native_u128(batch, row);
+    // Each truncating cast is exact: `v` is a value of the column's own type,
+    // zero-extended.
     Ok(match ty.tc {
-        TypeCode::U8 | TypeCode::U16 | TypeCode::U32 | TypeCode::U64 => (int() as u64).into_py_any(py)?,
-        TypeCode::I8 | TypeCode::I16 | TypeCode::I32 | TypeCode::I64 => int().into_py_any(py)?,
-        TypeCode::Bool => (b[0] != 0).into_py_any(py)?,
-        TypeCode::F32 => f32::from_le_bytes(b.try_into().unwrap()).into_py_any(py)?,
-        TypeCode::F64 => f64::from_le_bytes(b.try_into().unwrap()).into_py_any(py)?,
-        TypeCode::U128 => u128::from_le_bytes(b.try_into().unwrap()).into_py_any(py)?,
-        TypeCode::I128 => i128::from_le_bytes(b.try_into().unwrap()).into_py_any(py)?,
-        TypeCode::UUID => PyString::new(
-            py,
-            write_uuid(u128::from_le_bytes(b.try_into().unwrap()), &mut [0; VALUE_TEXT_MAX]),
-        )
-        .into_any()
-        .unbind(),
+        TypeCode::U8 | TypeCode::U16 | TypeCode::U32 | TypeCode::U64 => (v as u64).into_py_any(py)?,
+        TypeCode::I8 => (v as i8).into_py_any(py)?,
+        TypeCode::I16 => (v as i16).into_py_any(py)?,
+        TypeCode::I32 => (v as i32).into_py_any(py)?,
+        TypeCode::I64 => (v as i64).into_py_any(py)?,
+        TypeCode::Bool => (v != 0).into_py_any(py)?,
+        TypeCode::F32 => f32::from_bits(v as u32).into_py_any(py)?,
+        TypeCode::F64 => f64::from_bits(v as u64).into_py_any(py)?,
+        TypeCode::U128 => v.into_py_any(py)?,
+        TypeCode::I128 => (v as i128).into_py_any(py)?,
+        TypeCode::UUID => PyString::new(py, write_uuid(v, &mut [0; VALUE_TEXT_MAX]))
+            .into_any()
+            .unbind(),
         TypeCode::Date => {
-            let days = int();
+            let days = i64::from(v as i32);
             let (y, m, d) = gnitz_wire::civil_from_days(days);
             if PY_YEARS.contains(&y) {
                 PyDate::new(py, y as i32, m as u8, d as u8)?.into_any().unbind()
@@ -320,7 +314,7 @@ fn cell_to_py(
             }
         }
         TypeCode::Timestamp => {
-            let micros = int();
+            let micros = v as i64;
             let (days, h, mi, s, us) = gnitz_wire::split_micros(micros);
             let (y, m, d) = gnitz_wire::civil_from_days(days);
             if PY_YEARS.contains(&y) {
@@ -335,7 +329,7 @@ fn cell_to_py(
             static DECIMAL: PyOnceLock<Py<PyType>> = PyOnceLock::new();
             let decimal = DECIMAL.import(py, "decimal", "Decimal")?;
             decimal
-                .call1((write_decimal(int(), ty.scale, &mut [0; VALUE_TEXT_MAX]),))?
+                .call1((write_decimal(v as i64, ty.scale, &mut [0; VALUE_TEXT_MAX]),))?
                 .unbind()
         }
         // CPython validates the UTF-8 and raises `UnicodeDecodeError`.

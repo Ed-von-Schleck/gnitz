@@ -34,7 +34,7 @@ use std::sync::Arc;
 
 use gnitz_core::{CatalogRelation, ClientError, DEFAULT_PAGE_ROWS, GnitzClient, RelName, Schema, ZSetBatch};
 use gnitz_foundation::posix_io::{create_dir_all_durable, fsync_dir, write_file_durable};
-use gnitz_wire::{FixedInt, PUBLIC_SCHEMA, RelClass, SYSTEM_SCHEMA, WireConflictMode};
+use gnitz_wire::{PUBLIC_SCHEMA, RelClass, SYSTEM_SCHEMA, WireConflictMode};
 
 use manifest::{Manifest, TableEntry, ViewEntry};
 
@@ -68,7 +68,14 @@ macro_rules! dump_error_from {
     )*};
 }
 
-dump_error_from!(String, &str, ClientError, std::io::Error, gnitz_sql::GnitzSqlError);
+dump_error_from!(
+    String,
+    &str,
+    ClientError,
+    std::io::Error,
+    gnitz_sql::GnitzSqlError,
+    gnitz_core::ValueError
+);
 
 impl From<parquet::errors::ParquetError> for DumpError {
     fn from(e: parquet::errors::ParquetError) -> Self {
@@ -374,14 +381,10 @@ async fn held_rows(client: &mut GnitzClient, rel: &CatalogRelation) -> Result<u6
     let [gnitz_sql::SqlResult::Rows(reply)] = &results[..] else {
         return Err(DumpError::from("a count that answered no rows"));
     };
-    let schema = reply.batch.schema();
-    let mut cells = schema.visible_columns();
-    match (cells.next(), cells.next(), reply.batch.len()) {
-        (Some((ci, _)), None, 1) => {
-            let count = schema
-                .layout()
-                .locate(ci)
-                .decode_i64(&reply.batch.view(), 0, FixedInt::I64);
+    let rows: Vec<_> = reply.batch.rows().collect();
+    match (&rows[..], reply.batch.schema().visible_columns().count()) {
+        ([row], 1) => {
+            let count: i64 = row.get(0)?;
             Ok(count as u64)
         }
         _ => Err(DumpError::from("a count that is not one cell")),

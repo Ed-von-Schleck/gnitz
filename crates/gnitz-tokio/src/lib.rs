@@ -178,3 +178,9 @@ impl AsyncClient {
 /// in a call's closure ends it, and every call outstanding or made after is
 /// `Closed`.
 pub type Connection = BoxFut<'static, ()>;
+
+/// The documentation's Rust page, whose examples run as this crate's doctests,
+/// each against a server of its own.
+#[cfg(all(doctest, feature = "integration"))]
+#[doc = include_str!("../../../docs/src/clients/rust.md")]
+struct RustPage;

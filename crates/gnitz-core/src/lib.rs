@@ -1,6 +1,6 @@
 //! The gnitz client core: the connection to a server and the wire protocol it
-//! speaks, the client-side schema and batch, the DDL and transaction verbs,
-//! and the mirror state machine.
+//! speaks, the client-side schema and batch and the typed values its rows read
+//! as, the DDL and transaction verbs, and the mirror state machine.
 //!
 //! A module's unit tests sit in the `tests/` directory beside it; tests no single
 //! module owns — the client against a real server, gated on the `integration`
@@ -17,6 +17,7 @@ mod mirror;
 mod pushed;
 pub mod recording;
 mod rel_name;
+mod row;
 mod schema;
 mod snapshot;
 #[cfg(all(test, feature = "integration"))]
@@ -37,6 +38,7 @@ pub use host::{BlockingHost, BoxFut, Host, Job, Op, Pending, Promise, Sent, bloc
 pub use mirror::{MirrorReads, MirrorStore, Planner, PollOutcome, PollResult, Subscription};
 pub use pushed::{Delivery, Pushed, Synced};
 pub use rel_name::RelName;
+pub use row::{ColumnIndex, Date, Decimal, FromValue, Row, Timestamp, Uuid, Value, ValueError};
 pub use schema::{Schema, sys_schema};
 pub use snapshot::DEFAULT_PAGE_ROWS;
 pub use transport::{ClientTransport, Interest};

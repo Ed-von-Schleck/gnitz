@@ -923,6 +923,7 @@ version = "0.1.10"
 dependencies = [
  "gnitz-core",
  "gnitz-mirror",
+ "gnitz-sql",
  "gnitz-test-harness",
  "gnitz-wire",
  "libc",

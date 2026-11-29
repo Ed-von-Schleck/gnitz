@@ -39,6 +39,9 @@ fn every_locator_read_agrees_with_the_values_encoding() {
                     "{label}"
                 );
                 assert_eq!(loc.native_le_bytes(&v, row, &mut [0u8; 16]), &native[..], "{label}");
+                let mut wide = [0u8; 16];
+                wide[..w].copy_from_slice(native);
+                assert_eq!(loc.native_u128(&v, row), u128::from_le_bytes(wide), "{label}");
                 assert_eq!(loc.is_null(&v, row), loc == from_payload && row % 3 == 0, "{label}");
                 let Some(fi) = FixedInt::from_type_code(tc) else {
                     continue;

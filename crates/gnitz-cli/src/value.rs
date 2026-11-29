@@ -18,12 +18,7 @@ fn write_cell(out: &mut String, batch: &impl RowSource, loc: ColumnLocator, ty: 
                 .iter()
                 .try_for_each(|byte| write!(out, "{byte:02x}"))
         }
-        _ => {
-            let (mut scratch, mut native) = ([0u8; 16], [0u8; 16]);
-            let b = loc.native_le_bytes(batch, row, &mut scratch);
-            native[..b.len()].copy_from_slice(b);
-            write!(out, "{}", ValueText(ty, u128::from_le_bytes(native)))
-        }
+        _ => write!(out, "{}", ValueText(ty, loc.native_u128(batch, row))),
     };
 }
 
