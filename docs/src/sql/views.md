@@ -129,7 +129,7 @@ What is refused is listed under [Limitations](limitations.md).
 | Option | Effect |
 |---|---|
 | `delta = '<size>'` | Keep the view's recent changes, up to the size in memory on each [worker](../ops/deployment.md), as a [delta feed](#delta-feeds). |
-| `capacity = '<size>'` | Bound the view's stored rows on each worker; see below. A view cannot have both. |
+| `capacity = '<size>'` | Keep full rows up to the size on disk on each worker and recompute the rest when read; see [Capacity](#capacity). It cannot be combined with `delta`. |
 | `compress = true` | The view's text and byte values are compressed on disk, where that saves space. |
 
 Sizes are written `'512 KB'`, `'32 MB'`, `'1 GB'`; a kilobyte is 1024 bytes.
@@ -153,12 +153,42 @@ again.
 
 ### Capacity
 
-A view with `capacity` keeps at most that many bytes of rows per worker in
-full; past it, rows are stored as keys only and read back by recomputing them
-from the view's sources. The view stays exact; reads of evicted rows cost more.
-No other view can read a capacity-bounded view, and it cannot be indexed.
+A view stores a full copy of each of its rows. With `capacity`, once a
+worker's share of the view takes more than that size on disk, the server
+rewrites ranges of the view's keys, the range whose last write is oldest
+first, until the view fits again. In a rewritten range, all the rows under
+one key become a single key-only row: the key and the number of rows it
+stands for, with no column values. A read that reaches a key-only row
+recomputes that key's rows from the view's sources, so reads return the same
+rows as without the option, at a higher cost.
 
 ```sql
-CREATE VIEW recent_orders WITH (capacity = '4 MB') AS
-    SELECT id, amount FROM orders WHERE amount > 0;
+CREATE VIEW customer_orders WITH (capacity = '64 MB') AS
+    SELECT c.id, c.name, c.region, o.id AS order_id, o.amount
+    FROM customers c JOIN orders o ON o.customer = c.id;
 ```
+
+The body must be a filter and projection over one table or view, or an inner
+equality join of two relations, `IN` and `EXISTS` included. Aggregates,
+`DISTINCT`, set operations, outer, range and cross joins, top-N, window
+functions and self-joins are refused, and so is a filter over a stream, which
+keeps no rows to recompute from; a join with a stream is accepted. No view can
+read a bounded view, and it cannot be indexed.
+
+A read by key recomputes the rows at that key only; a full scan, an aggregate,
+or a filter on a column other than the key recomputes every key-only row it
+covers. Recomputed rows are not stored again, and reads have no say in which
+ranges are rewritten. The option suits a
+view whose key grows over time, such as a `SERIAL` id, and whose recent rows
+are the ones read.
+
+The bound covers the view's own rows on each worker, so the server as a whole
+holds up to the capacity times the number of workers; what a join keeps of its
+inputs is not bounded. A key-only row still takes its key plus 8 bytes for
+the count, so a view with many keys cannot shrink below that.
+
+Use `capacity` on a view that is large on disk and read mostly by key, such as
+a join that copies wide columns from both sides. It saves little on a view
+whose rows are not much wider than their key, and a view read in full often
+pays for every key-only row on each read. `gnitz-server --disk-usage` shows,
+per store, how many files hold key-only rows.

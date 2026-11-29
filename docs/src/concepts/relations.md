@@ -30,7 +30,8 @@ time and follows what a write changes: a one-row write to a large table costs
 a filtered or aggregated view about as much as one to a small table, while a
 write to one side of a join costs as much as the rows it matches on the other.
 The price is space: the engine keeps state for each view — its own rows, and
-what a join or an aggregate needs of its inputs — on disk.
+what a join or an aggregate needs of its inputs — on disk. Some views can
+bound their own rows with [`capacity`](../sql/views.md#capacity).
 
 ## Plain `SELECT`
 
