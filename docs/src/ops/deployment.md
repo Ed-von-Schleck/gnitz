@@ -36,7 +36,7 @@ and placement at boot.
 Changing the worker count is safe: a boot at a different count first
 redistributes the stored data onto the new count.
 
-## Stopping
+## Durability and stopping
 
 Every write to a table is appended to the server's write-ahead log and synced
 to disk before it is acknowledged. A *checkpoint* persists the stored tables

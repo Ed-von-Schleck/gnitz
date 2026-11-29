@@ -73,8 +73,9 @@ for i in range(4, 1000):
 conn.push(table_id, batch)
 ```
 
-A push upserts: a row whose key already exists replaces it. `mode="error"`
-refuses the batch instead, as `INSERT` does. To delete rows by key:
+A push into a table upserts: a row whose key already exists replaces it.
+`mode="error"` refuses the batch instead, as `INSERT` does. To delete rows by
+key:
 
 ```python
 conn.delete(table_id, schema, [4, 5, 6])
@@ -82,6 +83,43 @@ conn.delete(table_id, schema, [4, 5, 6])
 
 `scan(table_id, schema)` reads a whole table or view, and `seek(table_id,
 schema, key)` one row by its key.
+
+## Following a view
+
+A view with a [delta feed](../sql/views.md#delta-feeds) can be read as its
+changes. `delta_read` without a cursor returns the whole view and a cursor;
+given that cursor, it returns the changes since, each row with its `_weight`,
+negative for a removed copy, and the next cursor:
+
+```python
+conn.execute_sql("CREATE VIEW order_feed WITH (delta = '32 MB') AS SELECT id, amount FROM orders")
+view_id, schema = conn.resolve_table("order_feed")
+rows, cursor = conn.delta_read(view_id, schema)
+...
+changes, cursor = conn.delta_read(view_id, schema, cursor)
+```
+
+A cursor the feed no longer covers raises `GnitzDeltaExpiredError`: discard
+what was built from the view and read it whole again. `subscribe` reads as
+`delta_read` does and keeps the connection subscribed, so that `sync(wait=…)`
+returns the changes of every subscription at once, waiting up to `wait`
+seconds for some. `subscription(sql)` plans a `SELECT` over the view that keeps
+only some of its rows and columns, as the shell's `\watch SELECT` does, and
+returns the view's id, a schema and a `spec` to pass to either call.
+
+A *mirror* keeps local copies of delta-fed views in a directory and answers
+reads of them — `execute_sql`, `scan` — in this process, as of the last `sync`,
+without asking the server:
+
+```python
+conn.mirror_at("/var/cache/myapp/gnitz")
+conn.mirror_view("order_feed")
+conn.sync()
+```
+
+When the feed can no longer bring a copy up to date, the copy is discarded and
+read whole again. `sync` reports that as `reseeded` on the view's entry in its
+result's `mirrored`, and anything the application built from the copy must be rebuilt.
 
 ## Transactions
 
@@ -110,7 +148,7 @@ before sending raises a `TypeError` or `ValueError`:
 | — `GnitzSalFullError` | The server's log had no room for the request; run it again. |
 | — `GnitzDeltaExpiredError` | A [delta feed](../sql/views.md#delta-feeds) no longer holds the changes since this cursor; discard what was built from it and read the view whole again. |
 | `GnitzConnectionError` | The connection is unusable: it failed, was lost, or was closed. |
-| `GnitzMirrorPoisonedError` | A mirror — a local copy of a view kept up to date from its delta feed — may be torn; recovery is `close_mirror()` and nothing else. |
+| `GnitzMirrorPoisonedError` | A [mirror](#following-a-view) may be torn; recovery is `close_mirror()` and nothing else. |
 
 ## asyncio
 

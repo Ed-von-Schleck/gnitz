@@ -37,9 +37,9 @@ SELECT * FROM payments;
 - **Length limits.** `VARCHAR(n)` and `CHAR(n)` accept the length and do not
   enforce it; they are `TEXT`.
 - **`DECIMAL`.** The value is a 64-bit integer counting units of
-  10<sup>-s</sup>, so `p` is at most 18, and a value is bounded only by what 64
-  bits hold, not by `p`; arithmetic whose result does not fit is an error
-  ([Functions](functions.md#operators)). `DECIMAL` needs an explicit
+  10<sup>-s</sup>, so `p` is at most 18. `p` is not enforced: a value is bounded
+  only by what 64 bits hold at scale `s`; arithmetic whose result does not fit
+  is an error ([Functions](functions.md#operators)). `DECIMAL` needs an explicit
   precision; `DECIMAL(p)` has scale 0. Two `DECIMAL`s of different scales, or
   a `DECIMAL` and an integer, are compared, joined on and combined by `UNION`,
   `INTERSECT` or `EXCEPT` exactly, at the finer of the two scales; a value that
@@ -55,7 +55,7 @@ SELECT * FROM payments;
   the scale it is written with, as in PostgreSQL: `0.1` has scale 1, `1.50` scale 2,
   `1.5e-3` scale 4 and `1e3` scale 0, so `3 * 0.1` is exactly `0.3`. A number
   with more than 18 fractional digits, or too large for 64 bits at its scale,
-  is a `DOUBLE`, and so is `CAST(0.1 AS DOUBLE)`.
+  is a `DOUBLE`; write `CAST(0.1 AS DOUBLE)` for a float constant.
 - **128-bit types.** `UUID`, `HUGEINT` and `UHUGEINT` columns cannot yet be
   used in an expression; see [Limitations](limitations.md#expressions) for
   what they do support.

@@ -124,8 +124,7 @@ raise the same errors rather than returning `NULL`. A float cast to an integer
 is rounded to the nearest integer, and a value halfway between two to the even
 one: 2.5 becomes 2, 3.5 becomes 4 and -2.5 becomes -2. A `DECIMAL`, a
 literal such as `2.5` included, is rounded half away from zero:
-`CAST(2.5 AS INT)` is 3 and `CAST(-2.5 AS INT)` is -3. A cast of a constant is
-a constant, so it can be an `INSERT … VALUES` cell.
+`CAST(2.5 AS INT)` is 3 and `CAST(-2.5 AS INT)` is -3.
 
 ```sql
 SELECT CAST(n AS TEXT), CAST('12' AS BIGINT), TRY_CAST('12' AS BIGINT), CAST(ts AS DATE), CAST(x AS BIGINT) FROM t;

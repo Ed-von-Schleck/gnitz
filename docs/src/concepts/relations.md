@@ -2,7 +2,7 @@
 
 gnitz has three kinds of relation.
 
-| | Holds rows | Written by | Read by `SELECT` | Read in a view body |
+| | Holds rows | Written by | Read by a plain `SELECT` | Read in a view body |
 |---|---|---|---|---|
 | **Table** | yes | `INSERT`, `UPDATE`, `DELETE`, pushes | yes | yes |
 | **View** | yes, maintained | the engine | yes | yes |
@@ -19,9 +19,9 @@ A table is what you would expect: rows with a primary key, written by
 ## Views
 
 Every view is materialized. `CREATE VIEW` computes the view once from what its
-sources hold, and from then on each write to a source is turned into the change
-it makes to the view, which is applied to the view's stored rows. Reading a view
-reads those rows.
+sources hold — nothing, if they are still empty — and from then on each write
+to a source is turned into the change it makes to the view, which is applied to
+the view's stored rows. Reading a view reads those rows.
 
 A view may read tables, streams and other views. Its cost is paid at write
 time and follows what a write changes: a one-row write to a large table costs
@@ -30,14 +30,12 @@ write to one side of a join costs as much as the rows it matches on the other.
 The price is space: the engine keeps state for each view — its own rows, and
 what a join or an aggregate needs of its inputs — on disk.
 
-A view can be created before or after its sources hold data. Creating it over
-existing data computes it from that data first.
-
 ## Plain `SELECT`
 
 A plain `SELECT`, one outside a view, reads one table or view: it can filter,
-group, aggregate, sort and limit, but it does not join. The idea is that a
-query worth asking repeatedly is worth maintaining:
+group, aggregate, sort and limit, but it derives nothing new: no join, set
+operation, subquery or window function. The idea is that a query worth asking
+repeatedly is worth maintaining:
 
 ```sql
 CREATE TABLE customers (id BIGINT PRIMARY KEY, name TEXT, region TEXT);

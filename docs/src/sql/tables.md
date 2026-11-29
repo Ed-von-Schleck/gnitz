@@ -72,13 +72,17 @@ There are no column defaults and no `CHECK` constraints.
 | `replicated = true` | Every [worker](../concepts/keys.md#every-table-has-a-primary-key) holds a full copy, so a join against it needs no rows moved between workers, while every write to it is made on every worker. For small tables that many views join against. |
 | `compress = true` | Text and byte values are compressed on disk, where that saves space. |
 
+```sql
+CREATE TABLE regions (id INT PRIMARY KEY, name TEXT) WITH (replicated = true);
+```
+
 `CLUSTER BY a, b, …` names a leading prefix of the primary key to distribute
-rows by, so that rows sharing it live on the same worker:
+rows by, so that rows sharing it live on the same worker, and a read that fixes
+the prefix, such as `WHERE sensor = 3`, asks that one worker:
 
 ```sql
 CREATE TABLE readings (sensor INT, at TIMESTAMP, value DOUBLE, PRIMARY KEY (sensor, at))
     CLUSTER BY sensor;
-CREATE TABLE regions (id INT PRIMARY KEY, name TEXT) WITH (replicated = true);
 ```
 
 ## `ALTER TABLE`
@@ -97,8 +101,8 @@ already there have no value for it. A column's type cannot be changed, and
 
 ## Indexes
 
-An index lets a plain `SELECT` find rows by a column other than the primary
-key without a scan. Indexed columns must be of a key type.
+An index on a table or a view lets a plain `SELECT` find rows by a column other
+than the primary key without a scan. Indexed columns must be of a key type.
 
 ```sql
 CREATE INDEX wallets_by_owner ON wallets (owner);

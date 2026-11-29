@@ -71,7 +71,7 @@ CREATE VIEW customer_totals AS
 ```
 
 **Top-N** — `ORDER BY … LIMIT n [OFFSET m]` keeps the first `n` rows in that
-order. A view is an unordered set, so `ORDER BY` without `LIMIT` is refused;
+order. A view's rows have no order, so `ORDER BY` without `LIMIT` is refused;
 order when you read instead. `LIMIT` needs an `ORDER BY`.
 
 ```sql
@@ -98,13 +98,17 @@ that bounds a `ROW_NUMBER` used nowhere else, as in `largest_per_customer`
 above: that view keeps only the top rows of each partition and needs no such
 pass.
 An aggregate over a window with no `ORDER BY` needs its `PARTITION BY` columns
-to be `NOT NULL`. A window takes no frame clause (`ROWS BETWEEN …`).
+to be `NOT NULL`. `ROW_NUMBER` breaks ties by its input's unique row key, so
+its input needs one, as a table, a grouping or a `DISTINCT` has: it is refused
+over a stream, a join or a `UNION ALL`, and over a view that passes their rows
+through ungrouped. A window takes no frame clause (`ROWS BETWEEN …`).
 
 **The current time** — `NOW()` (or `CURRENT_TIMESTAMP`) is allowed in a view's
 `WHERE`, in one `AND`-ed condition that compares it with an expression over
 the columns of one relation. A time range bounded at both ends is therefore
 two views, the outer one reading the inner. Such a view changes as time
-passes: rows enter and leave it as the clock crosses their bound. With no
+passes: rows enter and leave it as the clock crosses their bound, and the
+server advances the clock once a second while any view reads it. With no
 `INTERVAL` type, a duration is written in microseconds:
 
 ```sql
@@ -133,7 +137,8 @@ A view with `delta` keeps its recent changes so a client can follow them
 instead of re-reading the view: each change arrives as rows with weights,
 positive for copies of a row added and negative for copies removed — `+1` and
 `-1` where the view holds each row once. The shell's
-[`\watch`](../clients/shell.md#watching-a-view) prints them.
+[`\watch`](../clients/shell.md#watching-a-view) prints them, and the Python
+client [reads them](../clients/python.md#following-a-view).
 
 ```sql
 CREATE VIEW order_feed WITH (delta = '32 MB') AS SELECT id, customer, amount FROM orders;

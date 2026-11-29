@@ -19,7 +19,7 @@ gnitz-server --backup-dir=/srv/gnitz-backups /var/lib/gnitz /run/gnitz/gnitz.soc
 gnitz /run/gnitz/gnitz.sock -c '\backup nightly-2026-11-26'
 ```
 
-The server checkpoints and copies the data directory's stores into
+The server checkpoints and copies the tables, views and indexes it stores into
 `/srv/gnitz-backups/nightly-2026-11-26`, which must already exist; its
 write-ahead log, its TLS certificate and key and its workers' logs are not
 copied. The copy holds every write acknowledged before the request, as one
@@ -58,7 +58,7 @@ fails partway leaves what it created; restore into a fresh database again.
 A data directory is stamped with the storage format of the release that last
 opened it. A release with the same format opens it in place; just install the
 new binaries, and new clients with them, since a server refuses a client of
-another protocol version.
+another release.
 
 A release whose format changed refuses an older data directory at boot with
 exit code 65, naming both releases, and changes none of its files. Move the

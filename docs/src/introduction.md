@@ -2,13 +2,13 @@
 
 gnitz is a SQL database whose views are all **materialized and incrementally
 maintained**. A view is computed when it is created, and from then on every
-write to a table it reads updates it by the change alone: the cost of a write
-follows how much it changes, not how much data the view covers.
-Reading a view reads its stored rows, which already reflect every
+write to a table it reads updates it by applying only what the write changed:
+the cost of a write follows how much it changes, not how much data the view
+covers. Reading a view reads its stored rows, which already reflect every
 acknowledged write.
 
 The other side of that trade is that a plain `SELECT` — a query outside a
-view — is deliberately small. It reads one table or view, with a filter,
+view — is deliberately limited. It reads one table or view, with a filter,
 grouping, ordering and a limit. Anything that would derive a new relation — a
 join, a window function, an `IN` or `EXISTS` subquery — goes into a view, where
 the engine keeps it up to date instead of recomputing it on every read.

@@ -23,11 +23,12 @@ Network clients speak TLS only. The server's certificate is either
   from Let's Encrypt; or
 - **minted by the server**: without `--tls-cert`, it writes a self-signed
   certificate covering loopback and every `--tls-name` to
-  `<data_dir>/tls_cert.pem` and keeps it across restarts. Clients trust it by
-  a copy of that file. A kept certificate that does not cover every
-  `--tls-name` refuses the boot: delete `tls_cert.pem` and `tls_key.pem` to
-  mint a new one, and hand clients the new copy. A bind to one specific
-  non-loopback address needs a `--tls-name`.
+  `<data_dir>/tls_cert.pem` and keeps it across restarts. A client trusts it
+  by naming a copy of that file as `ca=` in its [target](#target-syntax). A
+  kept certificate that does not cover every `--tls-name` refuses the boot:
+  delete `tls_cert.pem` and `tls_key.pem` to mint a new one, and hand clients
+  the new copy. A bind to one specific non-loopback address cannot be dialled
+  through loopback, so it needs a `--tls-name` for clients to dial.
 
 A bind to a non-loopback address must authenticate clients: it needs
 `--auth-tokens`, `--tls-client-ca`, or the explicit escape hatch

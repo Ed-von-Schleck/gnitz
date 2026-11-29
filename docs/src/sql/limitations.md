@@ -134,5 +134,6 @@ column "owner" is UUID; 128-bit columns cannot be used in expressions (a plain S
 
 gnitz is a single server: there is no replication or failover. Access control
 is all-or-nothing: every client that gets in may run any statement (see
-[Security](../ops/security.md)). There is no metrics endpoint; the master logs
-to stderr, and each worker to a file in the data directory.
+[Security](../ops/security.md)). There is no metrics endpoint; the server's
+master process logs to stderr, and each worker process to a file in the data
+directory (see [Deployment](../ops/deployment.md)).

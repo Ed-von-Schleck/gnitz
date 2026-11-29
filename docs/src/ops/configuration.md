@@ -37,9 +37,9 @@ unset takes the default.
 |---|---|
 | `GNITZ_LOG_LEVEL` | As `--log-level`; the option wins. |
 | `GNITZ_MAX_CONNS` | Open client connections, all transports together (default 256). |
-| `GNITZ_HELLO_TIMEOUT_MS` | Time a connection may take to identify itself, TLS handshake included. |
+| `GNITZ_HELLO_TIMEOUT_MS` | Time a connection may take to identify itself, TLS handshake included (default: longer than a client waits to connect). |
 | `GNITZ_CPU_AFFINITY` | `0` stops pinning processes to CPUs; set it when servers share a host without their own CPU sets. |
-| `GNITZ_CHECKPOINT_BYTES` | Log size that triggers a checkpoint (default 75% of the log). |
+| `GNITZ_CHECKPOINT_BYTES` | Write-ahead log size that triggers a [checkpoint](deployment.md#durability-and-stopping) (default 75% of the log). |
 
 Clients read `GNITZ_TARGET` (the server to connect to) and `GNITZ_TOKEN` (the
 access token).

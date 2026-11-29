@@ -6,8 +6,9 @@ gnitz [OPTIONS] [TARGET]
 
 `gnitz` is an interactive SQL shell in the style of `psql`. `TARGET` is a Unix
 socket path or a [`tls://` target](../ops/security.md#target-syntax); without
-one it uses `GNITZ_TARGET`, and with neither it runs a `gnitz-server` installed
-beside it or on `PATH` for the session, deleting its data on exit.
+one it uses `GNITZ_TARGET`. With neither it runs a `gnitz-server` for the
+session — the one `GNITZ_SERVER_BIN` names, else the one installed beside the
+shell, else the one on `PATH` — and deletes its data on exit.
 
 | Option | |
 |---|---|
@@ -37,7 +38,7 @@ Statements end with `;`. Tab completes keywords, names and meta-commands.
 | `\c [TARGET]` | Reconnect, to `TARGET` if given. |
 | `\conninfo` | Show the connection. |
 | `\use SCHEMA` | Resolve unqualified names in `SCHEMA`. |
-| `\d [NAME]` | List relations, or describe `NAME`; `\d+ NAME` also shows hidden columns and a view's definition. |
+| `\d [NAME]` | List relations, or describe `NAME`; `\d+ NAME` also shows a view's definition and the columns `\d` leaves out: a view's hidden key columns, which identify its rows but are not returned, and a table's dropped columns. |
 | `\dt`, `\dv`, `\ds`, `\di`, `\dS` `[PATTERN]` | List tables, views, streams, indexes or system relations, those matching `PATTERN` if given. |
 | `\dn` | List schemas. |
 | `\watch VIEW`, `\watch SELECT …` | Print a [delta-fed](../sql/views.md#delta-feeds) view whole, then its changes, or those a `SELECT` over it keeps, as they happen, weights included, until Ctrl-C. |
@@ -64,3 +65,7 @@ CREATE VIEW big WITH (delta = '16 MB') AS SELECT id, amount FROM orders WHERE am
 from another session: inserted rows with weight `+1`, deleted ones with `-1`,
 and an update as one of each. Changes made in quick succession may arrive as
 one, already summed.
+
+`\watch SELECT id FROM big WHERE amount > 1000` follows only the rows and
+columns that `SELECT` keeps of the view. It reads one delta-fed view, and
+takes no aggregate, `DISTINCT`, `ORDER BY` or `LIMIT`.

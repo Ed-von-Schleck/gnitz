@@ -53,10 +53,10 @@ DELETE FROM stock WHERE qty IS NULL;
 ```
 
 `SET` takes a constant or any expression over the row. A number of another
-numeric type is converted as a [`CAST`](functions.md#casts) to the column's
-type converts it, and a value outside the column's range is an error. Above,
-`qty * 1.5` is a `DECIMAL`, since `1.5` is one, and is rounded half away from
-zero into the `BIGINT` column.
+numeric type is converted to the column's type as a
+[`CAST`](functions.md#casts) would convert it, and a value outside the column's
+range is an error. Above, `qty * 1.5` is a `DECIMAL`, since `1.5` is one, and
+is rounded half away from zero into the `BIGINT` column.
 
 `UPDATE` cannot change a primary-key column; delete the row and insert it under
 its new key instead. The `WHERE` of an `UPDATE` or `DELETE` takes no subquery,
