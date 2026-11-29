@@ -22,7 +22,7 @@ mod support;
 mod bench;
 
 use gnitz_core::block_on;
-use gnitz_core::{ClientError, GnitzClient, PollOutcome, PollResult, RelName, Schema, TableDef};
+use gnitz_core::{ClientError, GnitzClient, MirrorReads, PollOutcome, PollResult, RelName, Schema, TableDef};
 use gnitz_mirror::{Mirror, MirrorConfig};
 use gnitz_sql::GnitzSqlError;
 use gnitz_test_harness::{ServerHandle, assert_child_ok, run_test_in_child};
@@ -61,13 +61,13 @@ fn opener(dir: &str, config: MirrorConfig) -> impl FnOnce() -> Result<Mirror, St
 
 /// A client on `target` with a store on `dir` attached.
 fn mirroring_client(target: &str, dir: &str) -> GnitzClient {
-    mirroring_client_with(target, dir, MirrorConfig::default())
+    mirroring_client_with(target, dir, MirrorConfig::default(), MirrorReads::LastPoll)
 }
 
-/// [`mirroring_client`] with a store configured by `config`.
-fn mirroring_client_with(target: &str, dir: &str, config: MirrorConfig) -> GnitzClient {
+/// [`mirroring_client`] with a store configured by `config`, read as `reads`.
+fn mirroring_client_with(target: &str, dir: &str, config: MirrorConfig, reads: MirrorReads) -> GnitzClient {
     let mut client = GnitzClient::connect(target).unwrap();
-    block_on(client.attach_mirror(opener(dir, config))).expect("a fresh client attaches it");
+    block_on(client.attach_mirror(opener(dir, config), reads)).expect("a fresh client attaches it");
     client
 }
 
@@ -136,12 +136,24 @@ impl Fixture {
         self.open();
     }
 
+    /// [`Fixture::reopen`], the fresh client reading its copies as `reads`.
+    fn reopen_reading(&mut self, reads: MirrorReads) {
+        self.close();
+        self.open_reading(reads);
+    }
+
     /// Open a fresh client on the directory, which must be free: a test models
     /// a crash by dropping the client without closing it, then calls this.
     fn open(&mut self) {
+        self.open_reading(MirrorReads::LastPoll);
+    }
+
+    /// [`Fixture::open`], the fresh client reading its copies as `reads`.
+    fn open_reading(&mut self, reads: MirrorReads) {
         assert!(self.mirror.is_none(), "the directory is still held");
         let dir = self.base_dir();
-        self.mirror = Some(mirroring_client(self.server.sock_path(), &dir));
+        let client = mirroring_client_with(self.server.sock_path(), &dir, MirrorConfig::default(), reads);
+        self.mirror = Some(client);
     }
 
     /// Make the named views of `schema` emit the rounds the pushes so far
@@ -554,9 +566,12 @@ fn every_refusal_says_why() {
 
     let second_dir = tempfile::tempdir().unwrap();
     let second_path = second_dir.path().to_str().unwrap();
-    let e = block_on(fx.mirror().attach_mirror(opener(second_path, MirrorConfig::default())))
-        .unwrap_err()
-        .to_string();
+    let e = block_on(
+        fx.mirror()
+            .attach_mirror(opener(second_path, MirrorConfig::default()), MirrorReads::LastPoll),
+    )
+    .unwrap_err()
+    .to_string();
     assert!(e.contains("already mirrors"), "{e}");
     assert!(
         !std::path::Path::new(&support::common::root(second_path)).exists(),
@@ -657,7 +672,7 @@ fn a_reopen_resumes_every_copy_and_a_quiet_close_writes_nothing() {
         published,
         "closing a store whose copies did not move must write nothing",
     );
-    block_on(second.attach_mirror(opener(&second_path, MirrorConfig::default())))
+    block_on(second.attach_mirror(opener(&second_path, MirrorConfig::default()), MirrorReads::LastPoll))
         .expect("a later attach on the same connection is legal");
 
     for (client, view, id) in [(fx.mirror(), "v_keyed", keyed), (&mut second, "v_repl", repl)] {
@@ -739,8 +754,11 @@ fn a_failed_exit_checkpoint_is_reported_and_releases_the_store() {
     let err = block_on(fx.mirror().close_mirror()).expect_err("a checkpoint into a blocked copy");
     assert!(matches!(err, ClientError::Mirror(_)), "{err}");
     unblock_copy(&dir, keyed);
-    block_on(fx.mirror().attach_mirror(opener(&dir, MirrorConfig::default())))
-        .expect("the failed close released the directory and the client's slot");
+    block_on(
+        fx.mirror()
+            .attach_mirror(opener(&dir, MirrorConfig::default()), MirrorReads::LastPoll),
+    )
+    .expect("the failed close released the directory and the client's slot");
 }
 
 /// A copy answers at its last polled round, so a write through the mirroring
@@ -769,6 +787,91 @@ fn a_mirrored_read_does_not_see_this_clients_own_write_before_a_poll() {
         "the poll carries the write"
     );
     fx.differential("s", q);
+}
+
+/// Under read-your-writes a write through the mirroring client sends its next
+/// read of a mirrored view upstream, which answers with the write; the poll
+/// that carries it brings the read back to the copy.
+#[test]
+fn read_your_writes_delegates_a_read_until_a_poll_carries_the_write() {
+    let mut fx = Fixture::start();
+    fx.reopen_reading(MirrorReads::OwnWrites);
+    churn(&mut fx.direct, 1, 40);
+    fx.mirror_both();
+    fx.drain();
+    let q = "SELECT * FROM v_keyed";
+    let before = fx.differential("s", q);
+
+    sql(fx.mirror(), "s", "INSERT INTO t VALUES (1000, 1, 5, 0.5, 'late')");
+    assert_eq!(fx.delegated("s", q), before + 1, "the upstream read holds the write");
+
+    assert_advanced(&fx.drain());
+    assert_eq!(fx.differential("s", q), before + 1, "the copy holds it now");
+}
+
+/// A sync sent ahead of a write is not taken to carry it, though its answer
+/// arrives after the write's: the read after that sync still goes upstream.
+#[test]
+fn read_your_writes_counts_a_sync_from_when_it_was_sent() {
+    let mut fx = Fixture::start();
+    fx.reopen_reading(MirrorReads::OwnWrites);
+    churn(&mut fx.direct, 1, 40);
+    fx.mirror_both();
+    fx.drain();
+    let q = "SELECT * FROM v_keyed";
+    let before = fx.differential("s", q);
+
+    let sent = fx.mirror().begin_sync(Duration::ZERO);
+    sql(fx.mirror(), "s", "INSERT INTO t VALUES (1000, 1, 5, 0.5, 'late')");
+    let synced = block_on(fx.mirror().wait(sent));
+    block_on(fx.mirror().finish_sync(synced)).expect("finish the sync");
+    assert_eq!(fx.delegated("s", q), before + 1);
+
+    assert_advanced(&fx.drain());
+    assert_eq!(fx.differential("s", q), before + 1);
+}
+
+/// Writes are counted per connection: the count a copy held on the replaced
+/// connection says nothing of the new one's writes.
+#[test]
+fn read_your_writes_counts_writes_afresh_on_a_new_connection() {
+    let mut fx = Fixture::start();
+    fx.reopen_reading(MirrorReads::OwnWrites);
+    churn(&mut fx.direct, 1, 40);
+    fx.mirror_both();
+    let q = "SELECT * FROM v_keyed";
+    sql(fx.mirror(), "s", "INSERT INTO t VALUES (1000, 1, 5, 0.5, 'late')");
+    assert_advanced(&fx.drain());
+    fx.reconnect_mirror();
+    fx.drain();
+    let before = fx.differential("s", q);
+
+    sql(fx.mirror(), "s", "INSERT INTO t VALUES (1001, 1, 5, 0.5, 'late')");
+    assert_eq!(fx.delegated("s", q), before + 1, "the new connection's first write");
+}
+
+/// An alias is read off its copy alone, so under read-your-writes a read of
+/// one that may not hold this client's write is refused, and is answered off
+/// the copy once a poll carries the write.
+#[test]
+fn read_your_writes_refuses_an_alias_read_until_a_poll_carries_the_write() {
+    let mut fx = Fixture::start();
+    fx.reopen_reading(MirrorReads::OwnWrites);
+    churn(&mut fx.direct, 1, 40);
+    let even = "SELECT a, b, v FROM v_keyed WHERE v % 2 = 0";
+    fx.alias("even", even);
+    let before = fx.kept("even", even);
+
+    sql(fx.mirror(), "s", "INSERT INTO t VALUES (1000, 1, 6, 0.5, 'late')");
+    let refused = block_on(gnitz_sql::execute(fx.mirror(), "s", "SELECT * FROM _local.even"))
+        .expect_err("the copy does not hold the write");
+    assert!(
+        matches!(&refused, GnitzSqlError::Client(ClientError::MirrorBehind(name)) if name.name() == "even"),
+        "{refused}"
+    );
+
+    assert_advanced(&fx.drain());
+    assert_eq!(fx.kept("even", even), before + 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -2379,7 +2482,7 @@ fn poisoned_read_child() {
         "a poisoned store must publish nothing on the way out",
     );
     assert!(!mirror.mirror_poisoned(), "the poison went with the store");
-    block_on(mirror.attach_mirror(opener(&dir, MirrorConfig::default())))
+    block_on(mirror.attach_mirror(opener(&dir, MirrorConfig::default()), MirrorReads::LastPoll))
         .expect("a later attach on the same connection is legal");
     let recovered = block_on(mirror.mirror_view(&rel("s", "v_repl"))).expect("and it bootstraps again");
     assert!(recovered.result.reseeded());
@@ -2950,7 +3053,7 @@ mod cut_short {
             s: s.clone(),
         };
         let mut client = block_on(GnitzClient::connect_with(target, Box::new(host))).unwrap();
-        block_on(client.attach_mirror(opener(dir, MirrorConfig::default()))).unwrap();
+        block_on(client.attach_mirror(opener(dir, MirrorConfig::default()), MirrorReads::LastPoll)).unwrap();
         (client, s)
     }
 

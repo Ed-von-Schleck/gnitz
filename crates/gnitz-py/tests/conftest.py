@@ -295,9 +295,9 @@ def mirror_on(tmp_path):
     temporary directory is reclaimed.
     """
     with contextlib.ExitStack() as stack:
-        def make(base_dir, target, schema="public"):
+        def make(base_dir, target, schema="public", **attach):
             client = stack.enter_context(gnitz.connect(target, schema=schema))
-            client.mirror_at(base_dir)
+            client.mirror_at(base_dir, **attach)
             return client
 
         yield make

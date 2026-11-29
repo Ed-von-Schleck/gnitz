@@ -235,7 +235,7 @@ impl Peer {
 // ---------------------------------------------------------------------------
 
 /// A client on a scripted peer with `views` mirrored through `bind`: each
-/// `(tid, name, tick)` is registered under `s.name`, confirmed, and, at a
+/// `(tid, name, tick)` is registered under `s.name`, synced, and, at a
 /// non-zero tick, holds a feed position. Nothing goes over the wire.
 fn fixture(views: &[(u64, &str, u64)]) -> (GnitzClient, Peer, Log) {
     let (mut client, peer) = client_pair();
@@ -245,7 +245,7 @@ fn fixture(views: &[(u64, &str, u64)]) -> (GnitzClient, Peer, Log) {
         .filter_map(|&(tid, _, tick)| Some((tid, DeltaCursor::from_pair(TAG, tick)?)))
         .collect();
     let store = StubStore { cursors, log: log.clone() };
-    block_on(client.attach_mirror(move || Ok(store))).unwrap();
+    block_on(client.attach_mirror(move || Ok(store), MirrorReads::LastPoll)).unwrap();
     let schema = kv_schema(TypeCode::I64);
     for &(tid, name, _) in views {
         let desc = RelDescriptor {
@@ -263,12 +263,12 @@ fn fixture(views: &[(u64, &str, u64)]) -> (GnitzClient, Peer, Log) {
             desc: Arc::new(desc),
             spec: gnitz_wire::ReadSpec::all_rows(gnitz_wire::ReadBound::None).encode(),
             plan: None,
-            confirmed: false,
+            synced: None,
             link: Link::Due,
             owed_reseed: false,
         };
         block_on(client.bind(entry)).unwrap();
-        client.mirror.as_mut().unwrap().views.get_mut(&tid).unwrap().confirmed = true;
+        client.mirror.as_mut().unwrap().views.get_mut(&tid).unwrap().synced = Some(0);
     }
     assert!(
         log.take().iter().all(|e| matches!(e, Ev::Register(_))),
@@ -843,7 +843,7 @@ fn a_registration_the_store_lost_is_entered_again_by_the_next_poll() {
 fn an_interrupted_poll_reannounces_its_reseed() {
     let (mut client, peer, log) = fixture(&[(7, "a", 0), (8, "b", 4)]);
     // As a view never read on this connection stands.
-    client.mirror.as_mut().unwrap().views.get_mut(&7).unwrap().confirmed = false;
+    client.mirror.as_mut().unwrap().views.get_mut(&7).unwrap().synced = None;
     let watched = log.clone();
     rehost(
         &mut client,

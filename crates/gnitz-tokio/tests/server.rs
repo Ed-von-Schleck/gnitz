@@ -13,8 +13,8 @@ use std::time::Duration;
 use std::future::Future;
 
 use gnitz_core::{
-    ClientError, GnitzClient, PlannedView, PollResult, RelName, ScanReply, Schema, Sent, TableDef, ViewBundle,
-    ZSetBatch, block_on,
+    ClientError, GnitzClient, MirrorReads, PlannedView, PollResult, RelName, ScanReply, Schema, Sent, TableDef,
+    ViewBundle, ZSetBatch, block_on,
 };
 use gnitz_mirror::{Mirror, MirrorConfig};
 use gnitz_test_harness::{ServerHandle, strace_test, unique_schema};
@@ -283,8 +283,11 @@ fn a_shared_client_mirrors() {
             let mirrored = client
                 .run(move |c| {
                     Box::pin(async move {
-                        c.attach_mirror(move || Mirror::open(&path, MirrorConfig::default()))
-                            .await?;
+                        c.attach_mirror(
+                            move || Mirror::open(&path, MirrorConfig::default()),
+                            MirrorReads::LastPoll,
+                        )
+                        .await?;
                         c.mirror_view(&rel(&name, "v")).await
                     })
                 })

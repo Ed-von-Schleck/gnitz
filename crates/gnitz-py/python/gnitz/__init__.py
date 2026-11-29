@@ -1,8 +1,8 @@
 from gnitz._native import (
     GnitzError, GnitzRefusedError, GnitzConnectionError,
     GnitzConflictError, GnitzDeltaExpiredError,
-    GnitzSalFullError, GnitzMirrorPoisonedError, GnitzNotFoundError,
-    GnitzIntegrityError, GnitzDataError, Row, ScanResult,
+    GnitzSalFullError, GnitzMirrorPoisonedError, GnitzMirrorBehindError,
+    GnitzNotFoundError, GnitzIntegrityError, GnitzDataError, Row, ScanResult,
     ColumnDef, Schema, ZSetBatch, GnitzClient, AsyncGnitzClient,
     PollResult, Pushed, Synced,
     FIRST_USER_TABLE_ID, MAX_COLUMNS, MAX_IN_FLIGHT,
@@ -21,7 +21,8 @@ from gnitz._types import (
 __all__ = [
     "GnitzError", "GnitzRefusedError", "GnitzConnectionError",
     "GnitzConflictError", "GnitzDeltaExpiredError",
-    "GnitzSalFullError", "GnitzMirrorPoisonedError", "GnitzNotFoundError",
+    "GnitzSalFullError", "GnitzMirrorPoisonedError", "GnitzMirrorBehindError",
+    "GnitzNotFoundError",
     "GnitzIntegrityError", "GnitzDataError", "Row", "ScanResult",
     "ColumnDef", "Schema", "ZSetBatch", "GnitzClient", "AsyncGnitzClient",
     "PollResult", "Pushed", "Synced",

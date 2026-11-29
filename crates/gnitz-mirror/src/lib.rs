@@ -11,7 +11,7 @@
 //! A host opens one and hands it to a client:
 //!
 //! ```ignore
-//! client.attach_mirror(move || gnitz_mirror::Mirror::open(&dir, MirrorConfig::from_env())).await?;
+//! client.attach_mirror(move || gnitz_mirror::Mirror::open(&dir, MirrorConfig::from_env()), MirrorReads::LastPoll).await?;
 //! client.mirror_view(&RelName::new("public", "recent")?).await?;
 //! ```
 //!

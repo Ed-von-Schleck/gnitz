@@ -58,6 +58,8 @@ exceptions! {
     GnitzDeltaExpiredError(GnitzRefusedError):
         "The feed does not continue this delta cursor; discard the copy and bootstrap again.";
     GnitzSalFullError(GnitzRefusedError): "The server's log had no room for the request; run it again.";
+    GnitzMirrorBehindError(GnitzRefusedError):
+        "A mirrored alias's copy is not up to date for the read yet; sync() and read it again.";
     GnitzMirrorPoisonedError(GnitzError):
         "The mirror store may be torn; recovery is close_mirror() and nothing else.";
     GnitzNotFoundError(GnitzRefusedError): "The named relation or schema does not exist.";
@@ -94,6 +96,7 @@ pub(crate) fn client_err(e: ClientError) -> PyErr {
             None => gnitz_err(inner),
         },
         ClientError::MirrorPoisoned => GnitzMirrorPoisonedError::new_err(e.to_string()),
+        ClientError::MirrorBehind(_) => GnitzMirrorBehindError::new_err(e.to_string()),
         e @ ClientError::Mirror(_) => gnitz_err(e),
     }
 }

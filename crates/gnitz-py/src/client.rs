@@ -14,7 +14,7 @@ use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyList};
 
-use gnitz_core::{BoxFut, ClientError, GnitzClient, RelName, Sent, TableDef, ZSetBatch};
+use gnitz_core::{BoxFut, ClientError, GnitzClient, MirrorReads, RelName, Sent, TableDef, ZSetBatch};
 use gnitz_mirror::{Mirror, MirrorConfig};
 use gnitz_sql::GnitzSqlError;
 use gnitz_wire::multi_frame::{DeltaCursor, SubId};
@@ -470,17 +470,24 @@ impl PyClient {
 
     // ----- Mirroring -----
 
-    /// mirror_at(base_dir)
+    /// mirror_at(base_dir, read_your_writes=False)
     ///
     /// Open (or resume) the local copy directory at `base_dir` and read this
     /// client's mirrored views through it. One store per directory, and one per
     /// client: a second call is refused. `close_mirror()` releases it, and so
-    /// does closing the client.
-    fn mirror_at(slf: &Bound<'_, Self>, base_dir: String) -> PyResult<Py<PyAny>> {
+    /// does closing the client. With `read_your_writes`, a copy answers a read
+    /// only once a sync has carried every write this client sent; until then
+    /// a mirrored view is read upstream and an alias is refused.
+    #[pyo3(signature = (base_dir, read_your_writes = false))]
+    fn mirror_at(slf: &Bound<'_, Self>, base_dir: String, read_your_writes: bool) -> PyResult<Py<PyAny>> {
+        let reads = match read_your_writes {
+            true => MirrorReads::OwnWrites,
+            false => MirrorReads::LastPoll,
+        };
         Self::run(
             slf,
             whole!(|c| c
-                .attach_mirror(move || Mirror::open(&base_dir, MirrorConfig::from_env()))
+                .attach_mirror(move || Mirror::open(&base_dir, MirrorConfig::from_env()), reads)
                 .await?),
             none,
         )

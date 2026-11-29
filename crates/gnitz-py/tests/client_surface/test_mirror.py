@@ -78,6 +78,30 @@ def test_a_subscription_is_mirrored_under_an_alias(client, mirror):
     assert got and got == bag(rows(client, sql))
 
 
+def test_read_your_writes_reads_this_clients_write_back(client, server, mirror_on, mirror_dir):
+    """`mirror_at(..., read_your_writes=True)`: the mirroring client's own write
+    sends its next read of a view upstream and refuses one of an alias, and a
+    sync brings both back to their copies."""
+    fed_view(client)
+    churn(client, 1, 60)
+    mirror = mirror_on(mirror_dir, server, client.schema, read_your_writes=True)
+    mirror.mirror_view("f")
+    sql = "SELECT id, v FROM f WHERE v % 2 = 0"
+    mirror.mirror_subscription("even", sql)
+    q = "SELECT * FROM f"
+    agree(mirror, client, q)
+
+    churn(mirror, 61, 80)
+    agree(mirror, client, q, local=False)
+    with pytest.raises(gnitz.GnitzMirrorBehindError, match="_local.even"):
+        rows(mirror, "SELECT * FROM _local.even")
+    mirror.sync()
+    agree(mirror, client, q)
+    before = mirror.requests_sent
+    assert bag(rows(mirror, "SELECT * FROM _local.even")) == bag(rows(client, sql))
+    assert mirror.requests_sent == before, "the alias read went upstream"
+
+
 def test_what_the_copy_does_not_hold_is_read_upstream(client, mirror):
     """Locality's falsifiable other half: a relation the handle does not hold,
     and a view it has forgotten, issue requests and stay correct."""

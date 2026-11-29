@@ -306,8 +306,11 @@ impl Polls {
 #[derive(Default)]
 struct Inbox {
     pending: VecDeque<Slot>,
-    /// The syncs sent and not yet answered, oldest first.
-    syncing: VecDeque<Promise<()>>,
+    /// The syncs sent and not yet answered, oldest first, each with the
+    /// requests sent before it.
+    syncing: VecDeque<(Promise<()>, u64)>,
+    /// See [`Session::synced`].
+    synced: u64,
     /// The pushed train being read.
     pushed: Option<Slot>,
     polls: Polls,
@@ -331,10 +334,16 @@ impl Inbox {
                 return Ok(());
             }
             Ok(ServerLane::SyncAnswer) => {
-                let Some(mut to) = self.syncing.pop_front() else {
+                let Some((mut to, before)) = self.syncing.pop_front() else {
                     return Err(ProtocolError::DecodeError("reply frame with no request pending".into()));
                 };
-                to.fulfil(ctrl.fault(&buf).map_or(Ok(()), |f| Err(ClientError::Refused(f))));
+                match ctrl.fault(&buf) {
+                    None => {
+                        self.synced = before;
+                        to.fulfil(Ok(()));
+                    }
+                    Some(f) => to.fulfil(Err(ClientError::Refused(f))),
+                }
                 return Ok(());
             }
         }
@@ -360,7 +369,7 @@ impl Inbox {
         for mut slot in self.pending.drain(..) {
             slot.fail(why.clone(), &mut self.polls);
         }
-        for mut to in self.syncing.drain(..) {
+        for (mut to, _) in self.syncing.drain(..) {
             to.fulfil(Err(why.clone()));
         }
     }
@@ -374,6 +383,8 @@ pub(crate) struct Session {
     transport: ClientTransport,
     inbox: Inbox,
     submitted: u64,
+    /// See [`Self::written`].
+    written: u64,
     /// The error every request gets once the session has ended: what ended
     /// it. `None` while it is open.
     ended: Option<ClientError>,
@@ -407,6 +418,7 @@ impl Session {
             transport,
             inbox: Inbox::default(),
             submitted: 0,
+            written: 0,
             ended: None,
             unread: false,
             refused: false,
@@ -417,6 +429,22 @@ impl Session {
     /// however the bytes were batched. HELLO predates the session, uncounted.
     pub(crate) fn requests_sent(&self) -> u64 {
         self.submitted
+    }
+
+    /// The [`Self::requests_sent`] once the newest write — push, push
+    /// transaction or DDL — was sent; 0 before any. The server handles a
+    /// connection's requests in order, and a write is visible to reads from
+    /// its layout on, ahead of its ACK, so every delta read or sync sent once
+    /// there were `n` requests carries the writes numbered `n` or below.
+    pub(crate) fn written(&self) -> u64 {
+        self.written
+    }
+
+    /// The [`Self::requests_sent`] before the newest sync this session has had
+    /// answered: every train taken since that answer carries the writes they
+    /// include.
+    pub(crate) fn synced(&self) -> u64 {
+        self.inbox.synced
     }
 
     // ── Submitting and stepping ────────────────────────────────────────────
@@ -441,6 +469,7 @@ impl Session {
                 self.enqueue(Slot::Ack { tid: 0, to }, |t| {
                     t.frame(|out| multi_frame::encode_ddl_txn(out, blocks))
                 });
+                self.written = self.submitted;
                 return sent;
             }
             Request::Push { target, batch, mode } => {
@@ -448,11 +477,13 @@ impl Session {
                 self.enqueue(Slot::Ack { tid: target.tid, to }, |t| {
                     t.write(ClientVerb::Push, smallvec::smallvec![family])
                 });
+                self.written = self.submitted;
                 return sent;
             }
             Request::PushTxn(families) => {
                 let families = families.iter().cloned().collect();
                 self.enqueue(Slot::Ack { tid: 0, to }, |t| t.write(ClientVerb::PushTxn, families));
+                self.written = self.submitted;
                 return sent;
             }
         };
@@ -605,9 +636,10 @@ impl Session {
         };
         let named = multi_frame::encode_held(polls.subs.keys().copied());
         let (mut to, sent) = promise();
+        let before = self.submitted;
         match self.admit(control_frame(ClientVerb::SyncPushed, Target::from(0), wait_ms, &named)) {
             Ok(()) => {
-                self.inbox.syncing.push_back(to);
+                self.inbox.syncing.push_back((to, before));
                 self.inbox.polls.server_holds = !self.inbox.polls.subs.is_empty();
             }
             Err(why) => to.fulfil(Err(why)),

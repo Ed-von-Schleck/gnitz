@@ -14,10 +14,13 @@
 //! # What a mirrored read promises
 //!
 //! **Freshness.** It answers at the copy's cursor round, which only a poll
-//! moves, and a local read never polls. So a copy is not read-your-own-writes,
-//! and two mirrored views can sit at different rounds — a read spanning both
-//! is no consistent cut. A relation the copy does not hold is delegated
-//! upstream and keeps every guarantee a server read has.
+//! moves, and a local read never polls. So under [`MirrorReads::LastPoll`] a
+//! copy is not read-your-own-writes; under [`MirrorReads::OwnWrites`] a copy no
+//! poll has brought past the writes this client sent answers no read, and
+//! a read of it is delegated — refused for an alias, which nothing upstream
+//! holds. Either way two mirrored views can sit at different rounds — a read
+//! spanning both is no consistent cut. A relation the copy does not hold is
+//! delegated upstream and keeps every guarantee a server read has.
 //!
 //! **Cost.** Each index the view had at its last resolve is a further local
 //! store, maintained on every applied delta.
@@ -110,6 +113,18 @@ pub trait MirrorStore: Send {
     fn checkpoint(&mut self) -> Result<(), String>;
 }
 
+/// What a read answered off a copy reflects, chosen when the store is
+/// attached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MirrorReads {
+    /// The copy as its last poll left it.
+    LastPoll,
+    /// Every write — push, push transaction or DDL — this client sent on its
+    /// connection before the read. A copy no delta read or sync sent since
+    /// has carried them answers no read until the next poll.
+    OwnWrites,
+}
+
 // ---------------------------------------------------------------------------
 // What a poll reports
 // ---------------------------------------------------------------------------
@@ -173,9 +188,11 @@ struct MirroredView {
     /// What compiles an alias's subscription again; `None` for a view, which
     /// is resolved by `name`.
     plan: Option<Planner>,
-    /// Whether a sync on this connection succeeded for what this registration
-    /// reads.
-    confirmed: bool,
+    /// Once a delta read or sync on this connection has brought the copy up
+    /// to date for what this registration reads, the requests the connection
+    /// had sent before the newest such read, whose writes the copy holds;
+    /// `None` until then, and the copy answers no read.
+    synced: Option<u64>,
     /// How the next poll moves its copy.
     link: Link,
     /// Whether its copy was read whole and no caller has been handed the
@@ -186,7 +203,7 @@ struct MirroredView {
 }
 
 /// How a poll moves a mirrored view's copy. A copy that keeps answering at its
-/// old cursor after its feed failed is `Failed` and still confirmed, so this is
+/// old cursor after its feed failed is `Failed` and still synced, so this is
 /// no measure of whether the copy answers reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Link {
@@ -227,16 +244,11 @@ fn alias_id(name: &RelName) -> u64 {
 }
 
 impl MirroredView {
-    /// A delta read brought this copy up to date and left it subscribed as
-    /// `id`: from here it answers reads.
-    fn subscribed(&mut self, id: SubId) {
+    /// A delta read sent after `before` requests brought this copy up to
+    /// date and left it subscribed as `id`: from here it answers reads.
+    fn subscribed(&mut self, id: SubId, before: u64) {
         self.link = Link::Subscribed(id);
-        self.confirmed = true;
-    }
-
-    /// The round this view's copy in `store` answers reads at, if it answers any.
-    fn answers_at(&self, store: &dyn MirrorStore) -> Option<DeltaCursor> {
-        self.confirmed.then(|| store.cursor_of(self.desc.tid)).flatten()
+        self.synced = Some(before);
     }
 }
 
@@ -311,6 +323,8 @@ pub(crate) struct MirrorState {
     /// [`GnitzClient::cursor_of`] reports a round for. Survives a
     /// [`GnitzClient::reconnect`].
     views: HashMap<u64, MirroredView>,
+    /// What a read answered off a copy reflects.
+    reads: MirrorReads,
 }
 
 impl MirrorState {
@@ -318,8 +332,38 @@ impl MirrorState {
     /// on the new one.
     pub(crate) fn connection_replaced(&mut self) {
         for v in self.views.values_mut() {
-            v.confirmed = false;
+            v.synced = None;
             v.link = Link::Due;
+        }
+    }
+
+    /// The round a read of `table_id` is answered at off its copy in `store`,
+    /// this state's own, on a connection whose newest write is numbered
+    /// `written` ([`Session::written`](crate::connection::Session::written));
+    /// `None` for a read delegated upstream. A copy answers once synced, and
+    /// under [`MirrorReads::OwnWrites`] only once synced past `written`. An
+    /// alias's copy that does not answer refuses the read, as nothing upstream
+    /// holds an alias.
+    fn read_at(
+        &self,
+        store: &dyn MirrorStore,
+        table_id: u64,
+        written: u64,
+    ) -> Result<Option<DeltaCursor>, ClientError> {
+        let Some(view) = self.views.get(&table_id) else {
+            return Ok(None);
+        };
+        let floor = match self.reads {
+            MirrorReads::LastPoll => 0,
+            MirrorReads::OwnWrites => written,
+        };
+        match view
+            .synced
+            .filter(|&synced| synced >= floor)
+            .and(store.cursor_of(table_id))
+        {
+            None if view.plan.is_some() => Err(ClientError::MirrorBehind(view.name.clone())),
+            at => Ok(at),
         }
     }
 
@@ -336,14 +380,14 @@ impl MirrorState {
     /// One entry for each view of `done` still registered, for a caller that is
     /// about to be handed it.
     fn report(&mut self, done: BTreeMap<u64, Result<(), ClientError>>) -> Vec<PollOutcome> {
-        let MirrorState { store, views } = self;
+        let MirrorState { store, views, .. } = self;
         let store = store.get();
         done.into_iter()
             .filter_map(|(view_id, synced)| {
                 let view = views.get_mut(&view_id)?;
                 Some(PollOutcome {
                     view_id,
-                    cursor: view.answers_at(&*store),
+                    cursor: view.synced.and(store.cursor_of(view_id)),
                     result: match synced {
                         Err(e) => PollResult::Failed(e),
                         Ok(()) if std::mem::take(&mut view.owed_reseed) => PollResult::Reseeded,
@@ -422,7 +466,7 @@ impl GnitzClient {
             upstream: Target::from(&*upstream),
             spec,
             plan,
-            confirmed: false,
+            synced: None,
             link: Link::Due,
             owed_reseed: false,
         })
@@ -441,7 +485,7 @@ impl GnitzClient {
         // A registration that reads the same rows of the same view keeps its
         // copy's standing.
         let same = |held: &MirroredView| held.upstream.tid == entry.upstream.tid && held.spec == entry.spec;
-        entry.confirmed = held.is_some_and(|held| held.confirmed && same(held));
+        entry.synced = held.filter(|held| same(held)).and_then(|held| held.synced);
         entry.owed_reseed |= held.is_some_and(|held| held.owed_reseed);
         // One registration per name, and one at an id; a subscription outlives
         // only a rename, which carries it.
@@ -540,8 +584,9 @@ impl GnitzClient {
         whole: &[u64],
     ) -> Result<Vec<(u64, Result<(), ClientError>)>, ClientError> {
         let GnitzClient { session, host, mirror, next_sub, .. } = self;
-        let MirrorState { store, views } = mirror.as_deref_mut().ok_or_else(no_mirror_store)?;
+        let MirrorState { store, views, .. } = mirror.as_deref_mut().ok_or_else(no_mirror_store)?;
         let host = &mut **host;
+        let before = session.requests_sent();
         let froms: Vec<Option<DeltaCursor>> = {
             let store = store.get();
             let from = |tid: &u64| store.cursor_of(*tid).filter(|_| !whole.contains(tid));
@@ -634,7 +679,7 @@ impl GnitzClient {
                         if read.is_ok()
                             && let Some(view) = views.get_mut(&tid)
                         {
-                            view.subscribed(id);
+                            view.subscribed(id, before);
                         }
                         done.push((tid, read));
                     }
@@ -653,7 +698,7 @@ impl GnitzClient {
                     if advanced.is_ok()
                         && let Some(view) = views.get_mut(&tid)
                     {
-                        view.subscribed(id);
+                        view.subscribed(id, before);
                     }
                     done.push((tid, advanced));
                 }
@@ -719,6 +764,14 @@ impl GnitzClient {
             }
             done.insert(tid, advanced);
         }
+        // A copy that took its trains holds the writes the newest sync answer
+        // carries.
+        let carried = session.synced();
+        for (tid, _) in done.iter().filter(|(_, r)| r.is_ok()) {
+            if let Some(synced) = views.get_mut(tid).and_then(|v| v.synced.as_mut()) {
+                *synced = (*synced).max(carried);
+            }
+        }
         Ok(done)
     }
 }
@@ -732,12 +785,13 @@ impl GnitzClient {
     ///
     /// It takes an opener rather than a directory, because opening one is the
     /// engine's job and this crate does not link it: a host writes
-    /// `client.attach_mirror(move || gnitz_mirror::Mirror::open(&dir, config)).await?`,
+    /// `client.attach_mirror(move || gnitz_mirror::Mirror::open(&dir, config), reads).await?`,
     /// and the dependency is the host's. The directory has no default — a
     /// derived one would collide on the engine's `flock`.
     ///
     /// `open` runs where the host lets work block, and only while no store is
-    /// attached: a second call is refused and opens nothing.
+    /// attached: a second call is refused and opens nothing. `reads` is what a
+    /// read answered off a copy reflects.
     ///
     /// **Dropping a mirroring client does not checkpoint**: [`Self::close_mirror`]
     /// is where a host pays the exit checkpoint, and reports it. A drop forfeits
@@ -746,6 +800,7 @@ impl GnitzClient {
     pub async fn attach_mirror<S: MirrorStore + 'static>(
         &mut self,
         open: impl FnOnce() -> Result<S, String> + Send + 'static,
+        reads: MirrorReads,
     ) -> Result<(), ClientError> {
         if self.mirror.is_some() {
             return Err(ClientError::from(
@@ -756,6 +811,7 @@ impl GnitzClient {
         self.mirror = Some(Box::new(MirrorState {
             store: Store(Arc::new(Mutex::new(store))),
             views: HashMap::new(),
+            reads,
         }));
         Ok(())
     }
@@ -891,28 +947,36 @@ impl GnitzClient {
             .map_or_else(Vec::new, |m| m.views.keys().copied().collect())
     }
 
-    /// The round a local read of `table_id` answers at, or `None` when there is
-    /// no valid copy to read one off: a copy an earlier session or connection
-    /// left is none until a sync on this connection succeeds. A discarded copy
-    /// is told by [`PollResult::Reseeded`], never by its cursor.
+    /// The round a local read of `table_id` answers at, or `None` when no copy
+    /// answers it: a copy an earlier session or connection left answers none
+    /// until a sync on this connection succeeds, nor, under
+    /// [`MirrorReads::OwnWrites`], one no poll has brought past this client's
+    /// writes. A discarded copy is told by [`PollResult::Reseeded`], never by
+    /// its cursor.
     pub fn cursor_of(&self, table_id: u64) -> Option<DeltaCursor> {
         let m = self.mirror.as_deref()?;
-        m.views.get(&table_id)?.answers_at(&*m.store.get())
+        m.read_at(&*m.store.get(), table_id, self.session.written())
+            .ok()
+            .flatten()
     }
 
     /// The descriptor of the mirrored view `name`, while its copy answers
-    /// reads. As stale as the copy.
+    /// reads, and of the alias `name` while it is registered: a read of one
+    /// is its copy's to answer or refuse. As stale as the copy.
     pub fn mirrored_desc(&self, name: &RelName) -> Option<Arc<RelDescriptor>> {
         let m = self.mirror.as_deref()?;
         let view = m.views.values().find(|v| v.name == *name)?;
-        view.answers_at(&*m.store.get())?;
-        Some(Arc::clone(&view.desc))
+        match m.read_at(&*m.store.get(), view.desc.tid, self.session.written()) {
+            Ok(None) => None,
+            _ => Some(Arc::clone(&view.desc)),
+        }
     }
 
     /// Run a parameterized bounded read, replied in `reply_schema`'s layout:
-    /// off the copy when it holds `target`, with no served LSN — a copy's
-    /// freshness is [`Self::cursor_of`] — and from the server, at the LSN it
-    /// was served at, otherwise. The gate and the scan run under one guard,
+    /// off the copy when it answers one — at [`Self::cursor_of`], with no
+    /// served LSN — and from the server, at the LSN it was served at,
+    /// otherwise; refused as [`ClientError::MirrorBehind`] for an alias whose
+    /// copy does not answer it. The gate and the scan run under one guard,
     /// and a poisoned store refuses a read its copy would answer. A server
     /// read of a relation the copy holds is [`Self::scan_many`]'s.
     pub fn scan_spec(
@@ -924,19 +988,22 @@ impl GnitzClient {
         let target = target.into();
         if let Some(m) = self.mirror.as_deref() {
             let mut store = m.store.get();
-            if m.views.get(&target.tid).and_then(|v| v.answers_at(&*store)).is_some() {
-                let scanned = m.store.refusal().and_then(|()| {
-                    store
-                        .scan_spec(target.tid, spec, reply_schema)
-                        .map_err(|f| match f.status {
-                            // The read's own refusal, as the server answers it.
-                            gnitz_wire::WireStatus::DataError => ClientError::Refused(f),
-                            _ => ClientError::Mirror(f.text),
-                        })
-                });
-                drop(store);
-                let reply = scanned.map(|batch| ScanReply { batch, lsn: None });
-                return self.wait(Sent::ready(reply));
+            match m.read_at(&*store, target.tid, self.session.written()) {
+                Ok(None) => {}
+                answered => {
+                    let reply = answered.and_then(|_| m.store.refusal()).and_then(|()| {
+                        let batch = store
+                            .scan_spec(target.tid, spec, reply_schema)
+                            .map_err(|f| match f.status {
+                                // The read's own refusal, as the server answers it.
+                                gnitz_wire::WireStatus::DataError => ClientError::Refused(f),
+                                _ => ClientError::Mirror(f.text),
+                            })?;
+                        Ok(ScanReply { batch, lsn: None })
+                    });
+                    drop(store);
+                    return self.wait(Sent::ready(reply));
+                }
             }
         }
         self.scan_served(target, &spec, reply_schema)

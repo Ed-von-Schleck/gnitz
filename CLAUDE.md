@@ -642,7 +642,9 @@ discard the copy and bootstrap.
 A **mirror** is a local copy of a view fed by that feed, held by a client and
 read in the host's process at its last polled round: not read-your-own-writes,
 and two mirrors are no consistent cut; a relation the copy does not hold is
-delegated upstream. The copy lives in a store (`gnitz-mirror`) the host opens and
+delegated upstream. A host may attach it reading its own writes instead: then a
+copy no poll has brought past the writes its connection had sent answers no
+read. The copy lives in a store (`gnitz-mirror`) the host opens and
 attaches to a client. An ingest error costs the one copy it hit, which bootstraps
 again; a store whose copy may be torn refuses the reads it would have answered
 until it is closed.

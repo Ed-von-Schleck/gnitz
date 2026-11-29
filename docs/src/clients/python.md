@@ -121,6 +121,13 @@ When the feed can no longer bring a copy up to date, the copy is discarded and
 read whole again. `sync` reports that as `reseeded` on the view's entry in its
 result's `mirrored`, and anything the application built from the copy must be rebuilt.
 
+A copy does not show this connection's own writes until a `sync` carries them.
+`mirror_at(path, read_your_writes=True)` makes every read show the writes this
+connection has sent: until a `sync` carries them, a read of a
+mirrored view goes to the server, and a read of a `subscription` alias, which
+the server does not hold, raises `GnitzMirrorBehindError`. Writes through other
+connections are not this connection's.
+
 ## Transactions
 
 ```python
@@ -146,6 +153,7 @@ before sending raises a `TypeError` or `ValueError`:
 | — `GnitzDataError` | A value the request computes has none, such as a division by zero; nothing was written. |
 | — `GnitzConflictError` | Nothing was written; run it again. |
 | — `GnitzSalFullError` | The server's log had no room for the request; run it again. |
+| — `GnitzMirrorBehindError` | A [mirror](#following-a-view) alias's copy is not up to date for the read yet; `sync()` and read it again. |
 | — `GnitzDeltaExpiredError` | A [delta feed](../sql/views.md#delta-feeds) no longer holds the changes since this cursor; discard what was built from it and read the view whole again. |
 | `GnitzConnectionError` | The connection is unusable: it failed, was lost, or was closed. |
 | `GnitzMirrorPoisonedError` | A [mirror](#following-a-view) may be torn; recovery is `close_mirror()` and nothing else. |

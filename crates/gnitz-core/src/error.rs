@@ -23,6 +23,12 @@ pub enum ClientError {
     /// [`GnitzClient::close_mirror`](crate::GnitzClient::close_mirror) is the
     /// only recovery.
     MirrorPoisoned,
+    /// A read of an alias whose copy answers none: no poll on this connection
+    /// has brought it up to date, or, under
+    /// [`MirrorReads::OwnWrites`](crate::MirrorReads::OwnWrites), past this
+    /// client's writes. Nothing upstream holds an alias, so the read waits for
+    /// the next poll.
+    MirrorBehind(crate::RelName),
     /// The park hook aborted a blocking call — for the Python binding, a signal
     /// handler raised. Carries the host's own error so the binding re-raises
     /// exactly what the handler produced.
@@ -92,6 +98,11 @@ impl fmt::Display for ClientError {
             ClientError::MirrorPoisoned => write!(
                 f,
                 "mirror store is poisoned: a store call panicked; the store may be torn"
+            ),
+            ClientError::MirrorBehind(name) => write!(
+                f,
+                "{name} is read off its copy alone, and no poll has brought the copy up to date for this \
+                 read yet; sync before reading it"
             ),
             ClientError::Interrupted(e) => write!(f, "interrupted: {e}"),
         }

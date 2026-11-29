@@ -129,7 +129,7 @@ fn resident_footprint_bench() {
     let dir = fx.base_dir();
     let mut config = MirrorConfig::default();
     config.store.ram_tier_bytes = 256 * 1024;
-    let mut mirror = mirroring_client_with(fx.server.sock_path(), &dir, config);
+    let mut mirror = mirroring_client_with(fx.server.sock_path(), &dir, config, MirrorReads::LastPoll);
 
     let resident = perf::Resident::baseline();
     block_on(mirror.mirror_view(&rel("s", "v_big"))).expect("mirror");
