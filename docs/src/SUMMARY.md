@@ -2,6 +2,7 @@
 
 [Introduction](introduction.md)
 
+- [When to use gnitz](when-to-use.md)
 - [Getting started](getting-started.md)
 
 # Concepts

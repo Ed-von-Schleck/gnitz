@@ -29,6 +29,8 @@ connects to must be of the same release.
 
 ## Where to go next
 
+- [When to use gnitz](when-to-use.md) says what gnitz is built for, and
+  when another project serves better.
 - [Getting started](getting-started.md) installs gnitz and creates a first view.
 - [Tables, views and streams](concepts/relations.md) explains what gnitz keeps
   and what it computes.
