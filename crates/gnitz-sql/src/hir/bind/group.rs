@@ -6,6 +6,7 @@ use super::super::{
 };
 use super::{BindCx, ItemLeaf, ScopeLeaf, window};
 use crate::agg::{AggArg, AggFunc};
+use crate::ast_util::AggCall;
 use crate::bind::{LeafBinder, bind_conjuncts, bind_structural};
 use crate::error::GnitzSqlError;
 use crate::ir::{BExpr, LeafTyping};
@@ -47,11 +48,10 @@ impl Grouping {
         (bound.as_col()).or_else(|| self.extra.iter().find(|x| &x.expr == bound).map(|x| x.out.id))
     }
 
-    /// The column `e` names, materializing one on first sight.
-    fn column_for(&mut self, ids: &ColIdGen, e: &Expr, leaf: &ScopeLeaf<'_>) -> Result<ColId, GnitzSqlError> {
-        let bound = bind_structural(e, leaf)?;
+    /// The pre-map column computing `bound`, minted on first sight.
+    fn column_for(&mut self, ids: &ColIdGen, bound: HirExpr) -> ColId {
         if let Some(id) = self.find(&bound) {
-            return Ok(id);
+            return id;
         }
         let (ty, nullable) = bound.declared(&self.env[..]);
         // Hidden because only the expression that minted it may reach it.
@@ -62,7 +62,7 @@ impl Grouping {
         let id = out.id;
         self.env.push(out.clone());
         self.extra.push(ProjEntry { expr: bound, out });
-        Ok(id)
+        id
     }
 
     /// The projection computing exactly `ids`: a materialized column by its
@@ -112,7 +112,8 @@ pub(super) fn bind_grouped_suffix(
         let target = group_by_target(ge, select)?;
         // The key binds through the FROM leaf, whose rejection names the column but
         // not the clause it was written in.
-        group_cols.push(st.column_for(ids, target, leaf).map_err(|e| e.in_clause("GROUP BY"))?);
+        let bound = bind_structural(target, leaf).map_err(|e| e.in_clause("GROUP BY"))?;
+        group_cols.push(st.column_for(ids, bound));
     }
     let grouped = GroupedLeaf {
         leaf,
@@ -288,10 +289,12 @@ impl LeafBinder<ColId> for GroupedLeaf<'_> {
     /// The call's finalize composite, over the aggregate of the reduce equal to
     /// it in function and argument — registered here on first sight. The
     /// argument binds through the body's leaf, which reads no [`Grouping`].
-    fn bind_aggregate(&self, func: AggFunc, arg: AggArg<&Expr>) -> Result<HirExpr, GnitzSqlError> {
+    fn bind_aggregate(&self, call: AggCall<'_>) -> Result<HirExpr, GnitzSqlError> {
+        let func = call.func;
+        let arg = call.bind(self.leaf)?;
         let st = &mut *self.state.borrow_mut();
         // Through the pre-map, so `SUM(a * b)` twice names one column.
-        let mut arg = arg.try_map(|e| st.column_for(self.ids, e, self.leaf))?;
+        let mut arg = arg.map(|b| st.column_for(self.ids, b));
         if dedup_is_inert(func) {
             arg = arg.without_distinct();
         }

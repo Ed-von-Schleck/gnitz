@@ -41,6 +41,10 @@ _VIEWS = [
     "(SELECT AVG(w) FROM b WHERE b.k = a.k) AS av FROM a",
     # An inner-local conjunct filters the reduce's input, not the group key.
     "filtered AS SELECT a.id, (SELECT COUNT(*) FROM b WHERE b.k = a.k AND b.w > 5) AS c FROM a",
+    # The subquery's one aggregate folds only the rows its FILTER admits.
+    "agg_filter AS SELECT a.id, (SELECT COUNT(*) FILTER (WHERE w > 5) FROM b WHERE b.k = a.k) AS c, "
+    "(SELECT SUM(w) FILTER (WHERE b.w > 5) FROM b WHERE b.k = a.k) AS s, "
+    "(SELECT MAX(w) FILTER (WHERE w > 5) FROM b) AS g FROM a",
     f"at_least_two AS SELECT a.id FROM a WHERE {_COUNT} >= 2",
     f"mixed AS SELECT a.id, CASE WHEN {_COUNT} > 0 THEN 1 ELSE 0 END AS hit FROM a "
     f"WHERE a.v > 0 OR {_SUM} > 100",
@@ -143,6 +147,10 @@ def test_a_scalar_subquery_reads_its_groups_ground_value_through_churn(client):
             (i, *(agg(f, g) for f in ("COUNT", "SUM", "MIN", "MAX", "AVG"))): 1 for i, g in ws.items()}, sql
         assert bag(scanned(client, "filtered"), "id", "c") == {
             (i, sum(w > 5 for w in g)): 1 for i, g in ws.items()}, sql
+        big = {i: [w for w in g if w > 5] for i, g in ws.items()}
+        assert bag(scanned(client, "agg_filter"), "id", "c", "s", "g") == {
+            (i, len(g), agg("SUM", g), max((w for w in every_w if w > 5), default=None)): 1
+            for i, g in big.items()}, sql
         assert bag(scanned(client, "at_least_two"), "id") == ids(lambda i, k, v: len(ws[i]) >= 2), sql
         assert bag(scanned(client, "mixed"), "id", "hit") == {
             (i, int(bool(ws[i]))): 1 for i, (_, v) in a.items() if v > 0 or _GT(agg("SUM", ws[i]), 100)}, sql

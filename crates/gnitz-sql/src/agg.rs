@@ -55,6 +55,15 @@ impl<T> AggArg<T> {
         })
     }
 
+    /// Resolve the argument through `f`, keeping the qualifier.
+    pub(crate) fn map<U>(self, f: impl FnOnce(T) -> U) -> AggArg<U> {
+        match self {
+            AggArg::Star => AggArg::Star,
+            AggArg::All(a) => AggArg::All(f(a)),
+            AggArg::Distinct(a) => AggArg::Distinct(f(a)),
+        }
+    }
+
     /// Drop a DISTINCT the aggregate is indifferent to.
     pub(crate) fn without_distinct(self) -> Self {
         match self {

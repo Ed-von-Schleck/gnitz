@@ -5,7 +5,8 @@ use super::super::{ColId, HirAgg, HirCol, HirExpr, ProjEntry, RelExpr, Side, cro
 use super::{BindCx, JoinScope, ScopeLeaf, SubPolicy, resolve_table_ref};
 use crate::agg::AggFunc;
 use crate::ast_util::{
-    body_is_grouped, classify_agg_call, col_ref_parts, is_agg_call, peel_nested, single_plain_relation,
+    AggCall, CallSurface, body_is_grouped, classify_agg_call, col_ref_parts, is_agg_call, peel_nested,
+    single_plain_relation,
 };
 use crate::bind::{bind_conjuncts, bind_structural, map_binop, maybe_negate};
 use crate::error::GnitzSqlError;
@@ -89,6 +90,38 @@ struct InnerResolved<'e> {
 }
 
 impl InnerResolved<'_> {
+    /// Split `cond` at its top-level `AND`s: a conjunct over the inner relation
+    /// alone filters `rel`, one over both joins the correlation, and one over the
+    /// outer relation alone is refused (hoisting would be wrong for NOT EXISTS).
+    fn absorb(&mut self, cx: SubCtx<'_>, cond: &Expr) -> Result<(), GnitzSqlError> {
+        let mut scope = cx.outer.clone();
+        scope.push(&self.inner.relations[0].0, self.inner.combined.clone())?;
+        let leaf = ScopeLeaf {
+            scope: &scope,
+            now: None,
+            sub: SubPolicy::Reject(|_| {
+                GnitzSqlError::rejected(
+                    "nested subqueries inside an EXISTS/IN subquery are not supported; compose via views",
+                )
+            }),
+        };
+        let mut local = Vec::new();
+        for bound in bind_conjuncts(cond, &leaf).map_err(|e| e.in_clause("subquery"))? {
+            match side(&bound, &self.inner.combined, &cx.outer.combined) {
+                Side::One(0) | Side::Neither => local.push(bound),
+                Side::One(_) => {
+                    return Err(GnitzSqlError::rejected(
+                        "a subquery WHERE conjunct references only the outer relation; \
+                         hoist it into the view's own WHERE clause",
+                    ));
+                }
+                Side::Both => self.correlation.push(bound),
+            }
+        }
+        self.rel = RelExpr::filter(cx.cx.ids, Rc::clone(&self.rel), local)?;
+        Ok(())
+    }
+
     /// The one plain column the subquery selects; every rejection is `err`.
     fn single_col(&self, err: &str) -> Result<ColId, GnitzSqlError> {
         bind_plain_col(single_projection_expr(self.inner_select, err)?, &self.inner, err)
@@ -111,42 +144,16 @@ fn resolve_inner<'e>(cx: SubCtx<'_>, subquery: &'e Query) -> Result<InnerResolve
     let tref = extract_table_ref(factor, cx.cx.cat.schema_name(), "subquery")?;
     let (inner_get, inner_cols) = resolve_table_ref(cx.cx, &tref)?;
 
-    let mut local_preds: Vec<HirExpr> = Vec::new();
-    let mut correlation: Vec<HirExpr> = Vec::new();
-    if let Some(where_expr) = &inner_select.selection {
-        // The (outer, inner) scope the split resolves against — built here, and
-        // read nowhere else: a subquery with no WHERE has nothing to split.
-        let mut scope = cx.outer.clone();
-        scope.push(&tref.alias, inner_cols.clone())?;
-        let leaf = ScopeLeaf {
-            scope: &scope,
-            now: None,
-            sub: SubPolicy::Reject(|_| {
-                GnitzSqlError::rejected(
-                    "nested subqueries inside an EXISTS/IN subquery are not supported; compose via views",
-                )
-            }),
-        };
-        for bound in bind_conjuncts(where_expr, &leaf).map_err(|e| e.in_clause("subquery"))? {
-            match side(&bound, &inner_cols, &cx.outer.combined) {
-                Side::One(0) | Side::Neither => local_preds.push(bound),
-                Side::One(_) => {
-                    return Err(GnitzSqlError::rejected(
-                        "a subquery WHERE conjunct references only the outer relation; \
-                         hoist it into the view's own WHERE clause",
-                    ));
-                }
-                Side::Both => correlation.push(bound),
-            }
-        }
-    }
-    let rel = RelExpr::filter(cx.cx.ids, inner_get, local_preds)?;
-    Ok(InnerResolved {
-        rel,
+    let mut ir = InnerResolved {
+        rel: inner_get,
         inner: JoinScope::single(tref.alias, inner_cols),
         inner_select,
-        correlation,
-    })
+        correlation: Vec::new(),
+    };
+    if let Some(where_expr) = &inner_select.selection {
+        ir.absorb(cx, where_expr)?;
+    }
+    Ok(ir)
 }
 
 /// The single projection expression of a subquery's SELECT, else `err`.
@@ -233,14 +240,18 @@ fn bind_exists_sub(
 /// Bind a scalar aggregate subquery as a `Scalar`-kind `SubqueryRef` whose `rel`
 /// reduces grouped (correlated) or globally (uncorrelated).
 fn bind_scalar_sub(cx: SubCtx<'_>, q: &Query) -> Result<HirExpr, GnitzSqlError> {
-    let ir = resolve_inner(cx, q)?;
+    let mut ir = resolve_inner(cx, q)?;
     let err = "a scalar subquery must be a single aggregate over its correlation group";
     let f = match peel_nested(single_projection_expr(ir.inner_select, err)?) {
         Expr::Function(f) if is_agg_call(f) => f,
         _ => return Err(GnitzSqlError::rejected(err)),
     };
-    let (func, arg_expr) = classify_agg_call(f)?;
-    let arg = (arg_expr.reject_distinct("a scalar subquery aggregate")?)
+    let AggCall { func, arg, filter } = classify_agg_call(f, CallSurface::Aggregate)?;
+    // The subquery's one aggregate, so its FILTER is one more WHERE conjunct.
+    if let Some(cond) = filter {
+        ir.absorb(cx, cond)?;
+    }
+    let arg = (arg.reject_distinct("a scalar subquery aggregate")?)
         .map(|a| {
             bind_plain_col(
                 a,

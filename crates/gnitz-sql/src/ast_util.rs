@@ -29,52 +29,57 @@ pub(crate) fn group_by_is_present(group_by: &sqlparser::ast::GroupByExpr) -> boo
     }
 }
 
-/// Classify an aggregate call into its function and argument. The argument comes
-/// back unbound, for the caller to resolve against its own leaf.
-pub(crate) fn classify_agg_call(
-    f: &sqlparser::ast::Function,
-) -> Result<(AggFunc, AggArg<&sqlparser::ast::Expr>), GnitzSqlError> {
-    let call = PlainCall::check(f, CallSurface::Aggregate)?;
-    let (func, arg) = classify_agg_shape(call)?;
-    let arg = match (call.is_distinct(), arg) {
-        (false, None) => AggArg::Star,
-        (false, Some(e)) => AggArg::All(e),
-        (true, Some(e)) => AggArg::Distinct(e),
-        (true, None) => {
+/// An aggregate call, classified: its function, its argument and its
+/// `FILTER (WHERE …)` condition, all unbound, for the caller to resolve against
+/// its own leaf.
+#[derive(Clone, Copy)]
+pub(crate) struct AggCall<'f> {
+    pub(crate) func: AggFunc,
+    pub(crate) arg: AggArg<&'f sqlparser::ast::Expr>,
+    pub(crate) filter: Option<&'f sqlparser::ast::Expr>,
+}
+
+/// Classify an aggregate call reached on `surface` — an aggregate, or one
+/// windowed under its own name.
+pub(crate) fn classify_agg_call<'f>(
+    f: &'f sqlparser::ast::Function,
+    surface: CallSurface<'_>,
+) -> Result<AggCall<'f>, GnitzSqlError> {
+    use sqlparser::ast::{FunctionArg, FunctionArgExpr, FunctionArguments};
+    let call = PlainCall::check(f, surface)?;
+    let func = single_part_ident(&f.name)
+        .and_then(agg_func_from_name)
+        .ok_or_else(|| unknown_function(f))?;
+    let star = func == AggFunc::Count
+        && matches!(&f.args, FunctionArguments::List(list)
+            if matches!(&list.args[..], [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)]));
+    let arg = match (call.is_distinct(), star) {
+        (false, true) => AggArg::Star,
+        (true, true) => {
             return Err(GnitzSqlError::rejected(
                 "COUNT(DISTINCT *): DISTINCT needs a column argument",
             ));
         }
+        (distinct, false) => {
+            let e = call.args(agg_func_name(func), (1, Some(1)))?[0];
+            if distinct { AggArg::Distinct(e) } else { AggArg::All(e) }
+        }
     };
-    Ok((func, arg))
-}
-
-/// An aggregate call's function and its one argument (`None` for `COUNT(*)`).
-pub(crate) fn classify_agg_shape(
-    call: PlainCall<'_>,
-) -> Result<(AggFunc, Option<&sqlparser::ast::Expr>), GnitzSqlError> {
-    use sqlparser::ast::{FunctionArg, FunctionArgExpr, FunctionArguments};
-    let f = call.0;
-    let base = single_part_ident(&f.name)
-        .and_then(agg_func_from_name)
-        .ok_or_else(|| unknown_function(f))?;
-    if base == AggFunc::Count
-        && let FunctionArguments::List(list) = &f.args
-        && let [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)] = &list.args[..]
-    {
-        return Ok((AggFunc::Count, None));
-    }
-    Ok((base, Some(call.args(agg_func_name(base), (1, Some(1)))?[0])))
+    Ok(AggCall { func, arg, filter: f.filter.as_deref() })
 }
 
 /// The binder a function call reaches, which decides the qualifiers it consumes:
-/// an aggregate its `DISTINCT`, a window function its `OVER`.
+/// an aggregate its `DISTINCT` and `FILTER`, a windowed aggregate its `OVER` and
+/// `FILTER`, a ranking function its `OVER`.
 #[derive(Clone, Copy)]
 pub(crate) enum CallSurface<'a> {
     /// A scalar function, by the name it was called with.
     Scalar(&'a str),
     Aggregate,
+    /// An aggregate windowed under its own name.
     Window,
+    /// A window-only function, by its upper-case name.
+    Ranking(&'a str),
 }
 
 /// A function call with every qualifier its surface does not consume refused,
@@ -86,7 +91,7 @@ impl<'f> PlainCall<'f> {
     pub(crate) fn check(func: &'f sqlparser::ast::Function, surface: CallSurface<'_>) -> Result<Self, GnitzSqlError> {
         use sqlparser::ast::FunctionArguments;
         let on = match surface {
-            CallSurface::Scalar(name) => name,
+            CallSurface::Scalar(name) | CallSurface::Ranking(name) => name,
             CallSurface::Aggregate => "aggregates",
             CallSurface::Window => "window functions",
         };
@@ -103,7 +108,7 @@ impl<'f> PlainCall<'f> {
             null_treatment,
             within_group,
         } = func;
-        if over.is_some() && !matches!(surface, CallSurface::Window) {
+        if over.is_some() && !matches!(surface, CallSurface::Window | CallSurface::Ranking(_)) {
             return Err(GnitzSqlError::Internal(format!(
                 "{on}: a windowed call reached a non-window binder"
             )));
@@ -114,7 +119,11 @@ impl<'f> PlainCall<'f> {
             on,
             "DISTINCT",
         )?;
-        reject_if(filter.is_some(), on, "FILTER (WHERE …)")?;
+        reject_if(
+            filter.is_some() && !matches!(surface, CallSurface::Aggregate | CallSurface::Window),
+            on,
+            "FILTER (WHERE …)",
+        )?;
         reject_if(!within_group.is_empty(), on, "WITHIN GROUP (ORDER BY …)")?;
         reject_if(null_treatment.is_some(), on, "IGNORE/RESPECT NULLS")?;
         reject_if(

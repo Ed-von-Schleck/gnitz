@@ -137,6 +137,16 @@ SELECT CAST(2.5 AS INT), CAST(0.1 AS DOUBLE), n * 0.1 FROM t;
 `DISTINCT` aggregate works only in a view body. In a view they are maintained
 incrementally; see [What a view costs](../concepts/cost.md#per-construct).
 
+An aggregate, windowed or not, takes `FILTER (WHERE condition)`: it reads only
+the rows the condition holds for, so where none does, `COUNT` is 0 and the
+others are `NULL`.
+
+```sql
+CREATE VIEW by_sign AS
+    SELECT s, COUNT(*) FILTER (WHERE n > 0) AS positive, SUM(n) FILTER (WHERE n < 0) AS debit
+    FROM t GROUP BY s;
+```
+
 `SUM` of integers or `DECIMAL`s is exact; a total outside its type's range is
 an error, as for any expression ([Operators](#operators)). `AVG` of integers or
 `DECIMAL`s is a `DOUBLE`, and does not overflow. `SUM` and `AVG` of floating-point values depend on

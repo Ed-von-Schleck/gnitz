@@ -450,7 +450,7 @@ fn each_unsupported_form_is_rejected_by_name() {
         ("COUNT(DISTINCT c)", AGG),
         ("MIN(c)", AGG),
         ("ABS(SUM(c))", AGG),
-        ("SUM(c) FILTER (WHERE c > 0)", "FILTER (WHERE …) is not supported"),
+        ("SUM(c) FILTER (WHERE c > 0)", AGG),
         ("SUM(c) OVER (PARTITION BY pk)", WINDOW),
         ("ABS(c) OVER ()", WINDOW),
         ("ABS(DISTINCT c)", "ABS: DISTINCT is not supported"),

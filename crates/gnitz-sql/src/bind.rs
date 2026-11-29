@@ -6,7 +6,9 @@
 use std::convert::Infallible;
 
 use crate::agg::{AggArg, AggFunc};
-use crate::ast_util::{CallSurface, PlainCall, classify_agg_call, col_ref_parts, peel_nested, single_part_ident};
+use crate::ast_util::{
+    AggCall, CallSurface, PlainCall, classify_agg_call, col_ref_parts, peel_nested, single_part_ident,
+};
 use crate::error::{GnitzSqlError, reject_if, unsupported_clause};
 use crate::expr_lower::fold_constant;
 use crate::ir::{
@@ -22,6 +24,37 @@ use sqlparser::ast::{
     BinaryOperator, CaseWhen, CeilFloorKind, DataType, DateTimeField, Expr, Function, InTarget, TrimWhereField,
     TypedString, UnaryOperator, Value, WindowType,
 };
+
+impl AggCall<'_> {
+    /// The argument this call folds, bound through `leaf`. Under `FILTER (WHERE
+    /// cond)` that is the argument where `cond` holds and NULL elsewhere, which
+    /// every aggregate skips, so a row whose `cond` is false or NULL takes no
+    /// part. A plain `COUNT` reads only its argument's null-ness, so it folds a
+    /// `TRUE` for each row it counts instead of a copy of the argument.
+    pub(crate) fn bind<R: Clone>(self, leaf: &dyn LeafBinder<R>) -> Result<AggArg<BExpr<R>>, GnitzSqlError> {
+        let arg = self.arg.try_map(|e| bind_structural(e, leaf))?;
+        let Some(cond) = self.filter else {
+            return Ok(arg);
+        };
+        let cond = bind_structural(cond, leaf)?;
+        let only = |when: BExpr<R>, then: BExpr<R>| BExpr::Case {
+            branches: vec![(when, then)],
+            else_: Box::new(BExpr::LitNull),
+        };
+        Ok(match arg {
+            AggArg::Star => AggArg::All(only(cond, BExpr::LitBool(true))),
+            AggArg::All(x) if self.func == AggFunc::Count => {
+                let when = match null_test(x, false, leaf) {
+                    BExpr::LitBool(true) => cond,
+                    present => BExpr::bin(cond, BinOp::And, present),
+                };
+                AggArg::All(only(when, BExpr::LitBool(true)))
+            }
+            AggArg::All(x) => AggArg::All(only(cond, x)),
+            AggArg::Distinct(x) => AggArg::Distinct(only(cond, x)),
+        })
+    }
+}
 
 /// A WHERE / ON clause as its bound conjunct list — the one home of that shape,
 /// which every access recognizer and predicate compiler reads. Bound whole, then
@@ -44,7 +77,7 @@ pub(crate) trait LeafBinder<R>: LeafTyping<R> {
     /// A column reference, as its written qualifier and name.
     fn bind_column(&self, qual: Option<&str>, name: &str) -> Result<BExpr<R>, GnitzSqlError>;
     /// An aggregate call. Only a grouped body hosts one.
-    fn bind_aggregate(&self, _func: AggFunc, _arg: AggArg<&Expr>) -> Result<BExpr<R>, GnitzSqlError> {
+    fn bind_aggregate(&self, _call: AggCall<'_>) -> Result<BExpr<R>, GnitzSqlError> {
         Err(GnitzSqlError::rejected("aggregate functions are not allowed here"))
     }
     /// A windowed call (`f(…) OVER (…)`). Only a view body's SELECT list, QUALIFY
@@ -221,10 +254,7 @@ pub(crate) fn bind_structural<R: Clone>(expr: &Expr, leaf: &dyn LeafBinder<R>) -
                         n.to_ascii_uppercase()
                     )))
                 }
-                _ => {
-                    let (func, arg) = classify_agg_call(f)?;
-                    leaf.bind_aggregate(func, arg)
-                }
+                _ => leaf.bind_aggregate(classify_agg_call(f, CallSurface::Aggregate)?),
             },
         },
         // CEIL/FLOOR are keyword-dispatched by sqlparser into their own AST nodes

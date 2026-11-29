@@ -98,10 +98,11 @@ of them, and qualify a column name both of them have.
 
 ## Aggregates and windows
 
-- **`FILTER (WHERE …)`** on an aggregate: use `SUM(CASE WHEN … THEN x END)`.
 - **`DISTINCT` aggregates over different arguments** in one query, such as
   `COUNT(DISTINCT a)` beside `COUNT(DISTINCT b)`: compute each in a view of
-  its own.
+  its own. A `FILTER` makes the argument a different one, so
+  `COUNT(DISTINCT a)` beside `COUNT(DISTINCT a) FILTER (WHERE …)` is refused
+  too.
 
 ```sql,refused
 CREATE VIEW reach AS

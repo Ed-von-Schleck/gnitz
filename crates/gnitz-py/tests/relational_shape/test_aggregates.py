@@ -449,3 +449,69 @@ def test_a_float_sum_returns_to_finite_once_its_non_finite_rows_leave(client):
         xs = [x for _, x in rows.values()]
         assert bag(scanned(client, "global"), "sq", "ao") == {
             (_ieee("SUM", _sqrt, xs), _ieee("AVG", _ovf, xs)): 1}, sql
+
+
+def test_an_aggregate_filter_folds_only_the_rows_it_admits(client):
+    """`agg(x) FILTER (WHERE c)` folds the rows where `c` is true: one whose `c`
+    is false or NULL takes no part, so a group none of whose rows pass reads
+    COUNT 0 and every other aggregate NULL — while the group itself, which an
+    unfiltered COUNT(*) keeps alive, stays. Filtered and unfiltered calls of one
+    function over one argument are different aggregates; HAVING may filter on a
+    filtered one; a global fold keeps its one row; a DISTINCT aggregate dedups
+    only the rows its filter admits; a windowed aggregate filters its partition's
+    rows; and a plain SELECT folds the same way a view does."""
+    client.execute_sql(
+        "CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, g BIGINT NOT NULL, "
+        "a BIGINT NOT NULL, n BIGINT); "
+        "CREATE VIEW f AS SELECT g, COUNT(*) AS c, COUNT(*) FILTER (WHERE n > 2) AS cf, "
+        "SUM(a) AS sa, SUM(a) FILTER (WHERE n > 2) AS saf, AVG(a) FILTER (WHERE n > 2) AS aaf, "
+        "MIN(a) FILTER (WHERE n > 2) AS lof, MAX(a) FILTER (WHERE n > 2) AS hif, "
+        "COUNT(n) FILTER (WHERE a < 50) AS cnf, COUNT(DISTINCT a) FILTER (WHERE n > 2) AS daf "
+        "FROM t GROUP BY g; "
+        "CREATE VIEW only_filtered AS SELECT g, SUM(a) FILTER (WHERE n > 2) AS saf FROM t GROUP BY g; "
+        "CREATE VIEW having_f AS SELECT g, COUNT(*) FILTER (WHERE n > 2) AS cf FROM t GROUP BY g "
+        "HAVING COUNT(*) FILTER (WHERE n > 2) > 1; "
+        "CREATE VIEW global_f AS SELECT COUNT(*) FILTER (WHERE n > 2) AS cf, "
+        "SUM(a) FILTER (WHERE n > 2) AS saf FROM t; "
+        "CREATE VIEW win_f AS SELECT pk, SUM(a) FILTER (WHERE n > 2) OVER (PARTITION BY g) AS w, "
+        "COUNT(*) FILTER (WHERE n > 2) OVER (PARTITION BY g) AS wc FROM t")
+
+    def passes(r):
+        return r[2] is not None and r[2] > 2
+
+    rows = {}
+    for sql in churn(client, {"t": rows}, [
+        (None, {}),
+        inserting("t", {1: (1, 10, 5), 2: (1, 20, None), 3: (1, 30, 1), 4: (1, 10, 7),
+                        5: (2, 40, None), 6: (2, 60, 0), 7: (3, 70, 9), 8: (3, 80, 3)}),
+        # g=1's only MAX holder that passes leaves; g=3's `n` falls below the filter.
+        ("DELETE FROM t WHERE pk = 4", "t", {4: None}),
+        ("UPDATE t SET n = 2 WHERE pk = 8", "t", {8: (3, 80, 2)}),
+        # g=2's first passing row arrives, then leaves again.
+        inserting("t", {9: (2, 45, 4)}),
+        ("UPDATE t SET n = NULL WHERE pk = 9", "t", {9: (2, 45, None)}),
+        inserting("t", {10: (1, 10, 8)}),
+    ]):
+        by_g = groups(([pk, *r] for pk, r in rows.items()), lambda r: r[1])
+        want = {}
+        for g, rs in by_g.items():
+            rs = [tuple(r[1:]) for r in rs]
+            fa = [r[1] for r in rs if passes(r)]
+            want[g] = (len(rs), len(fa), agg("SUM", [r[1] for r in rs]), agg("SUM", fa),
+                       agg("AVG", fa), agg("MIN", fa), agg("MAX", fa),
+                       agg("COUNT", [r[2] for r in rs if r[1] < 50]), len(set(fa)))
+        assert bag(scanned(client, "f"), "g", "c", "cf", "sa", "saf", "aaf", "lof", "hif",
+                   "cnf", "daf") == {(g, *v): 1 for g, v in want.items()}, sql
+        assert bag(select_rows(client, "SELECT g, COUNT(*) AS c, COUNT(*) FILTER (WHERE n > 2) AS cf, "
+                               "SUM(a) FILTER (WHERE n > 2) AS saf FROM t GROUP BY g"),
+                   "g", "c", "cf", "saf") == {(g, v[0], v[1], v[3]): 1 for g, v in want.items()}, sql
+        assert bag(scanned(client, "only_filtered"), "g", "saf") == \
+            {(g, v[3]): 1 for g, v in want.items()}, sql
+        assert bag(scanned(client, "having_f"), "g", "cf") == \
+            {(g, v[1]): 1 for g, v in want.items() if v[1] > 1}, sql
+        every = [r[1] for r in rows.values() if passes(r)]
+        assert bag(scanned(client, "global_f"), "cf", "saf") == \
+            {(len(every), agg("SUM", every)): 1}, sql
+        win = {g: [r[1] for r in (tuple(x[1:]) for x in rs) if passes(r)] for g, rs in by_g.items()}
+        assert bag(scanned(client, "win_f"), "pk", "w", "wc") == \
+            {(pk, agg("SUM", win[r[0]]), len(win[r[0]])): 1 for pk, r in rows.items()}, sql

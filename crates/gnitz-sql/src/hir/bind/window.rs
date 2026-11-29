@@ -45,7 +45,7 @@
 use super::super::{ColId, ColIdGen, HirAgg, HirCol, HirExpr, JoinType, OrderCol, OrderedOp, ProjEntry, RelExpr};
 use super::{BindCx, ItemLeaf, bind_projection, place_order_keys};
 use crate::agg::{AggArg, AggFunc, agg_func_from_name};
-use crate::ast_util::{CallSurface, PlainCall, classify_agg_shape, single_part_ident, unknown_function};
+use crate::ast_util::{AggCall, CallSurface, PlainCall, classify_agg_call, single_part_ident, unknown_function};
 use crate::bind::{LeafBinder, bind_conjuncts, bind_structural};
 use crate::error::GnitzSqlError;
 use crate::ir::{BExpr, BinOp, LeafTyping};
@@ -343,13 +343,14 @@ impl<L: ItemLeaf> WindowLeaf<'_, L> {
     /// value stands in for until the desugar computes it. Two calls equal in
     /// function, argument and specification share one.
     fn bind_window_call(&self, f: &Function, over: &WindowType) -> Result<HirCol, GnitzSqlError> {
-        let (func, arg_expr) = classify_window_call(f)?;
+        let (func, call) = classify_window_call(f)?;
         let (partition_by, order_by, window_frame) = self.resolve_spec(over)?;
         // Operands bind through the body's leaf, so an aggregate argument in a
         // grouped body resolves to its finalize and a nested OVER is refused
         // there.
         let bind = |e: &Expr| bind_structural(e, self.inner);
-        let mut arg = arg_expr.map(bind).transpose()?;
+        // The window surface refuses DISTINCT.
+        let mut arg = (call.map(|c| c.bind(self.inner)).transpose()?).and_then(AggArg::ignoring_distinct);
         let partition = partition_by.iter().map(bind).collect::<Result<Vec<_>, _>>()?;
         let mut order = Vec::with_capacity(order_by.len());
         for o in order_by {
@@ -463,8 +464,8 @@ impl<L: ItemLeaf> LeafBinder<ColId> for WindowLeaf<'_, L> {
             _ => Err(err),
         }
     }
-    fn bind_aggregate(&self, func: AggFunc, arg: AggArg<&Expr>) -> Result<HirExpr, GnitzSqlError> {
-        self.inner.bind_aggregate(func, arg)
+    fn bind_aggregate(&self, call: AggCall<'_>) -> Result<HirExpr, GnitzSqlError> {
+        self.inner.bind_aggregate(call)
     }
     /// The one context that admits a window call: on a view body it binds to the
     /// placeholder column its value stands in for until the desugar computes it;
@@ -505,24 +506,21 @@ pub(crate) fn ranking_names() -> impl Iterator<Item = &'static str> {
     RANKING_NAMES.into_iter().map(|(n, _)| n)
 }
 
-/// Classify a windowed call into its function and its unbound argument.
-fn classify_window_call(f: &Function) -> Result<(WinFunc, Option<&Expr>), GnitzSqlError> {
-    let call = PlainCall::check(f, CallSurface::Window)?;
+/// Classify a windowed call into its function and, for an aggregate, its call.
+fn classify_window_call(f: &Function) -> Result<(WinFunc, Option<AggCall<'_>>), GnitzSqlError> {
     let name = single_part_ident(&f.name).ok_or_else(|| unknown_function(f))?;
-    match RANKING_NAMES.into_iter().find(|(n, _)| name.eq_ignore_ascii_case(n)) {
-        Some((_, func)) => {
-            call.args(&name.to_ascii_uppercase(), (0, Some(0)))?;
-            Ok((func, None))
-        }
-        None if agg_func_from_name(name).is_some() => {
-            let (agg, arg) = classify_agg_shape(call)?;
-            Ok((WinFunc::Agg(agg), arg))
-        }
-        None => Err(GnitzSqlError::rejected(format!(
-            "{}: not supported as a window function",
-            name.to_ascii_uppercase()
-        ))),
+    let upper = name.to_ascii_uppercase();
+    if let Some((_, func)) = RANKING_NAMES.into_iter().find(|(n, _)| name.eq_ignore_ascii_case(n)) {
+        PlainCall::check(f, CallSurface::Ranking(&upper))?.args(&upper, (0, Some(0)))?;
+        return Ok((func, None));
     }
+    if agg_func_from_name(name).is_none() {
+        return Err(GnitzSqlError::rejected(format!(
+            "{upper}: not supported as a window function"
+        )));
+    }
+    let call = classify_agg_call(f, CallSurface::Window)?;
+    Ok((WinFunc::Agg(call.func), Some(call)))
 }
 
 /// Whether a frame covers the partition whole (`true`) or folds it up to the

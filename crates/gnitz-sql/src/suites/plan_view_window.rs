@@ -304,7 +304,10 @@ fn every_unsupported_window_names_its_clause() {
             "SELECT id, SUM(DISTINCT a) OVER () FROM t",
             "window functions: DISTINCT is not supported",
         ),
-        ("SELECT id, SUM(a) FILTER (WHERE a > 1) OVER () FROM t", "FILTER"),
+        (
+            "SELECT id, ROW_NUMBER() FILTER (WHERE a > 1) OVER (ORDER BY a) FROM t",
+            "ROW_NUMBER: FILTER (WHERE …) is not supported",
+        ),
         ("SELECT id, SUM(s) OVER () FROM t", "SUM: not supported on TEXT"),
         // A window call belongs to the SELECT list and QUALIFY only.
         (
