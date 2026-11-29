@@ -4,8 +4,8 @@ gnitz is a SQL database whose views are all **materialized and incrementally
 maintained**. A view is computed when it is created, and from then on every
 write to a table it reads updates it by applying only what the write changed:
 the cost of a write follows how much it changes, not how much data the view
-covers. Reading a view reads its stored rows, which already reflect every
-acknowledged write.
+covers. Reading a view reads its stored rows, up to date with every acknowledged
+write.
 
 The other side of that trade is that a plain `SELECT` — a query outside a
 view — is deliberately limited. It reads one table or view, with a filter,
@@ -13,11 +13,13 @@ grouping, ordering and a limit. Anything that would derive a new relation — a
 join, a window function, an `IN` or `EXISTS` subquery — goes into a view, where
 the engine keeps it up to date instead of recomputing it on every read.
 
-gnitz implements DBSP, a model of incremental computation in which every
-relation is a multiset: each row carries an integer *weight*, the number of
-copies of it, and every write is a change to those weights — an insert adds
-`+1`, a delete `-1`. You rarely see the weights directly; they show up when you
-follow a view's changes as a [delta feed](sql/views.md#delta-feeds).
+gnitz implements [DBSP](https://www.vldb.org/pvldb/vol16/p1601-budiu.pdf), a
+model of incremental computation in which every relation is a multiset: each
+row carries an integer *weight*, the number of copies of it, and every write is
+a change to those weights — an insert adds `+1`, a delete `-1`, and an update
+both, `-1` for the old row and `+1` for the new. You rarely see the weights
+directly; they show up when you follow a view's changes as a
+[delta feed](sql/views.md#delta-feeds).
 
 gnitz is **pre-alpha**. The server runs on one Linux host and stores its data
 on local disk; the shell also runs on macOS. A client and the server it

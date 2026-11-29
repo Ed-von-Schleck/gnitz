@@ -21,7 +21,9 @@ A table is what you would expect: rows with a primary key, written by
 Every view is materialized. `CREATE VIEW` computes the view once from what its
 sources hold — nothing, if they are still empty — and from then on each write
 to a source is turned into the change it makes to the view, which is applied to
-the view's stored rows. Reading a view reads those rows.
+the view's stored rows. Reading a view reads those rows. A write is
+acknowledged before its change reaches the view, and a read of the view first
+applies any change still pending, so it sees every acknowledged write.
 
 A view may read tables, streams and other views. Its cost is paid at write
 time and follows what a write changes: a one-row write to a large table costs
@@ -34,8 +36,8 @@ what a join or an aggregate needs of its inputs — on disk.
 
 A plain `SELECT`, one outside a view, reads one table or view: it can filter,
 group, aggregate, sort and limit, but it derives nothing new: no join, set
-operation, subquery or window function. The idea is that a query worth asking
-repeatedly is worth maintaining:
+operation, window function, or `IN`, `EXISTS` or scalar subquery. The idea is
+that a query worth asking repeatedly is worth maintaining:
 
 ```sql
 CREATE TABLE customers (id BIGINT PRIMARY KEY, name TEXT, region TEXT);
@@ -87,7 +89,8 @@ A stream differs from a table in three more ways:
 
 - **It is append-only.** It takes `INSERT` and pushes, but no `UPDATE`,
   `DELETE`, index, foreign key or transactional write.
-- **Its key is not unique.** Inserting the same row twice counts it twice.
+- **Its key is not unique.** Two rows may share a key, and inserting the same
+  row twice counts it twice.
 - **It is not recovered.** A write to a stream is not made durable, and at
   every start of the server each view reading a stream is rebuilt as if the
   stream had never received a row. A view `totals` like the one above starts

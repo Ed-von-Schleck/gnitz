@@ -22,7 +22,9 @@ the view again; both are refused while other views read the view.
 ## What a view body can contain
 
 **Filters and projections** — `WHERE`, expressions, `CASE`, casts and the
-[functions](functions.md).
+[functions](functions.md). An expression with no value for a row, such as a
+division by zero, is `NULL` in a view; a plain `SELECT` raises an error
+instead ([Operators](functions.md#operators)).
 
 **Joins** — `INNER`, `LEFT`, `RIGHT` and `FULL` joins on equality; `INNER` and
 `LEFT` joins whose only condition is a range comparison (`<`, `<=`, `>`, `>=`);
@@ -98,10 +100,11 @@ that bounds a `ROW_NUMBER` used nowhere else, as in `largest_per_customer`
 above: that view keeps only the top rows of each partition and needs no such
 pass.
 An aggregate over a window with no `ORDER BY` needs its `PARTITION BY` columns
-to be `NOT NULL`. `ROW_NUMBER` breaks ties by its input's unique row key, so
-its input needs one, as a table, a grouping or a `DISTINCT` has: it is refused
-over a stream, a join or a `UNION ALL`, and over a view that passes their rows
-through ungrouped. A window takes no frame clause (`ROWS BETWEEN …`).
+to be `NOT NULL`. `ROW_NUMBER` breaks ties by its input's unique
+[row key](../concepts/keys.md#identity-is-the-whole-row), so its input needs
+one, as a table, a grouping or a `DISTINCT` has: it is refused over a stream,
+a join or a `UNION ALL`, and over a view that passes their rows through
+ungrouped. A window takes no frame clause (`ROWS BETWEEN …`).
 
 **The current time** — `NOW()` (or `CURRENT_TIMESTAMP`) is allowed in a view's
 `WHERE`, in one `AND`-ed condition that compares it with an expression over
@@ -125,7 +128,7 @@ What is refused is listed under [Limitations](limitations.md).
 
 | Option | Effect |
 |---|---|
-| `delta = '<size>'` | Keep the view's recent changes, up to the size in memory on each worker, as a [delta feed](#delta-feeds). |
+| `delta = '<size>'` | Keep the view's recent changes, up to the size in memory on each [worker](../ops/deployment.md), as a [delta feed](#delta-feeds). |
 | `capacity = '<size>'` | Bound the view's stored rows on each worker; see below. A view cannot have both. |
 | `compress = true` | The view's text and byte values are compressed on disk, where that saves space. |
 

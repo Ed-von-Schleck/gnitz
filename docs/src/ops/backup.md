@@ -19,8 +19,10 @@ gnitz-server --backup-dir=/srv/gnitz-backups /var/lib/gnitz /run/gnitz/gnitz.soc
 gnitz /run/gnitz/gnitz.sock -c '\backup nightly-2026-11-26'
 ```
 
-The server checkpoints and copies the tables, views and indexes it stores into
-`/srv/gnitz-backups/nightly-2026-11-26`, which must already exist; its
+The server [checkpoints](deployment.md#durability-and-stopping) and copies the
+tables, views and indexes it stores into
+`/srv/gnitz-backups/nightly-2026-11-26`. The backup directory must exist when
+the server starts, and a backup name cannot be used twice. The server's
 write-ahead log, its TLS certificate and key and its workers' logs are not
 copied. The copy holds every write acknowledged before the request, as one
 consistent cut; writes and DDL wait while it is made. Where the backup directory is on the same filesystem as the data
@@ -73,7 +75,6 @@ gnitz --data /var/lib/gnitz-new -c '\restore /srv/gnitz-dump'
 ```
 
 `gnitz --data` runs a `gnitz-server` with one worker on that directory for the
-duration of the command: the one `GNITZ_SERVER_BIN` names, else the one
-installed beside the shell, else the one on `PATH`. `\dump` and `\restore` also work
-from a shell connected to a running server, such as a container of the old
-release's image tag.
+duration of the command; [The shell](../clients/shell.md) says which binary.
+`\dump` and `\restore` also work from a shell connected to a running server,
+such as a container of the old release's image tag.

@@ -46,9 +46,9 @@ column, or a `UUID` computed by the client — and keep the text as an ordinary
 column. gnitz cannot then enforce that the text is unique.
 
 `UNIQUE` columns and indexed columns follow the same type rule as primary keys,
-but may be nullable. The columns a view joins on, groups by, makes distinct or
-partitions a window by are less strict: they may be text, but not floats, for
-the same reason as above:
+but may be nullable. The columns a query groups by or makes distinct, and those
+a view joins on or partitions a window by, are less strict: they may be text,
+but not floats, for the same reason as above:
 
 ```sql
 CREATE TABLE people (id BIGINT PRIMARY KEY, name TEXT, score DOUBLE);
@@ -70,6 +70,13 @@ is an error. A view, though, identifies a row by all of its columns, not by a
 key, and may hold the same row more than once — a `UNION ALL` of a table with
 itself holds each row twice. Each distinct row carries a count of its copies,
 its *weight*.
+
+Some of those columns may be hidden. A view that passes a table's rows through
+keeps their primary key even when it does not select it, so in
+`SELECT customer, amount FROM orders` two orders with the same customer and
+amount stay two rows of weight 1, as in PostgreSQL. A grouped view holds one
+row per group, under a hidden key of its own. `\d+` in the shell lists a view's
+hidden columns.
 
 The shell prints a row once per copy, and the Python client returns it once
 with its weight as `row._weight`, so weights are mostly invisible. They

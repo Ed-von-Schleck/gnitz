@@ -23,7 +23,8 @@ resolve in `schema` (default `public`). [Security](../ops/security.md#target-syn
 describes TLS targets.
 
 For development, `gnitz.local_server()` runs a `gnitz-server` with a temporary
-data directory that is deleted on exit:
+data directory that is deleted on exit. `local_server(data_dir, workers=4)`
+keeps its data in `data_dir` and runs four workers instead of one:
 
 ```python
 with gnitz.local_server() as server, gnitz.connect(server.target) as conn:
@@ -109,24 +110,31 @@ returns the view's id, a schema and a `spec` to pass to either call.
 
 A *mirror* keeps local copies of delta-fed views in a directory and answers
 reads of them — `execute_sql`, `scan` — in this process, as of the last `sync`,
-without asking the server:
+without asking the server; reads of anything else still go to the server:
 
 ```python
 conn.mirror_at("/var/cache/myapp/gnitz")
 conn.mirror_view("order_feed")
+conn.mirror_subscription("big_orders", "SELECT id, amount FROM order_feed WHERE amount > 100")
 conn.sync()
+conn.execute_sql("SELECT * FROM _local.big_orders")
 ```
 
+`mirror_subscription` mirrors only what a `SELECT` over one view keeps, under
+an *alias* in the schema `_local`. The server holds no such relation, so an
+alias is read only off its copy. A read of `order_feed` itself still returns
+the whole view.
+
 When the feed can no longer bring a copy up to date, the copy is discarded and
-read whole again. `sync` reports that as `reseeded` on the view's entry in its
-result's `mirrored`, and anything the application built from the copy must be rebuilt.
+read whole again. That view's entry in `sync().mirrored` has `reseeded` set,
+and anything the application built from the copy must be rebuilt.
 
 A copy does not show this connection's own writes until a `sync` carries them.
 `mirror_at(path, read_your_writes=True)` makes every read show the writes this
 connection has sent: until a `sync` carries them, a read of a
-mirrored view goes to the server, and a read of a `subscription` alias, which
-the server does not hold, raises `GnitzMirrorBehindError`. Writes through other
-connections are not this connection's.
+mirrored view goes to the server, and a read of an alias raises
+`GnitzMirrorBehindError`. Writes through other connections are not this
+connection's.
 
 ## Transactions
 
