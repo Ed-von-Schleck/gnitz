@@ -69,7 +69,7 @@ There are no column defaults and no `CHECK` constraints.
 | Option | Effect |
 |---|---|
 | `stream = true` | The table is a [stream](../concepts/relations.md#streams): it keeps no rows. |
-| `replicated = true` | Every [worker](../concepts/keys.md#every-table-has-a-primary-key) holds a full copy, so a join against it needs no rows moved between workers, while every write to it is made on every worker. For small tables that many views join against. |
+| `replicated = true` | Every [worker](../ops/deployment.md#workers) holds a full copy, so a join against it needs no rows moved between workers, while every write to it is made on every worker. For small tables that many views join against. |
 | `compress = true` | Text and byte values are compressed on disk, where that saves space. |
 
 ```sql

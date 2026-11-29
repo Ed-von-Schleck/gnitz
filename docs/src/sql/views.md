@@ -101,7 +101,7 @@ above: that view keeps only the top rows of each partition and needs no such
 pass.
 An aggregate over a window with no `ORDER BY` needs its `PARTITION BY` columns
 to be `NOT NULL`. `ROW_NUMBER` breaks ties by its input's unique
-[row key](../concepts/keys.md#identity-is-the-whole-row), so its input needs
+[row key](../concepts/keys.md#rows-that-repeat), so its input needs
 one, as a table, a grouping or a `DISTINCT` has: it is refused over a stream,
 a join or a `UNION ALL`, and over a view that passes their rows through
 ungrouped. A window takes no frame clause (`ROWS BETWEEN …`).
@@ -139,9 +139,11 @@ Sizes are written `'512 KB'`, `'32 MB'`, `'1 GB'`; a kilobyte is 1024 bytes.
 A view with `delta` keeps its recent changes so a client can follow them
 instead of re-reading the view: each change arrives as rows with weights,
 positive for copies of a row added and negative for copies removed — `+1` and
-`-1` where the view holds each row once. The shell's
-[`\watch`](../clients/shell.md#watching-a-view) prints them, and the Python
-client [reads them](../clients/python.md#following-a-view).
+`-1` where the view holds each row once. The rows of one change come in no
+fixed order, so a copy built from a feed has to sum the weights of each row
+(see [Rows that repeat](../concepts/keys.md#rows-that-repeat)). The shell's
+[`\watch`](../clients/shell.md#watching-a-view) prints the changes, and the
+Python client [reads them](../clients/python.md#following-a-view).
 
 ```sql
 CREATE VIEW order_feed WITH (delta = '32 MB') AS SELECT id, customer, amount FROM orders;
