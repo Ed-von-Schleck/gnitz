@@ -87,10 +87,11 @@ schema, key)` one row by its key.
 
 ## Following a view
 
-A view with a [delta feed](../sql/views.md#delta-feeds) can be read as its
-changes. `delta_read` without a cursor returns the whole view and a cursor;
-given that cursor, it returns the changes since, each row with its `_weight`,
-negative for a removed copy, and the next cursor:
+A view with a [delta feed](../concepts/feeds.md) can be read as its
+changes. `delta_read` without a cursor returns the whole view and a
+[cursor](../concepts/feeds.md#cursors); given that cursor, it returns the
+changes since, each row with its `_weight`, negative for a removed copy, and
+the next cursor:
 
 ```python
 conn.execute_sql("CREATE VIEW order_feed WITH (delta = '32 MB') AS SELECT id, amount FROM orders")
@@ -100,13 +101,12 @@ rows, cursor = conn.delta_read(view_id, schema)
 changes, cursor = conn.delta_read(view_id, schema, cursor)
 ```
 
-A cursor the feed no longer covers raises `GnitzDeltaExpiredError`: discard
-what was built from the view and read it whole again. `subscribe` reads as
-`delta_read` does and keeps the connection subscribed, so that `sync(wait=…)`
-returns the changes of every subscription at once, waiting up to `wait`
-seconds for some. `subscription(sql)` plans a `SELECT` over the view that keeps
-only some of its rows and columns, as the shell's `\watch SELECT` does, and
-returns the view's id, a schema and a `spec` to pass to either call.
+A cursor the feed no longer covers raises `GnitzDeltaExpiredError`.
+`subscribe` reads as `delta_read` does and keeps the connection subscribed, so
+that `sync(wait=…)` returns the changes of every subscription at once, waiting
+up to `wait` seconds for some. `subscription(sql)` plans a
+[subscription](../concepts/feeds.md#subscriptions) and returns the view's id,
+a schema and a `spec` to pass to either call.
 
 A [mirror](mirrors.md) keeps a copy of a delta-fed view on local disk and
 answers reads of it in this process, without asking the server:
@@ -146,7 +146,7 @@ call at a time, and a call from another thread while one runs raises
 | — `GnitzConflictError` | Nothing was written; run it again. |
 | — `GnitzSalFullError` | The server's log had no room for the request; run it again. |
 | — `GnitzMirrorBehindError` | A [mirror](mirrors.md#reading-your-own-writes) alias's copy is not up to date for the read yet; `sync()` and read it again. |
-| — `GnitzDeltaExpiredError` | A [delta feed](../sql/views.md#delta-feeds) no longer holds the changes since this cursor; discard what was built from it and read the view whole again. |
+| — `GnitzDeltaExpiredError` | A [delta feed](../concepts/feeds.md#cursors) no longer holds the changes since this cursor; discard what was built from it and read the view whole again. |
 | `GnitzConnectionError` | The connection is unusable: it failed, was lost, or was closed. |
 | `GnitzMirrorPoisonedError` | A [mirror](mirrors.md#stopping) may be torn; recovery is `close_mirror()` and nothing else. |
 

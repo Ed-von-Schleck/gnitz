@@ -4,7 +4,8 @@ A server is one process tree on one host: a *master* process, which accepts
 clients and coordinates, and a number of *worker* processes, each holding a
 share of every table's rows and maintaining the views over that share. It
 keeps its data in a data directory and listens on a Unix socket, and
-optionally on a TLS address.
+optionally on a TLS address. There is no replication or failover: a server
+is the only copy of its data, apart from [backups](backup.md).
 
 ```sh
 gnitz-server --workers=auto /var/lib/gnitz /run/gnitz/gnitz.sock
@@ -49,6 +50,12 @@ Give the service manager a stop timeout longer than the largest checkpoint you
 expect — two minutes is a reasonable start. A `SIGKILL` or a crash loses no
 acknowledged write to a table; the next boot replays the log since the last
 checkpoint.
+
+## Logs
+
+The master process logs to stderr, and each worker to `worker_<N>.log` in the
+data directory, at the [`--log-level`](configuration.md#options). There is no
+metrics endpoint.
 
 ## systemd
 

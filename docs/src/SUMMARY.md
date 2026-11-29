@@ -8,6 +8,8 @@
 
 - [Tables, views and streams](concepts/relations.md)
 - [Keys and identity](concepts/keys.md)
+- [Following a view](concepts/feeds.md)
+- [What a view costs](concepts/cost.md)
 
 # SQL reference
 
@@ -17,7 +19,8 @@
 - [Writing data](sql/writes.md)
 - [Reading data](sql/reads.md)
 - [Functions and operators](sql/functions.md)
-- [Limitations](sql/limitations.md)
+- [The catalog](sql/catalog.md)
+- [Limitations and differences from PostgreSQL](sql/limitations.md)
 
 # Running gnitz
 

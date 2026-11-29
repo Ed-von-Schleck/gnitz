@@ -41,7 +41,7 @@ Statements end with `;`. Tab completes keywords, names and meta-commands.
 | `\d [NAME]` | List relations, or describe `NAME`; `\d+ NAME` also shows a view's definition and the columns `\d` leaves out: a view's hidden key columns, which identify its rows but are not returned, and a table's dropped columns. |
 | `\dt`, `\dv`, `\ds`, `\di`, `\dS` `[PATTERN]` | List tables, views, streams, indexes or system relations, those matching `PATTERN` if given. |
 | `\dn` | List schemas. |
-| `\watch VIEW`, `\watch SELECT …` | Follow a [delta-fed](../sql/views.md#delta-feeds) view's changes until Ctrl-C; see [below](#watching-a-view). |
+| `\watch VIEW`, `\watch SELECT …` | Follow a [delta-fed](../concepts/feeds.md) view's changes until Ctrl-C; see [below](#watching-a-view). |
 | `\x [on\|off\|auto]` | Expanded output. |
 | `\a` | Toggle aligned and unaligned output. |
 | `\pset [OPTION [VALUE]]` | Show or set output options. |

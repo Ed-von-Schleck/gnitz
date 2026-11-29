@@ -111,11 +111,5 @@ Rows that differ in any column, hidden ones included, are different rows. In
 amount differ in their hidden `id`, so the view holds two rows of weight 1,
 just as PostgreSQL returns two rows.
 
-The same rule shapes a view's [delta feed](../sql/views.md#delta-feeds). An
-`UPDATE` arrives there as two rows under one key: the old row at weight `-1`
-and the new one at `+1`, in either order. After
-`UPDATE orders SET amount = 100 WHERE id = 1` on an order of amount 150, a feed
-of `SELECT id, amount FROM orders` may deliver `(1, 100)` at `+1` before
-`(1, 150)` at `-1`. A client that stores the row for key `1` on `+1` and then
-deletes key `1` on `-1` loses the order; a copy built from a feed has to sum
-the weights of each row.
+The same rule shapes a view's [delta feed](feeds.md#weights),
+where an `UPDATE` arrives as two rows under one key.

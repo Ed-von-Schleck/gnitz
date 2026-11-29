@@ -1,12 +1,34 @@
-# Limitations
+# Limitations and differences from PostgreSQL
 
-What gnitz refuses today, beyond what the other pages say, and what to do
-instead. The planner refuses each of these with an error naming it.
+gnitz follows PostgreSQL's semantics except where this page says otherwise.
+The first section lists what gnitz computes differently. The rest lists what
+it refuses today, beyond what the other pages say, and what to write instead;
+the planner names each refused construct in its error.
 
 ```sql
 CREATE TABLE customers (id BIGINT PRIMARY KEY, name TEXT, region TEXT);
 CREATE TABLE orders (id BIGINT PRIMARY KEY, customer BIGINT, amount BIGINT);
 ```
+
+## Differences from PostgreSQL
+
+Each of these is described on the page it links to.
+
+| | PostgreSQL | gnitz |
+|---|---|---|
+| A plain `SELECT` | Any query | Reads one relation; a join, set operation, subquery or window goes into a view ([Reading data](reads.md)) |
+| An expression with no value in a view, such as a division by zero | An error | `NULL` ([Operators](functions.md#operators)) |
+| `AND`, `OR` with an operand that has no value | An error when that operand is evaluated first | No error when the other operand decides it ([Operators](functions.md#operators)) |
+| A quotient with a `DECIMAL` operand; `AVG` of integers or `DECIMAL`s | `NUMERIC` | `DOUBLE` ([Operators](functions.md#operators), [Aggregates](functions.md#aggregates)) |
+| `UNIQUE` | Checked row by row, so a swap of two values is refused | Checked against the statement's result, so a swap is accepted ([`CREATE TABLE`](tables.md#create-table)) |
+| A `SELECT` inside a transaction | Sees the transaction's own writes | Sees the state before the transaction ([Transactions](writes.md#transactions)) |
+| `VARCHAR(n)`, `CHAR(n)` | Enforce the length | Are `TEXT` ([Data types](types.md#notes)) |
+| `DECIMAL` | Optional precision, enforced | Precision required, at most 18, not enforced ([Data types](types.md#notes)) |
+| An `INSERT` naming a `SERIAL` column | Accepted | Refused ([Data types](types.md#notes)) |
+| Subtracting timestamps | An `INTERVAL` | Microseconds ([Operators](functions.md#operators)) |
+| `EXTRACT(SECOND …)`, `EXTRACT(EPOCH …)` | Fractional | Whole seconds ([Dates and times](functions.md#dates-and-times)) |
+| `UPPER`, `LOWER` | By the locale | ASCII letters only ([Text](functions.md#text)) |
+| Index names | Per schema | Global ([Indexes](tables.md#indexes)) |
 
 ## Subqueries
 
@@ -129,11 +151,3 @@ column "owner" is UUID; 128-bit columns cannot be used in expressions (a plain S
 ## Writes
 
 **`TRUNCATE`** is not supported: `DELETE FROM t`.
-
-## Operations
-
-gnitz is a single server: there is no replication or failover. Access control
-is all-or-nothing: every client that gets in may run any statement (see
-[Security](../ops/security.md)). There is no metrics endpoint; the server's
-master process logs to stderr, and each worker process to a file in the data
-directory (see [Deployment](../ops/deployment.md)).

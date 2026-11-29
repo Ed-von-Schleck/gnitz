@@ -135,9 +135,7 @@ SELECT CAST(2.5 AS INT), CAST(0.1 AS DOUBLE), n * 0.1 FROM t;
 
 `COUNT(*)`, `COUNT(x)`, `COUNT(DISTINCT x)`, `SUM`, `MIN`, `MAX`, `AVG`. A
 `DISTINCT` aggregate works only in a view body. In a view they are maintained
-incrementally: `COUNT` and `SUM` by adding the change,
-`MIN` and `MAX` through an index of each group's values, so deleting the current
-minimum does not rescan the group.
+incrementally; see [What a view costs](../concepts/cost.md#per-construct).
 
 `SUM` of integers or `DECIMAL`s is exact; a total outside its type's range is
 an error, as for any expression ([Operators](#operators)). `AVG` of integers or

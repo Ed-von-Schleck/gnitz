@@ -6,7 +6,7 @@ INSERT INTO orders VALUES (1, 1, 5, 'gift'), (2, 1, 7, NULL), (3, 2, 1, NULL);
 ```
 
 A plain `SELECT` — a query outside a view body — reads **one** table, view or
-[catalog](../concepts/relations.md#the-catalog) relation:
+[catalog](catalog.md) relation:
 
 ```sql
 SELECT * FROM orders WHERE id = 2;

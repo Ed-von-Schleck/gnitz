@@ -14,7 +14,7 @@ DROP SCHEMA analytics CASCADE;
 
 `DROP SCHEMA … CASCADE` drops everything in the schema; it is refused while a
 view in another schema reads anything in it. Without `CASCADE` the schema must
-be empty. `_system` holds the [catalog](../concepts/relations.md#the-catalog)
+be empty. `_system` holds the [catalog](catalog.md)
 and cannot be written.
 
 ## `CREATE TABLE`

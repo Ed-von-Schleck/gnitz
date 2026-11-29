@@ -19,7 +19,7 @@ row carries an integer *weight*, the number of copies of it, and every write is
 a change to those weights — an insert adds `+1`, a delete `-1`, and an update
 both, `-1` for the old row and `+1` for the new. You rarely see the weights
 directly; they show up when you follow a view's changes as a
-[delta feed](sql/views.md#delta-feeds). A delta feed also keeps a
+[delta feed](concepts/feeds.md). A delta feed also keeps a
 [mirror](clients/mirrors.md) current: a copy of a view inside a client's
 process, which answers reads of it without asking the server.
 
@@ -32,6 +32,8 @@ connects to must be of the same release.
 - [Getting started](getting-started.md) installs gnitz and creates a first view.
 - [Tables, views and streams](concepts/relations.md) explains what gnitz keeps
   and what it computes.
-- [Limitations](sql/limitations.md) lists what the SQL planner refuses today,
-  and how to work around it.
+- [What a view costs](concepts/cost.md) explains what each kind of view
+  costs to maintain.
+- [Limitations and differences from PostgreSQL](sql/limitations.md) lists
+  where gnitz departs from PostgreSQL and what its planner refuses today.
 - [Deployment](ops/deployment.md) runs the server as a service or a container.

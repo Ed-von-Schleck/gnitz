@@ -25,13 +25,11 @@ the view's stored rows. Reading a view reads those rows. A write is
 acknowledged before its change reaches the view, and a read of the view first
 applies any change still pending, so it sees every acknowledged write.
 
-A view may read tables, streams and other views. Its cost is paid at write
-time and follows what a write changes: a one-row write to a large table costs
-a filtered or aggregated view about as much as one to a small table, while a
-write to one side of a join costs as much as the rows it matches on the other.
-The price is space: the engine keeps state for each view — its own rows, and
-what a join or an aggregate needs of its inputs — on disk. Some views can
-bound their own rows with [`capacity`](../sql/views.md#capacity).
+A view may read tables, streams, other views and the
+[catalog](../sql/catalog.md). Its cost is paid at write time and follows what
+a write changes: a one-row write to a large table costs a filtered or
+aggregated view about as much as one to a small table. It also costs disk
+space for the view's state; see [What a view costs](cost.md).
 
 ## Plain `SELECT`
 
@@ -96,17 +94,3 @@ A stream differs from a table in three more ways:
   every start of the server each view reading a stream is rebuilt as if the
   stream had never received a row. A view `totals` like the one above starts
   empty again after a restart.
-
-## The catalog
-
-The schema `_system` holds the catalog — the definitions of everything in the
-database — as ordinary relations: `schemas`, `tables`, `views`, `columns`,
-`indices`, `circuits` (each view's compiled form) and `sequences` (the
-counters behind ids and `SERIAL` columns), and the one-row `clock` that
-`NOW()` reads. A `SELECT` reads them like any table, and a view may read any of
-them but `sequences`. `_system` itself is schema 1, so this lists the user's
-tables:
-
-```sql
-SELECT name, stream FROM _system.tables WHERE schema_id > 1;
-```

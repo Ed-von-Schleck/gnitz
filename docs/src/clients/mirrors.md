@@ -2,7 +2,7 @@
 
 A *mirror* is a copy of a view on the client's disk, read inside the
 application's process: a `SELECT` over a mirrored view sends nothing to the
-server. The view's [delta feed](../sql/views.md#delta-feeds) keeps the copy
+server. The view's [delta feed](../concepts/feeds.md) keeps the copy
 current, so updating it costs what changed, not the size of the view. While
 the server is unreachable, the copy keeps answering with the rows it last
 received.
