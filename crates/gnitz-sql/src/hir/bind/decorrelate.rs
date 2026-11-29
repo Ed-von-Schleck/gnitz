@@ -1,6 +1,6 @@
-//! Joins in the subqueries a body reads, where the body's projection is built.
-//! Bind reads each subquery through its columns ([`SubqueryRef::produces`]);
-//! its join produces them.
+//! Joins in the subqueries a body reads: a WHERE's where its filter is built, a
+//! SELECT list's where its projection is built. Bind reads each subquery through
+//! its columns ([`SubqueryRef::produces`]); its join produces them.
 
 use super::super::{ColId, ColIdGen, ExistsKind, HirExpr, JoinType, ProjEntry, RelExpr};
 use super::subquery::{SubqueryKind, SubqueryRef};
@@ -8,31 +8,31 @@ use crate::error::GnitzSqlError;
 use crate::ir::BExpr;
 use std::rc::Rc;
 
-/// `Project(items)` over `source`, with every subquery in `subs` that `source`'s
-/// filter or `items` read joined in below it.
-pub(super) fn decorrelate(
+/// `source` filtered by `preds`, with every subquery in `subs` that `preds` read
+/// joined in: the conjuncts reading none are placed into `source`, the
+/// subqueries joined over that, and the rest filter the joins.
+pub(super) fn join_where(
     ids: &ColIdGen,
     source: Rc<RelExpr>,
-    items: Vec<ProjEntry>,
+    preds: Vec<HirExpr>,
     subs: &[SubqueryRef],
 ) -> Result<Rc<RelExpr>, GnitzSqlError> {
-    if subs.is_empty() {
-        return Ok(RelExpr::project(source, items));
-    }
-    let (preds, input): (&[HirExpr], _) = match source.as_ref() {
-        RelExpr::Filter { input, preds } => (preds, input),
-        _ => (&[], &source),
+    let reads_sub = |p: &HirExpr| {
+        let mut hit = false;
+        p.for_each_ref(&mut |id| hit |= subs.iter().any(|s| s.produces(*id)));
+        hit
     };
+    let (reading, plain): (Vec<_>, Vec<_>) = preds.into_iter().partition(reads_sub);
     let mut joins = Joins {
         ids,
         pending: subs.iter().collect(),
-        cur: Rc::clone(input),
+        cur: RelExpr::filter(ids, source, plain)?,
     };
     let mut kept = Vec::new();
-    for pred in preds {
+    for pred in reading {
         // A bare WHERE conjunct reading an EXISTS/IN is a Semi/Anti join, and
         // leaves the filter.
-        let (mut bare, mut negated) = (pred, false);
+        let (mut bare, mut negated) = (&pred, false);
         while let BExpr::Not(inner) = bare {
             (bare, negated) = (inner, !negated);
         }
@@ -47,26 +47,28 @@ pub(super) fn decorrelate(
             )?;
             continue;
         }
-        kept.push(pred.clone());
+        kept.push(pred);
     }
-    // Every other subquery read: EXISTS/IN as a Mark join, a scalar as INNER when
-    // uncorrelated — its reduce always publishes one row — else LEFT. A kept
-    // conjunct reading one stays a filter, which placement keys when it can.
-    let mut counts = Vec::new();
-    for s in joins.reads(kept.iter().chain(items.iter().map(|it| &it.expr))) {
-        let kind = match s.kind {
-            SubqueryKind::Exists { .. } => JoinType::Exists(ExistsKind::Mark(s.id)),
-            SubqueryKind::Scalar { .. } if s.correlation.is_empty() => JoinType::Inner,
-            SubqueryKind::Scalar { count, .. } => {
-                if count {
-                    counts.push(s.id);
-                }
-                JoinType::Left
-            }
-        };
-        joins.join(s, kind)?;
-    }
+    // A kept conjunct reading one stays a filter, which placement keys when it can.
+    let counts = joins.join_reads(kept.iter())?;
     let kept = kept.into_iter().map(|e| zero_absent_counts(e, &counts)).collect();
+    RelExpr::filter(ids, joins.cur, kept)
+}
+
+/// `Project(items)` over `source`, with every subquery in `subs` that `items`
+/// read joined in below it.
+pub(super) fn project(
+    ids: &ColIdGen,
+    source: Rc<RelExpr>,
+    items: Vec<ProjEntry>,
+    subs: &[SubqueryRef],
+) -> Result<Rc<RelExpr>, GnitzSqlError> {
+    let mut joins = Joins {
+        ids,
+        pending: subs.iter().collect(),
+        cur: source,
+    };
+    let counts = joins.join_reads(items.iter().map(|it| &it.expr))?;
     let items = items
         .into_iter()
         .map(|it| ProjEntry {
@@ -74,7 +76,7 @@ pub(super) fn decorrelate(
             out: it.out,
         })
         .collect();
-    Ok(RelExpr::project(RelExpr::filter(ids, joins.cur, kept)?, items))
+    Ok(RelExpr::project(joins.cur, items))
 }
 
 /// The relation the subqueries are joined onto, and those not joined yet.
@@ -121,8 +123,10 @@ impl<'s> Joins<'s> {
         Ok(())
     }
 
-    /// The pending subqueries `exprs` read, in the order they read them.
-    fn reads<'e>(&self, exprs: impl Iterator<Item = &'e HirExpr>) -> Vec<&'s SubqueryRef> {
+    /// Join in every pending subquery `exprs` read, in the order they read them:
+    /// EXISTS/IN as a Mark join, a scalar as INNER when uncorrelated — its reduce
+    /// always publishes one row — else LEFT. Returns the COUNTs joined as LEFT.
+    fn join_reads<'e>(&mut self, exprs: impl Iterator<Item = &'e HirExpr>) -> Result<Vec<ColId>, GnitzSqlError> {
         let mut read: Vec<&'s SubqueryRef> = Vec::new();
         for e in exprs {
             e.for_each_ref(&mut |id| {
@@ -131,7 +135,21 @@ impl<'s> Joins<'s> {
                 }
             });
         }
-        read
+        let mut counts = Vec::new();
+        for s in read {
+            let kind = match s.kind {
+                SubqueryKind::Exists { .. } => JoinType::Exists(ExistsKind::Mark(s.id)),
+                SubqueryKind::Scalar { .. } if s.correlation.is_empty() => JoinType::Inner,
+                SubqueryKind::Scalar { count, .. } => {
+                    if count {
+                        counts.push(s.id);
+                    }
+                    JoinType::Left
+                }
+            };
+            self.join(s, kind)?;
+        }
+        Ok(counts)
     }
 }
 

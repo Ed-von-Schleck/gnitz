@@ -304,6 +304,13 @@ fn subquery_rules() {
         // DISTINCT dedups the projection the subqueries are joined below.
         "SELECT DISTINCT k FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.k = a.k)",
         "SELECT DISTINCT k, (SELECT COUNT(*) FROM b WHERE b.k = a.k) AS c FROM a",
+        // A grouped body's WHERE subqueries are joined in below the reduce.
+        "SELECT k, COUNT(*) FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.k = a.k) GROUP BY k",
+        "SELECT a.id, b.w FROM a JOIN b ON a.k = b.k WHERE EXISTS (SELECT 1 FROM n WHERE n.k = a.k) GROUP BY a.id, b.w",
+        "SELECT k, SUM(v) FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.k = a.k) GROUP BY k",
+        "SELECT COUNT(*) FROM a WHERE a.k IN (SELECT k FROM b)",
+        "SELECT k, COUNT(*) FROM a WHERE a.v > (SELECT SUM(w) FROM b WHERE b.k = a.k) GROUP BY k",
+        "SELECT k, COUNT(*) FROM a WHERE a.v > 0 OR EXISTS (SELECT 1 FROM b WHERE b.k = a.k) GROUP BY k HAVING COUNT(*) > 1",
     ] {
         view(&cat, body);
     }
@@ -352,12 +359,12 @@ fn subquery_rules() {
                 "needs at least one equijoin",
             ),
             (
-                "SELECT k, COUNT(*) FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.k = a.k) GROUP BY k",
-                "GROUP BY/aggregates",
+                "SELECT k, COUNT(*) FROM a GROUP BY k HAVING COUNT(*) > (SELECT COUNT(*) FROM b)",
+                "HAVING: a grouped query takes a subquery only in its WHERE",
             ),
             (
-                "SELECT k, COUNT(*) FROM a GROUP BY k HAVING COUNT(*) > (SELECT COUNT(*) FROM b)",
-                "HAVING: a subquery is not supported together with GROUP BY/aggregates",
+                "SELECT k, (SELECT COUNT(*) FROM b WHERE b.k = a.k) FROM a GROUP BY k",
+                "a grouped query takes a subquery only in its WHERE",
             ),
             (
                 "SELECT * FROM a WHERE EXISTS (SELECT 1 FROM b JOIN a AS z ON b.k = z.k WHERE b.k = a.k)",
@@ -415,10 +422,6 @@ fn subquery_rules() {
             (
                 "SELECT a.id, (SELECT COUNT(*) FROM b JOIN a AS z ON b.k = z.k WHERE b.k = a.k) FROM a",
                 "single FROM table without JOINs",
-            ),
-            (
-                "SELECT a.id, b.w FROM a JOIN b ON a.k = b.k WHERE EXISTS (SELECT 1 FROM n WHERE n.k = a.k) GROUP BY a.id, b.w",
-                "a subquery is not supported together with GROUP BY/aggregates",
             ),
             (
                 "SELECT a.id, (SELECT b.w FROM b WHERE b.k = a.k) FROM a",

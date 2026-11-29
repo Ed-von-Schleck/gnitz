@@ -227,8 +227,9 @@ SCENARIOS = [
         ranges, fixed_rows=30_000),
     Shape(
         "subqueries", "relational",
-        "nine subquery shapes over one parent and one child table: scalar in the projection and in the "
-        "filter, correlated and not, EXISTS alone and under a GROUP BY, IN, ANY, a derived table and a CTE",
+        "ten subquery shapes over one parent and one child table: scalar in the projection and in the "
+        "filter, correlated and not, EXISTS alone, under a GROUP BY and in a grouped WHERE, IN, ANY, "
+        "a derived table and a CTE",
         ("l0", "compacted"),
         ["CREATE TABLE p (id BIGINT NOT NULL PRIMARY KEY, region BIGINT NOT NULL)",
          "CREATE TABLE ch (id BIGINT NOT NULL PRIMARY KEY, pid BIGINT NOT NULL, v BIGINT NOT NULL)",
@@ -239,6 +240,8 @@ SCENARIOS = [
          "CREATE VIEW v_exists AS SELECT p.id AS id, p.region AS region FROM p "
          "WHERE EXISTS (SELECT 1 FROM ch WHERE ch.pid = p.id)",
          "CREATE VIEW v_exists_group AS SELECT region, COUNT(*) AS cnt FROM v_exists GROUP BY region",
+         "CREATE VIEW v_grouped_in AS SELECT pid, SUM(v) AS s, COUNT(*) AS n FROM ch "
+         "WHERE ch.pid IN (SELECT id FROM p WHERE region > 1) GROUP BY pid",
          "CREATE VIEW v_in AS SELECT p.id AS id FROM p WHERE p.id IN (SELECT ch.pid FROM ch)",
          "CREATE VIEW v_any AS SELECT o.id AS id FROM ch o WHERE o.v < ANY (SELECT ci.v FROM ch ci)",
          "CREATE VIEW v_derived AS SELECT d.id AS id, ch.v AS v FROM "

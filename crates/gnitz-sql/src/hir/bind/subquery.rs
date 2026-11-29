@@ -21,7 +21,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 /// A subquery bound where its expression was written: the column it is read
-/// through, and what joins that column in when the body's projection is built.
+/// through, and what joins that column in when the body's filter or projection
+/// is built.
 #[derive(Clone)]
 pub(super) struct SubqueryRef {
     /// The column this subquery is read through: its Mark join's BOOLEAN column,

@@ -35,23 +35,23 @@ Each of these is described on the page it links to.
 **A subquery inside an `EXISTS` or `IN` subquery.** Put the inner one into a
 view of its own and read that.
 
-**A subquery in a query with `GROUP BY` or aggregates.** Put the subquery's
-part into an inner view and aggregate over it:
+**A subquery outside the `WHERE` of a query with `GROUP BY` or aggregates.**
+Aggregate in an inner view and read the subquery over it:
 
 ```sql,refused
-CREATE VIEW regional AS
-    SELECT region, COUNT(*) AS n FROM customers
-    WHERE id IN (SELECT customer FROM orders) GROUP BY region;
+CREATE VIEW busy_regions AS
+    SELECT region, COUNT(*) AS n FROM customers GROUP BY region
+    HAVING COUNT(*) > (SELECT COUNT(*) FROM orders);
 ```
 
 ```text
-WHERE: a subquery is not supported together with GROUP BY/aggregates; put the subquery in an inner view
+HAVING: a grouped query takes a subquery only in its WHERE; aggregate in an inner view and read the subquery over it
 ```
 
 ```sql
-CREATE VIEW buying_customers AS
-    SELECT id, region FROM customers WHERE id IN (SELECT customer FROM orders);
-CREATE VIEW regional AS SELECT region, COUNT(*) AS n FROM buying_customers GROUP BY region;
+CREATE VIEW region_sizes AS SELECT region, COUNT(*) AS n FROM customers GROUP BY region;
+CREATE VIEW busy_regions AS
+    SELECT region, n FROM region_sizes WHERE n > (SELECT COUNT(*) FROM orders);
 ```
 
 **A scalar subquery other than one aggregate.** `(SELECT SUM(…) FROM … WHERE

@@ -7,8 +7,8 @@
 //! (`resolve_table_factor`).
 //!
 //! The body's shape-specific parts are this module's children: `join` folds the
-//! FROM clause's join steps, `subquery` binds the subqueries a linear body reads
-//! and `decorrelate` joins them in where the projection is built, `group` binds
+//! FROM clause's join steps, `subquery` binds the subqueries a body reads and
+//! `decorrelate` joins them in where its filter or projection is built, `group` binds
 //! the GROUP BY / aggregate / HAVING suffix, `window` binds the SELECT list and
 //! desugars its window calls, and
 //! `wildcard` expands `SELECT *`.
@@ -494,16 +494,17 @@ pub(super) fn bind_select(
     }
 
     // Whether a subquery may stand in this body is settled by what the body is:
-    // only a view's body that is not grouped binds one.
+    // only a view's body binds one, and a grouped body only in its WHERE. The
+    // WHERE's are joined in where its filter is built, the SELECT list's where
+    // the projection is.
     let subs = RefCell::new(Vec::new());
-    let sub = match surface {
-        Surface::Adhoc => SubPolicy::Reject(adhoc_subquery),
-        Surface::View(_) if grouped => SubPolicy::Reject(|_| {
-            GnitzSqlError::rejected(
-                "a subquery is not supported together with GROUP BY/aggregates; put the subquery in an inner view",
-            )
-        }),
-        Surface::View(_) => SubPolicy::Bind { cx, subs: &subs },
+    let (where_sub, list_sub) = match surface {
+        Surface::Adhoc => (SubPolicy::Reject(adhoc_subquery), SubPolicy::Reject(adhoc_subquery)),
+        Surface::View(_) if grouped && !distinct => (
+            SubPolicy::Bind { cx, subs: &subs },
+            SubPolicy::Reject(grouped_list_subquery),
+        ),
+        Surface::View(_) => (SubPolicy::Bind { cx, subs: &subs }, SubPolicy::Bind { cx, subs: &subs }),
     };
 
     // WHERE, then the projection in whichever shape the body carries. DISTINCT
@@ -522,30 +523,36 @@ pub(super) fn bind_select(
             }
             false => None,
         };
-        let leaf = ScopeLeaf { scope: &scope, sub, now: now.as_ref() };
-        let preds = bind_conjuncts(where_expr, &leaf).map_err(|e| e.in_clause("WHERE"))?;
+        let leaf = ScopeLeaf {
+            scope: &scope,
+            sub: where_sub,
+            now: now.as_ref(),
+        };
+        let mut preds = bind_conjuncts(where_expr, &leaf).map_err(|e| e.in_clause("WHERE"))?;
         if let Some(now) = &now {
             let reads_now = |p: &HirExpr| {
                 let mut hit = false;
                 p.for_each_ref(&mut |id| hit |= *id == now.id);
                 hit
             };
-            let reading = preds.iter().filter(|p| reads_now(p)).count();
-            if reading != 1 {
+            let reading: Vec<usize> = (0..preds.len()).filter(|&i| reads_now(&preds[i])).collect();
+            let &[at] = &reading[..] else {
                 return Err(GnitzSqlError::rejected(format!(
-                    "{stmt}: NOW() may be read by one WHERE conjunct of a SELECT, not {reading}; \
-                     a window bounded on both sides is a view over a view"
+                    "{stmt}: NOW() may be read by one WHERE conjunct of a SELECT, not {}; \
+                     a window bounded on both sides is a view over a view",
+                    reading.len()
                 )));
-            }
-        }
-        left = RelExpr::filter(cx.ids, left, preds)?;
-        if now.is_some() {
+            };
+            left = RelExpr::filter(cx.ids, left, vec![preds.swap_remove(at)])?;
             require_keyed_clock(&left, stmt)?;
         }
+        // The WHERE's subqueries leave `subs` here, so the SELECT list's are
+        // what remains for the projection to join in.
+        left = decorrelate::join_where(cx.ids, left, preds, &subs.take())?;
         // A WHERE that narrows an outer join leaves the side it null-filled as declared.
         scope.adopt_nullability(&left.cols());
     }
-    let leaf = ScopeLeaf { scope: &scope, sub, now: None };
+    let leaf = ScopeLeaf { scope: &scope, sub: list_sub, now: None };
     if grouped && !distinct {
         return bind_grouped_suffix(cx, select, left, &leaf, order);
     }
@@ -588,6 +595,14 @@ fn require_keyed_clock(rel: &Rc<RelExpr>, stmt: &str) -> Result<(), GnitzSqlErro
     }
 }
 
+/// A grouped body takes a subquery only in its WHERE.
+fn grouped_list_subquery(_: &Expr) -> GnitzSqlError {
+    GnitzSqlError::rejected(
+        "a grouped query takes a subquery only in its WHERE; \
+         aggregate in an inner view and read the subquery over it",
+    )
+}
+
 /// An ad-hoc read reads one relation, and a subquery derives another.
 fn adhoc_subquery(e: &Expr) -> GnitzSqlError {
     derivation(match e {
@@ -602,7 +617,7 @@ trait ItemLeaf: LeafBinder<ColId> {
     /// The name a copied column is selected under: its visible source column's.
     fn source_name(&self, id: ColId) -> Option<Arc<str>>;
     /// The projection of `items` over `source`. The subquery-binding leaf joins in
-    /// the subqueries its items and `source`'s filter read.
+    /// the subqueries its items read.
     fn project(&self, source: Rc<RelExpr>, items: Vec<ProjEntry>) -> Result<Rc<RelExpr>, GnitzSqlError> {
         Ok(RelExpr::project(source, items))
     }
@@ -752,7 +767,7 @@ impl ItemLeaf for ScopeLeaf<'_> {
     }
     fn project(&self, source: Rc<RelExpr>, items: Vec<ProjEntry>) -> Result<Rc<RelExpr>, GnitzSqlError> {
         match self.sub {
-            SubPolicy::Bind { cx, subs } => decorrelate::decorrelate(cx.ids, source, items, &subs.borrow()),
+            SubPolicy::Bind { cx, subs } => decorrelate::project(cx.ids, source, items, &subs.borrow()),
             SubPolicy::Reject(_) => Ok(RelExpr::project(source, items)),
         }
     }
