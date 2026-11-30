@@ -166,7 +166,8 @@ group of their own. A group that reaches a statement a transaction refuses —
 an `INSERT` into a stream, or a `SELECT` refused as shown above — runs again
 from its start one statement at a time, each written as it runs, and so does a
 group holding any other statement; PostgreSQL makes every such group one
-transaction.
+transaction. A group a `ROLLBACK` closes does not run again: it fails with that
+refusal, and nothing in it is written.
 
 An `UPDATE`, `DELETE` or `INSERT ... ON CONFLICT` reads the rows it changes.
 If another client writes one of those rows' keys between the read and the

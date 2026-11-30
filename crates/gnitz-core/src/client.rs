@@ -237,7 +237,7 @@ impl GnitzClient {
     ) -> Pending<'_, u64> {
         let (target, batch) = (target.into(), batch.into());
         if let Some(txn) = &mut self.txn {
-            let buffered = txn.push_blind(target, batch, mode);
+            let buffered = txn.push(target, batch, mode, None);
             return self.wait(Sent::ready(buffered.map(|()| 0)));
         }
         self.ack(Request::Push { target, batch, mode })

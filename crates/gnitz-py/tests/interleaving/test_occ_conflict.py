@@ -198,9 +198,10 @@ def test_a_truncate_conflicts_with_a_commit_to_any_row(ledger, peer, b_sql):
     assert bag(scanned(a, "ledger")) == {}
 
 
-def test_a_truncate_merged_into_an_update_keeps_its_whole_table_read(ledger, peer):
-    """A's UPDATE of one key and its TRUNCATE of the same table are one family
-    of writes; B's insert of another key after both reads still refuses A."""
+def test_a_truncate_after_an_update_keeps_its_whole_table_read(ledger, peer):
+    """A's UPDATE of one key and its TRUNCATE of the same table, each checked
+    from its own read: B's insert of another key after both reads still
+    refuses A."""
     a, b = peer(), peer()
     a.execute_sql("BEGIN")
     a.execute_sql(_BUMP_1.format("ledger"))

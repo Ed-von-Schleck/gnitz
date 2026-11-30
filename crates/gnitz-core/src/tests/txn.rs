@@ -75,61 +75,63 @@ fn overlay_of(
     contents(&read_as_seen(buf, tid, &s, spec, &s, committed).unwrap())
 }
 
+/// The families COMMIT would ship, in order.
+fn families(buf: &TxnBuffer) -> Vec<&PushFamily> {
+    buf.tables.iter().flat_map(|t| &t.runs).collect()
+}
+
 /// [`overlay_of`] every row of an empty committed read.
 fn overlaid(buf: &mut TxnBuffer, tid: u64) -> Vec<(u64, i64, i64)> {
     overlay_of(buf, tid, ReadBound::None, Vec::new(), kv_rows(&[]))
 }
 
-/// One mixed sequence pins the whole buffer: same-mode pushes extend the tid's
-/// current run, keep its oldest basis (a blind batch weakens nothing) and keep a
-/// whole-table read once one batch had one, a mode change opens the next family
-/// in call order, an empty batch opens and marks none, tids are independent, and
-/// every PK indexes to its latest row. "delete k; insert_error k" is the
-/// Update-then-Error pair.
+/// One mixed sequence pins the whole buffer: a push extends its table's last
+/// family where it is under the same target, mode and basis, and opens the next
+/// one otherwise, in call order — another read's write is checked from its own
+/// LSN; an empty batch opens and marks none; tables are independent, each
+/// shipped as its own families; and every PK indexes to its latest row.
+/// "delete k; insert_error k" is the Update-then-Error pair.
 #[test]
-fn pushes_coalesce_per_tid_into_maximal_same_mode_runs() {
+fn pushes_coalesce_per_table_into_runs_of_one_target_mode_and_basis() {
     let mut buf = TxnBuffer::default();
     let read = |lsn, whole_table| Some(ReadBasis { lsn, whole_table });
     for (tid, batch, mode, basis) in [
-        (16, kv_rows(&[(1, 11, 1)]), Update, None),          // family 0, row 0
-        (16, kv_rows(&[]), Update, read(5, true)),           // empty: opens no family, indexes nothing
-        (16, kv_rows(&[(2, 21, 1)]), Update, read(7, true)), // extends family 0, row 1, lowers its basis, reads whole
-        (16, kv_rows(&[(4, 41, 1)]), Update, None),          // extends family 0, row 2, and changes neither
-        (17, kv_rows(&[(1, 12, 1)]), Update, None),          // family 1 — a different tid
-        (17, kv_rows(&[]), Update, read(5, true)),           // empty: lowers and marks nothing
-        (16, kv_rows(&[(3, 31, 1)]), Error, None),           // family 2: the mode changed
-        (16, del(1), Update, read(9, false)),                // family 3: back to Update, in call order
-        (16, kv_rows(&[(1, 13, 1)]), Error, None),           // family 4: the Error re-insert
+        (16, kv_rows(&[(1, 11, 1)]), Update, read(7, false)), // family 0, row 0
+        (16, kv_rows(&[]), Update, read(5, true)),            // empty: opens no family, indexes nothing
+        (16, kv_rows(&[(2, 21, 1)]), Update, read(7, false)), // extends family 0, row 1: the same read
+        (16, kv_rows(&[(4, 41, 1)]), Update, read(8, false)), // family 1: another read
+        (17, kv_rows(&[(1, 12, 1)]), Update, None),           // a different tid
+        (16, kv_rows(&[(3, 31, 1)]), Error, None),            // family 2: the mode changed
+        (16, del(1), Update, None),                           // family 3: back to Update, in call order
+        (16, kv_rows(&[(5, 51, 1)]), Update, None),           // extends family 3
+        (16, kv_rows(&[(1, 13, 1)]), Error, None),            // family 4: the Error re-insert
     ] {
         buf.push(tid, batch, mode, basis).unwrap();
     }
+    buf.push(Target { tid: 16, token: 3 }, kv_rows(&[(6, 61, 1)]), Error, None)
+        .unwrap(); // family 5: another descriptor
 
-    let shape: Vec<_> = buf
-        .families
-        .iter()
-        .map(|f| {
-            (
-                f.target.tid,
-                f.mode,
-                f.basis,
-                f.batch.view().weights().collect::<Vec<_>>(),
-            )
-        })
+    let shape: Vec<_> = families(&buf)
+        .into_iter()
+        .map(|f| (f.target, f.mode, f.basis, f.batch.view().weights().collect::<Vec<_>>()))
         .collect();
+    let t = |tid, token| Target { tid, token };
     assert_eq!(
         shape,
         vec![
-            (16, Update, read(7, true), vec![1, 1, 1]),
-            (17, Update, None, vec![1]),
-            (16, Error, None, vec![1]),
-            (16, Update, read(9, false), vec![-1]),
-            (16, Error, None, vec![1]),
+            (t(16, 0), Update, read(7, false), vec![1, 1]),
+            (t(16, 0), Update, read(8, false), vec![1]),
+            (t(16, 0), Error, None, vec![1]),
+            (t(16, 0), Update, None, vec![-1, 1]),
+            (t(16, 0), Error, None, vec![1]),
+            (t(16, 3), Error, None, vec![1]),
+            (t(17, 0), Update, None, vec![1]),
         ]
     );
 
     assert_eq!(
         overlaid(&mut buf, 16),
-        [(1, 13, 1), (2, 21, 1), (3, 31, 1), (4, 41, 1)],
+        [(1, 13, 1), (2, 21, 1), (3, 31, 1), (4, 41, 1), (5, 51, 1), (6, 61, 1)],
         "the last of pk 1's three ops wins"
     );
     assert_eq!(overlaid(&mut buf, 17), [(1, 12, 1)], "tids are independent");
@@ -147,17 +149,17 @@ fn a_shared_batch_is_buffered_as_it_was_at_each_push() {
     let mut rows = Arc::new(kv_rows(&[(1, 11, 1)]));
     buf.push(7, Arc::clone(&rows), Update, None).unwrap();
     assert!(
-        Arc::ptr_eq(&buf.families[0].batch, &rows),
+        Arc::ptr_eq(&families(&buf)[0].batch, &rows),
         "a new family shares the batch"
     );
     assert_eq!(overlaid(&mut buf, 7), [(1, 11, 1)]);
 
     Arc::make_mut(&mut rows).extend_from(&kv_rows(&[(2, 21, 1)]));
-    assert_eq!(contents(&buf.families[0].batch), [(1, 11, 1)]);
+    assert_eq!(contents(&families(&buf)[0].batch), [(1, 11, 1)]);
 
     buf.push(7, Arc::clone(&rows), Update, None).unwrap();
-    assert_eq!(buf.families.len(), 1);
-    assert_eq!(contents(&buf.families[0].batch), [(1, 11, 1), (1, 11, 1), (2, 21, 1)]);
+    assert_eq!(families(&buf).len(), 1);
+    assert_eq!(contents(&families(&buf)[0].batch), [(1, 11, 1), (1, 11, 1), (2, 21, 1)]);
     assert_eq!(
         contents(&rows),
         [(1, 11, 1), (2, 21, 1)],
@@ -267,7 +269,7 @@ fn a_read_without_a_live_op_asks_the_server_for_all_of_it() {
 /// read waits for the next read.
 #[test]
 fn the_read_index_is_built_on_read() {
-    let indexed = |buf: &TxnBuffer| buf.tids.values().map(|t| t.last_op.len()).sum::<usize>();
+    let indexed = |buf: &TxnBuffer| buf.tables.iter().map(|t| t.last_op.len()).sum::<usize>();
     let mut buf = TxnBuffer::default();
     buf.push(17, kv_rows(&[(9, 90, 1)]), Error, None).unwrap();
     for pk in 1..=4 {
@@ -301,7 +303,7 @@ fn a_tid_refuses_a_second_layout() {
     buf.push(16, kv_rows(&[(1, 10, 1)]), Update, None).unwrap();
 
     assert!(buf.push(16, wide_row(), Error, None).is_err());
-    let shape: Vec<_> = buf.families.iter().map(|f| (f.target.tid, f.batch.len())).collect();
+    let shape: Vec<_> = families(&buf).iter().map(|f| (f.target.tid, f.batch.len())).collect();
     assert_eq!(shape, [(16, 1)], "the refused batch left no trace");
     let spec = ReadSpec::all_rows(ReadBound::None);
     assert!(buf.split_read(16, &wide, spec, &wide).is_err());
@@ -321,7 +323,7 @@ fn an_aborted_buffer_refuses_a_write() {
         refused.to_string().contains("current transaction is aborted"),
         "{refused}"
     );
-    assert_eq!(buf.families.iter().map(|f| f.batch.len()).sum::<usize>(), 1);
+    assert_eq!(families(&buf).iter().map(|f| f.batch.len()).sum::<usize>(), 1);
 }
 
 /// A keys reply carries no payload, so a buffered row joins it as its key alone.
@@ -381,44 +383,60 @@ fn in_order(b: &ZSetBatch) -> Vec<(u64, i64, i64)> {
 }
 
 /// The live rows are the last op on each key the transaction wrote where that op
-/// inserts, at weight 1 and ascending by key; a key set narrows them to its keys.
-/// The written keys are every key with an op, whatever its sign, and a table is
-/// deleted from blind while a blind push retracted some of its rows and some
-/// key's last op retracts; a retraction a read was built from is not blind,
-/// and a rollback forgets a blind one it discards.
+/// inserts, at weight 1 and ascending by key; a key set narrows them to its keys,
+/// and asks the server for the others. The written keys are every key with an
+/// op, whatever its sign, and a table is deleted from blind while some key's
+/// last op is a retraction no read was built from; one a read was built from is
+/// not blind, even a read of the transaction's own rows alone, and a rollback
+/// forgets a blind one it discards.
 #[test]
 fn live_rows_are_each_written_keys_last_insert() {
     let s = kv_schema(TypeCode::I64);
+    let deletes_blind = |buf: &mut TxnBuffer, tid| buf.table_mut(tid).is_some_and(TableWrites::deletes_blind);
     let mut buf = TxnBuffer::default();
     buf.push(7, kv_rows(&[(4, 40, 2), (1, 10, 1), (3, 30, 1)]), Error, None)
         .unwrap();
-    assert!(!buf.deletes_blind(7), "inserts alone delete nothing");
+    assert!(!deletes_blind(&mut buf, 7), "inserts alone delete nothing");
     let basis = Some(ReadBasis { lsn: 1, whole_table: false });
     buf.push(7, del(5), Update, basis).unwrap();
-    assert!(!buf.deletes_blind(7), "a statement's delete");
+    assert!(!deletes_blind(&mut buf, 7), "a statement's delete");
+    buf.push(7, kv_rows(&[(6, 60, -1), (6, 61, 1)]), Update, None).unwrap();
+    assert!(
+        !deletes_blind(&mut buf, 7),
+        "a blind update beside a statement's delete"
+    );
+    let own = Some(ReadBasis { lsn: BLIND, whole_table: false });
+    buf.push(7, kv_rows(&[(6, 61, -1)]), Update, own).unwrap();
+    assert!(!deletes_blind(&mut buf, 7), "a statement's delete of an own row");
+    buf.push(7, kv_rows(&[(6, 61, 1)]), Error, None).unwrap();
     let at = buf.open_savepoint(None).unwrap();
-    buf.push_blind(7, del(3), Update).unwrap();
+    buf.push(7, del(3), Update, None).unwrap();
     buf.push(7, kv_rows(&[(3, 33, 1)]), Error, None).unwrap();
-    assert!(!buf.deletes_blind(7), "a delete then a re-insert leaves the key");
-    buf.push_blind(7, del(2), Update).unwrap();
-    assert!(buf.deletes_blind(7));
-    assert!(!buf.deletes_blind(8), "a table the transaction never wrote");
+    assert!(!deletes_blind(&mut buf, 7), "a delete then a re-insert leaves the key");
+    buf.push(7, del(2), Update, None).unwrap();
+    assert!(deletes_blind(&mut buf, 7));
+    assert!(!deletes_blind(&mut buf, 8), "a table the transaction never wrote");
     buf.rollback_to_savepoint(at).unwrap();
-    assert!(!buf.deletes_blind(7), "the blind delete rolled back");
-    buf.push_blind(7, del(3), Update).unwrap();
+    assert!(!deletes_blind(&mut buf, 7), "the blind delete rolled back");
+    buf.push(7, del(3), Update, None).unwrap();
     buf.push(7, kv_rows(&[(3, 33, 1)]), Error, None).unwrap();
-    buf.push_blind(7, del(2), Update).unwrap();
+    buf.push(7, del(2), Update, None).unwrap();
     buf.release_savepoint(at).unwrap();
 
-    let live = buf.live_rows(7, &s, &ReadBound::None);
-    assert_eq!(in_order(&live), [(1, 10, 1), (3, 33, 1), (4, 40, 1)]);
-    let some = buf.live_rows(7, &s, &ReadBound::PkSet(s.pk_keys([[2], [3], [9]])));
+    let mut split = |bound| buf.split_read(7, &s, ReadSpec::all_rows(bound), &s).unwrap();
+    let (ask, live) = split(ReadBound::None);
+    assert_eq!(in_order(&live), [(1, 10, 1), (3, 33, 1), (4, 40, 1), (6, 61, 1)]);
+    let written = s.pk_keys([[1], [2], [3], [4], [5], [6]]);
+    assert_eq!(ask.unwrap().exclude, Some(written));
+    let (ask, some) = split(ReadBound::PkSet(s.pk_keys([[2], [3], [9]])));
     assert_eq!(in_order(&some), [(3, 33, 1)]);
-    assert!(buf.live_rows(8, &s, &ReadBound::None).is_empty());
+    let ask = ask.unwrap();
+    assert_eq!((ask.bound, ask.exclude), (ReadBound::PkSet(s.pk_keys([[9]])), None));
+    let (ask, none) = split(ReadBound::PkSet(s.pk_keys([[2], [5]])));
+    assert!(ask.is_none() && none.is_empty(), "every key the bound names is written");
 
-    let stride = s.layout().pk_stride();
-    assert_eq!(buf.written_keys(7, stride), Some(s.pk_keys([[1], [2], [3], [4], [5]])));
-    assert_eq!(buf.written_keys(8, stride), None);
+    let (ask, _) = buf.split_read(8, &s, ReadSpec::all_rows(ReadBound::None), &s).unwrap();
+    assert_eq!(ask.unwrap().exclude, None);
 }
 
 /// The transaction's own partial goes through the read's range, predicate and
@@ -429,7 +447,7 @@ fn the_own_partial_keeps_what_the_read_keeps() {
     let s = kv_schema(TypeCode::I64);
     // `v > 15`, over the source schema's column indices.
     let over_15 = gnitz_zset_testkit::cmp_all(&[(gnitz_expr::CmpOp::Gt, 1, 15)]).to_blob_bytes();
-    let live = || kv_rows(&[(1, 10, 1), (2, 20, 1), (5, 50, 1), (6, 60, 1)]);
+    let live = || kv_rows(&[(1, 10, 1), (2, 20, 1), (5, 50, 1), (6, 60, 1)]).into_batch();
     let range = ReadBound::Range(KeyRange::new(PkColList::from_slice(&[0]), &[], 2, 5));
     for (what, bound, predicate, want) in [
         (
@@ -530,57 +548,54 @@ fn a_read_is_refused_where_the_transactions_writes_cannot_reach_it() {
 
 /// `(tid, token, mode, basis, rows)` of each family, in creation order.
 fn shape(buf: &TxnBuffer) -> Vec<(u64, u64, WireConflictMode, Option<ReadBasis>, usize)> {
-    (buf.families.iter())
+    (families(buf).into_iter())
         .map(|f| (f.target.tid, f.target.token, f.mode, f.basis, f.batch.len()))
         .collect()
 }
 
-/// A rollback returns every table to its savepoint: the writes since opened
-/// families of their own, which are dropped, leaving each family the savepoint
-/// holds as it was, and a table first written since is gone. A write after
-/// the rollback opens a family of its own again while the savepoint is open.
+/// A rollback returns every table to its savepoint: a family the savepoint
+/// holds keeps the rows it held, the families opened since are dropped, and a
+/// table first written since is gone. A write after the rollback extends a
+/// kept family again.
 #[test]
 fn a_rollback_returns_every_table_to_its_savepoint() {
     let mut buf = TxnBuffer::default();
-    buf.push(
-        Target { tid: 16, token: 0 },
-        kv_rows(&[(1, 10, 1)]),
-        Update,
-        Some(ReadBasis { lsn: 9, whole_table: false }),
-    )
-    .unwrap();
+    let read = |lsn, whole_table| Some(ReadBasis { lsn, whole_table });
+    buf.push(16, kv_rows(&[(1, 10, 1)]), Update, read(9, false)).unwrap();
     buf.push(17, kv_rows(&[(1, 11, 1)]), Error, None).unwrap();
     let before = shape(&buf);
     let m = buf.open_savepoint(None).unwrap();
 
+    buf.push(16, kv_rows(&[(2, 20, 1)]), Update, read(9, false)).unwrap();
     buf.push(
         Target { tid: 16, token: 4 },
-        kv_rows(&[(2, 20, 1)]),
+        kv_rows(&[(5, 50, 1)]),
         Update,
-        Some(ReadBasis { lsn: 5, whole_table: true }),
+        read(5, true),
     )
     .unwrap();
-    buf.push(17, del(1), Update, Some(ReadBasis { lsn: 3, whole_table: false }))
-        .unwrap();
+    buf.push(17, del(1), Update, read(3, false)).unwrap();
     buf.push(17, kv_rows(&[(1, 12, 1)]), Error, None).unwrap();
     buf.push(18, kv_rows(&[(3, 30, 1)]), Update, None).unwrap();
-    assert_eq!(shape(&buf)[..2], before, "the savepoint's families did not grow");
+    assert_eq!(shape(&buf)[0].4, 2, "a family the savepoint holds grows");
+    assert_eq!(overlaid(&mut buf, 16), [(1, 10, 1), (2, 20, 1), (5, 50, 1)]);
 
     buf.rollback_to_savepoint(m).unwrap();
     assert_eq!(shape(&buf), before);
     assert!(
-        !buf.tids.contains_key(&18),
+        !buf.tables.iter().any(|t| t.tid() == 18),
         "a table first written after the savepoint is gone"
     );
     assert_eq!(overlaid(&mut buf, 16), [(1, 10, 1)]);
     assert_eq!(overlaid(&mut buf, 17), [(1, 11, 1)]);
     assert_eq!(overlaid(&mut buf, 18), []);
 
-    buf.push(16, kv_rows(&[(4, 40, 1)]), Update, None).unwrap();
+    buf.push(16, kv_rows(&[(4, 40, 1)]), Update, read(9, false)).unwrap();
     buf.push(17, del(1), Update, None).unwrap();
     assert_eq!(overlaid(&mut buf, 16), [(1, 10, 1), (4, 40, 1)]);
     assert_eq!(overlaid(&mut buf, 17), []);
-    assert_eq!(shape(&buf).len(), 4, "each write opened a family after the kept ones");
+    let rows: Vec<_> = shape(&buf).iter().map(|f| (f.0, f.4)).collect();
+    assert_eq!(rows, [(16, 2), (17, 1), (17, 1)], "16's write extended its kept family");
 }
 
 /// A read index that folded rows past a savepoint answers no read with them
@@ -625,7 +640,7 @@ fn savepoints_stack_and_the_newest_of_a_name_answers() {
             .map(|s| s.name.clone().unwrap())
             .collect::<Vec<_>>()
     };
-    let rows = |buf: &TxnBuffer| buf.families.iter().map(|f| f.batch.len()).sum::<usize>();
+    let rows = |buf: &TxnBuffer| families(buf).iter().map(|f| f.batch.len()).sum::<usize>();
     let mut buf = TxnBuffer::default();
     let mut ids = Vec::new();
     for (pk, name) in [(1, "a"), (2, "b"), (3, "a"), (4, "c")] {
@@ -671,6 +686,6 @@ fn a_rollback_to_a_savepoint_ends_an_abort() {
         );
     }
     buf.rollback_to_savepoint(s).unwrap();
-    assert!(!buf.aborted && buf.families.is_empty());
+    assert!(!buf.aborted && buf.tables.is_empty());
     buf.push(16, kv_rows(&[(2, 20, 1)]), Update, None).unwrap();
 }

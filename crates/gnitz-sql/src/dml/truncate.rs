@@ -15,10 +15,11 @@ use gnitz_wire::ReadBound;
 use sqlparser::ast::{CascadeOption, Truncate, TruncateIdentityOption};
 use std::sync::Arc;
 
-/// The tables a TRUNCATE names, each once, in the order first named.
+/// The tables a TRUNCATE empties, each once: those it names, in the order
+/// first named, then under CASCADE every table whose foreign key references one
+/// of them, as their descriptors name them.
 pub(crate) struct TruncatePlan {
-    targets: Vec<(RelName, Arc<RelDescriptor>)>,
-    cascade: bool,
+    targets: Vec<Arc<RelDescriptor>>,
 }
 
 pub(crate) fn plan_truncate(t: &Truncate, cat: &dyn Catalog) -> Result<TruncatePlan, GnitzSqlError> {
@@ -53,43 +54,11 @@ pub(crate) fn plan_truncate(t: &Truncate, cat: &dyn Catalog) -> Result<TruncateP
             targets.push((name, rel));
         }
     }
-    Ok(TruncatePlan {
-        targets,
-        cascade: matches!(cascade, Some(CascadeOption::Cascade)),
-    })
-}
-
-/// Run a planned TRUNCATE: one read of every table's keys and one write
-/// retracting them, buffered inside an open transaction. As PostgreSQL's
-/// TRUNCATE locks its tables, a row another client commits to one of them
-/// after the read refuses the write, whatever its key.
-pub(crate) async fn execute_truncate(client: &mut GnitzClient, plan: TruncatePlan) -> Result<SqlResult, GnitzSqlError> {
-    let targets = with_referencing(client, plan).await?;
-    let reads = targets.iter().map(|target| RmwRead {
-        target,
-        bound: ReadBound::None,
-        predicate: Vec::new(),
-        keys: true,
-        whole_table: true,
-    });
-    client
-        .read_modify_write_all(reads, |t, held| {
-            Ok::<_, GnitzSqlError>(ZSetBatch::key_rows(&t.schema, held.view().pk(), -1))
-        })
-        .await?;
-    Ok(SqlResult::Ddl { tag: "TRUNCATE TABLE" })
-}
-
-/// `plan`'s tables, and under CASCADE every table whose foreign key references
-/// one of them, as their descriptors name them; without it, a referencing
-/// table not named is refused. A key created or dropped since a descriptor was
-/// resolved refuses the write `StaleCatalog`, and the statement is planned
-/// again.
-async fn with_referencing(
-    client: &mut GnitzClient,
-    plan: TruncatePlan,
-) -> Result<Vec<Arc<RelDescriptor>>, GnitzSqlError> {
-    let TruncatePlan { mut targets, cascade } = plan;
+    // A referencing table not named is refused without CASCADE. Every
+    // target's token goes with the write, a parent's covering its children's
+    // names: a key created or dropped since refuses it `StaleCatalog`, and the
+    // statement is planned again.
+    let cascade = matches!(cascade, Some(CascadeOption::Cascade));
     let qualified = |name: &RelName| gnitz_wire::qualified_key(name.schema(), name.name());
     let mut at = 0;
     while let Some((parent, desc)) = targets.get(at).cloned() {
@@ -107,11 +76,33 @@ async fn with_referencing(
                     qualified(&parent),
                 )));
             }
-            let child = client.resolve_child(child.child, &name).await?;
-            targets.push((name, child));
+            let rel = cat.probe_relation(&name)?;
+            targets.push((name, rel));
         }
     }
-    Ok(targets.into_iter().map(|(_, desc)| desc).collect())
+    Ok(TruncatePlan {
+        targets: targets.into_iter().map(|(_, desc)| desc).collect(),
+    })
+}
+
+/// Run a planned TRUNCATE: one read of every table's keys and one write
+/// retracting them, buffered inside an open transaction. As PostgreSQL's
+/// TRUNCATE locks its tables, a row another client commits to one of them
+/// after the read refuses the write, whatever its key.
+pub(crate) async fn execute_truncate(client: &mut GnitzClient, plan: TruncatePlan) -> Result<SqlResult, GnitzSqlError> {
+    let reads = plan.targets.iter().map(|target| RmwRead {
+        target,
+        bound: ReadBound::None,
+        predicate: Vec::new(),
+        keys: true,
+        whole_table: true,
+    });
+    client
+        .read_modify_write_all(reads, |t, held| {
+            Ok::<_, GnitzSqlError>(ZSetBatch::key_rows(&t.schema, held.view().pk(), -1))
+        })
+        .await?;
+    Ok(SqlResult::Ddl { tag: "TRUNCATE TABLE" })
 }
 
 #[cfg(test)]

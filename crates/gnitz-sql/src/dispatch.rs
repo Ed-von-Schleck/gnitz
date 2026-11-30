@@ -194,7 +194,7 @@ enum Turn {
     /// Refused while aborted; its failure aborts.
     Statement,
     /// BEGIN, COMMIT and ROLLBACK: run while aborted, BEGIN refusing one
-    /// itself; their failure leaves the transaction as it was.
+    /// itself; their failure does not abort it.
     Control,
     /// ROLLBACK TO SAVEPOINT: run while aborted, which it ends; its failure
     /// aborts.
@@ -241,7 +241,9 @@ async fn in_session<T>(
 /// ([`ClientError::RefusedInTransaction`](gnitz_core::ClientError::RefusedInTransaction))
 /// discards it, nothing in it having been written, and the block runs again
 /// from its start statement by statement, as any other block runs: each
-/// statement written as it runs. The first failure ends the script; a
+/// statement written as it runs — but for a block its ROLLBACK closes, which
+/// fails with that refusal, since so run it would write what it discards. The
+/// first failure ends the script; a
 /// transaction begun in it stays open, aborted by that failure.
 pub(crate) async fn execute_script(
     client: &mut GnitzClient,
@@ -259,7 +261,9 @@ pub(crate) async fn execute_script(
     for block in stmts.split_inclusive(|(stmt, _)| ends_transaction(stmt)) {
         let ran = match !client.txn_active() && implicit_transaction(block) {
             true => match in_implicit_transaction(client, schema_name, block).await {
-                Err(e) if e.refused_in_transaction() => each_statement(client, schema_name, block).await?,
+                Err(e) if e.refused_in_transaction() && !rolls_back(block) => {
+                    each_statement(client, schema_name, block).await?
+                }
                 ran => ran?,
             },
             false => each_statement(client, schema_name, block).await?,
@@ -275,6 +279,11 @@ fn ends_transaction(stmt: &Statement) -> bool {
         stmt,
         Statement::Commit { .. } | Statement::Rollback { savepoint: None, .. }
     )
+}
+
+/// Whether `block` ends in a ROLLBACK of the whole transaction.
+fn rolls_back(block: &[(Statement, StatementText<'_>)]) -> bool {
+    matches!(block.last(), Some((Statement::Rollback { savepoint: None, .. }, _)))
 }
 
 /// Run `block` as one implicit transaction, its closing COMMIT or ROLLBACK, if

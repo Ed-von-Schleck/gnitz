@@ -1236,11 +1236,18 @@ impl<'a> MemBatch<'a> {
     /// An owned copy of these `count` rows and their whole heap, in an arena
     /// sized for them: unconsolidated, under this view's dead-byte bound.
     pub fn to_batch(&self) -> Batch {
+        self.to_batch_with_room(0, 0)
+    }
+
+    /// [`Self::to_batch`] with room for `rows` more rows and `heap` more heap
+    /// bytes. The heap is copied verbatim, so its cell offsets still hold.
+    pub fn to_batch_with_room(&self, rows: usize, heap: usize) -> Batch {
         let schema = self.schema;
         let mut b = Batch::empty_with_schema(schema);
-        let cap = schema.arena_rows(self.count);
+        let cap = schema.arena_rows(self.count + rows);
         b.data = arena_copy(schema, self.data, self.cap, self.count, cap);
-        b.blob = self.blob.to_vec();
+        b.blob = Vec::with_capacity(self.blob.len() + heap);
+        b.blob.extend_from_slice(self.blob);
         b.dead_heap = self.dead_heap;
         b.capacity = cap;
         b.count = self.count;

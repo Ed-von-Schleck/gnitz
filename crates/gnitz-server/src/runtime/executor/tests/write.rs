@@ -117,7 +117,7 @@ fn a_family_conflicts_with_a_later_commit_of_its_keys() {
     let conflicts = |pks: &[u64], lsn, whole_table| {
         let mut family = family_of(pks);
         family.read = Some(ReadBasis { lsn, whole_table });
-        writes.conflicts(&family)
+        writes.conflict(&[family]).is_some()
     };
     assert!(!conflicts(&[1], 100, false), "no commit this boot");
     assert!(!conflicts(&[1], 100, true), "no commit this boot");

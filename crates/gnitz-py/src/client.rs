@@ -682,18 +682,19 @@ fn begin_txn(c: &mut GnitzClient) -> Result<Option<SavepointId>, ClientError> {
 /// How a transaction block ends. A clean exit commits the transaction, or
 /// releases the block's savepoint. An exception discards whatever transaction
 /// is still open, or rolls it back to the savepoint, which it then releases.
+/// Where the block itself ended that savepoint, which no later one shares, the
+/// block's own exception outranks the failure to find it.
 async fn end_txn(c: &mut GnitzClient, savepoint: Option<SavepointId>, clean: bool) -> Result<(), ClientError> {
-    match savepoint {
-        None if clean => {
+    match (savepoint, clean) {
+        (None, true) => {
             c.txn_commit().await?;
         }
-        None if c.txn_active() => c.txn_rollback()?,
-        Some(at) if clean => c.txn_release(at)?,
-        Some(at) if c.txn_active() => {
-            c.txn_rollback_to(at)?;
-            c.txn_release(at)?;
+        (None, false) if c.txn_active() => c.txn_rollback()?,
+        (None, false) => {}
+        (Some(at), true) => c.txn_release(at)?,
+        (Some(at), false) => {
+            let _ = c.txn_rollback_to(at).and_then(|()| c.txn_release(at));
         }
-        _ => {}
     }
     Ok(())
 }

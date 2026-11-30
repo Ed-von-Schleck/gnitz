@@ -16,21 +16,20 @@ use std::sync::Arc;
 
 use crate::ZSetBatch;
 
-/// One family of a write: a `PUSH`'s rows, or a maximal run of same-mode
-/// writes into `target` within a `PUSH_TXN`. Each of its chunks carries the
+/// One family of a write: a `PUSH`'s rows, or a maximal run of a table's
+/// writes under one target, mode and basis within a `PUSH_TXN`. Each of its chunks carries the
 /// item header these name, and its schema's shape record.
 #[derive(Clone)]
 pub(crate) struct PushFamily {
-    /// The relation, under the descriptor token of the first of the family's
-    /// batches built from a descriptor; `0` while none was.
+    /// The relation, under the descriptor token every batch of the family was
+    /// pushed under; `0` for one built from no descriptor.
     pub(crate) target: Target,
     /// May still be shared with the caller that pushed it, so it is never
     /// written in place.
     pub(crate) batch: Arc<ZSetBatch>,
     pub(crate) mode: WireConflictMode,
-    /// The reads this family's writes were built from ([`ReadBasis::merge`]),
-    /// which a `PUSH_TXN`'s OCC check reads; `None` when none was, and on a
-    /// `PUSH`.
+    /// The read every write of this family was built from, which a
+    /// `PUSH_TXN`'s OCC check reads; `None` when none was, and on a `PUSH`.
     pub(crate) basis: Option<ReadBasis>,
 }
 

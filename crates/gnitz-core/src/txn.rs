@@ -4,12 +4,13 @@
 //! [`GnitzClient::txn_rollback`] discards it. Each refuses a call out of turn:
 //! a BEGIN inside a transaction, a COMMIT or ROLLBACK outside one.
 //! [`GnitzClient::txn_abort`] marks the open transaction failed, as a failed
-//! statement does in PostgreSQL: it then refuses every write and a BEGIN until
-//! a COMMIT or ROLLBACK ends it, and is discarded however it ends.
+//! statement does in PostgreSQL: it then refuses every write, savepoint and
+//! BEGIN until a COMMIT or ROLLBACK ends it, discarding it, or a ROLLBACK TO a
+//! savepoint recovers it.
 //!
 //! Savepoints ([`GnitzClient::txn_savepoint`]) mark points of the buffer a
-//! [`GnitzClient::txn_rollback_to`] returns it to, which also ends an abort.
-//! The buffer's constraints are checked by COMMIT alone, savepoint or not.
+//! [`GnitzClient::txn_rollback_to`] returns it to. This module checks no
+//! constraint of the buffer before COMMIT, savepoint or not.
 //!
 //! A DELETE ([`GnitzClient::delete_where`]) inside a transaction applies the
 //! `ON DELETE CASCADE` foreign keys it reaches at once, as PostgreSQL does: the
@@ -23,22 +24,23 @@
 
 use std::borrow::Cow;
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use gnitz_expr::{LogicalProgram, OnEvalError, RowFilter, leading_pk};
-use gnitz_wire::multi_frame::ReadBasis;
+use gnitz_wire::multi_frame::{BLIND, ReadBasis};
 use gnitz_wire::{KeyRange, MAX_RANGE_SPANS, PkColList, SCAN_MULTI_MAX_RELATIONS, Target};
 use gnitz_wire::{PkBuf, PkKeys, ReadBound, ReadSink, ReadSpec, RelClass, WireConflictMode, WireFault, WireStatus};
 use gnitz_zset::algebra::SinkPlan;
-use gnitz_zset::repr::{MemBatch, Pick, gather_rows};
+use gnitz_zset::repr::{Batch, MemBatch, Pick, gather_rows};
 
 use crate::client::GnitzClient;
 use crate::connection::{RelDescriptor, Request, ScanReply};
 use crate::error::{ClientError, conflict};
 use crate::rel_name::RelName;
 use crate::write_frames::PushFamily;
-use crate::{Schema, ZSetBatch};
+use crate::{RowMark, Schema, ZSetBatch};
 
 /// The keys-only read of `schema`: a reply of its PK columns alone, and a rows sink
 /// whose zero-instruction map fills no payload slot.
@@ -115,8 +117,9 @@ impl GnitzClient {
         self.txn.as_mut().ok_or_else(no_transaction)?.release_savepoint(at)
     }
 
-    /// Open a transaction; errors if one is already open. Each family it buffers
-    /// carries the basis of the read it was built from, which COMMIT checks.
+    /// Open a transaction; errors if one is already open, and refuses an
+    /// aborted one. Each family it buffers carries the basis of the read it was
+    /// built from, which COMMIT checks.
     pub fn txn_begin(&mut self) -> Result<(), ClientError> {
         self.txn_refuse_aborted()?;
         if self.txn.is_some() {
@@ -152,13 +155,14 @@ impl GnitzClient {
                 "the transaction was aborted by a failed statement; it is rolled back",
             ));
         }
-        if buf.families.is_empty() {
+        let written: Vec<u64> = buf.tables.iter().map(TableWrites::tid).collect();
+        let families = buf.into_families();
+        if families.is_empty() {
             return Ok(0);
         }
-        let buf = buf.unsealed();
-        self.ack(Request::PushTxn(&buf.families)).await.map_err(|e| match e {
+        self.ack(Request::PushTxn(&families)).await.map_err(|e| match e {
             ClientError::Refused(WireFault { status: WireStatus::StaleCatalog, text }) => {
-                self.kept.retain(|_, rel| !buf.tids.contains_key(&rel.tid));
+                self.kept.retain(|_, rel| !written.contains(&rel.tid));
                 conflict(text)
             }
             e => e,
@@ -176,8 +180,8 @@ impl GnitzClient {
             .await
     }
 
-    /// Read every table of `reads` as the open transaction sees it, in one
-    /// request, and write what `build` returns for each table's rows, on the
+    /// Read every table of `reads` as the open transaction sees it, in as few
+    /// requests as a multi-read carries, and write what `build` returns for each table's rows, on the
     /// condition that no key a table's write carries was written after its
     /// read — no row of the table at all, for a read marked `whole_table`.
     /// Each table is named once, and `build` returns a batch in its table's
@@ -229,18 +233,26 @@ impl GnitzClient {
         let scans: Vec<(Target, &ReadSpec, &Arc<Schema>)> = (planned.iter())
             .filter_map(|p| Some((Target::from(p.target), p.ask.as_ref()?, p.own.schema())))
             .collect();
-        let mut replies = self.scan_many(&scans).await?.into_iter();
+        // Each table's write is checked against its own read alone, so the
+        // reads need not share one multi-read.
+        let mut replies = Vec::with_capacity(scans.len());
+        for scans in scans.chunks(SCAN_MULTI_MAX_RELATIONS) {
+            replies.extend(self.scan_many(scans).await?);
+        }
+        let mut replies = replies.into_iter();
         let mut built = Vec::with_capacity(planned.len());
         for Planned { target, ask, own, whole_table } in planned {
-            let (held, basis) = match ask {
-                None => (own, None),
+            // A read of the transaction's own rows alone depends on no commit,
+            // and is no blind write's: [`TableWrites::deletes_blind`].
+            let (held, lsn) = match ask {
+                None => (own, BLIND),
                 Some(_) => {
                     let ScanReply { mut batch, lsn } = replies.next().expect("a reply per read asked");
                     batch.extend_from_owned(own);
-                    let lsn = lsn.expect("a server read carries its watermark");
-                    (batch, Some(ReadBasis { lsn, whole_table }))
+                    (batch, lsn.expect("a server read carries its watermark"))
                 }
             };
+            let basis = Some(ReadBasis { lsn, whole_table });
             let batch = build(target, held)?;
             debug_assert!(
                 (batch.schema().layout()).same_region_types(target.schema.layout()),
@@ -256,8 +268,8 @@ impl GnitzClient {
             txn.push(target, batch, WireConflictMode::Update, basis)?;
         }
         // Autocommit: the statement is a transaction of its own.
-        if self.txn.is_none() && !own.families.is_empty() {
-            self.ack(Request::PushTxn(&own.families)).await?;
+        if self.txn.is_none() && !own.tables.is_empty() {
+            self.ack(Request::PushTxn(&own.into_families())).await?;
         }
         Ok(count)
     }
@@ -298,7 +310,9 @@ impl GnitzClient {
             return Ok(ScanReply { batch, lsn: None });
         };
         let mut keys = lock(&batch).as_ref().unwrap_or(&batch).pk_keys();
-        (self.txn.as_mut().expect("checked above")).retain_unwritten(target.tid, &mut keys);
+        if let Some(t) = self.txn.as_mut().expect("checked above").table_mut(target.tid) {
+            t.retain_unwritten(&mut keys);
+        }
         if !keys.is_empty() {
             let asked = keys.len();
             let whole = ReadSpec::all_rows(ReadBound::PkSet(keys));
@@ -397,9 +411,9 @@ impl GnitzClient {
         let Some(txn) = self.txn.as_mut() else {
             return Ok(());
         };
-        let written: Vec<u64> = txn.tids.keys().copied().collect();
+        let written: Vec<u64> = txn.tables.iter().map(TableWrites::tid).collect();
         let deleting: Vec<u64> = (target.reach.cascaded_from.iter().copied())
-            .filter(|&t| txn.deletes_blind(t))
+            .filter(|&t| txn.table_mut(t).is_some_and(TableWrites::deletes_blind))
             .collect();
         // An alias is named by the view it reads, whose refusal it shares.
         let shown = self.mirror_upstream(target.tid).unwrap_or(target.tid);
@@ -445,7 +459,7 @@ impl GnitzClient {
             target,
             bound,
             predicate,
-            keys: self.txn.is_none() || referenced_by_key(target),
+            keys: !cascading || referenced_by_key(target),
             whole_table: false,
         };
         if !cascading {
@@ -453,45 +467,34 @@ impl GnitzClient {
                 |held: ZSetBatch| Ok::<_, ClientError>(ZSetBatch::key_rows(&target.schema, held.view().pk(), -1));
             return self.read_modify_write(read, retract).await;
         }
-        let mut pending = Cascades::new();
-        let txn = self.txn.as_mut().expect("the transaction is open");
         // A statement that fails part-way leaves no write behind, and one run
         // again after a stale descriptor reads every row afresh.
-        let start = txn.open_savepoint(None)?;
-        let ran = match self
-            .read_modify_write(read, |held| retract(target, held, &mut pending))
-            .await
-        {
-            Ok(count) => self.txn_cascade(pending).await.map(|()| count),
-            Err(e) => Err(e),
-        };
-        let txn = self.txn.as_mut().expect("the transaction is open");
+        let start = self.txn_savepoint(None)?;
+        let ran = self.txn_cascade(read).await;
         if ran.is_err() {
-            txn.rollback_to_savepoint(start)?;
+            self.txn_rollback_to(start)?;
         }
-        txn.release_savepoint(start)?;
+        self.txn_release(start)?;
         ran
     }
 
-    /// [`Self::delete_where`]'s cascade inside a transaction, from the
-    /// referenced values `pending` its target's rows left behind: a round of
-    /// reads per step down the chains, each reading at most one foreign key
-    /// of each table, under a range of those values — which the key's index
-    /// serves.
-    async fn txn_cascade(&mut self, mut pending: Cascades) -> Result<(), ClientError> {
+    /// [`Self::delete_where`] inside a transaction, of a target an `ON DELETE
+    /// CASCADE` key references: `read`'s rows, then a round of reads per step
+    /// down the chains from the referenced values they leave behind, each
+    /// reading at most one foreign key of each table, under a range of those
+    /// values — which the key's index serves.
+    async fn txn_cascade(&mut self, read: RmwRead<'_>) -> Result<usize, ClientError> {
+        let mut pending = Cascades::new();
+        let count = (self.read_modify_write_all([read], |t, held| retract(t, held, &mut pending))).await?;
         loop {
             pending.retain(|_, (_, values)| !values.is_empty());
             if pending.is_empty() {
-                return Ok(());
+                return Ok(count);
             }
             // One read per table a round, as a read-modify-write names each
-            // table once, and as many tables as one multi-read carries; a
-            // range holds at most `MAX_RANGE_SPANS` values.
+            // table once; a range holds at most `MAX_RANGE_SPANS` values.
             let mut round: Vec<(Arc<RelDescriptor>, u32, Vec<u128>)> = Vec::new();
             for (&(child, col), (name, values)) in &mut pending {
-                if round.len() == SCAN_MULTI_MAX_RELATIONS {
-                    break;
-                }
                 if round.iter().any(|(d, ..)| d.tid == child) {
                     continue;
                 }
@@ -511,15 +514,15 @@ impl GnitzClient {
                     whole_table: false,
                 });
             }
-            let done = self
-                .read_modify_write_all(reads, |t, held| retract(t, held, &mut pending))
-                .await;
-            if let Err(e) = done {
-                if e.status() == Some(WireStatus::StaleCatalog) {
-                    self.kept.retain(|_, rel| !round.iter().any(|(d, ..)| d.tid == rel.tid));
-                }
-                return Err(e);
+            let done = (self.read_modify_write_all(reads, |t, held| retract(t, held, &mut pending))).await;
+            // A child is no name a plan resolves again: forgotten, the
+            // statement run again resolves it afresh.
+            if let Err(e) = &done
+                && e.status() == Some(WireStatus::StaleCatalog)
+            {
+                self.kept.retain(|_, rel| !round.iter().any(|(d, ..)| d.tid == rel.tid));
             }
+            done?;
         }
     }
 
@@ -527,7 +530,7 @@ impl GnitzClient {
     /// key ([`gnitz_wire::FkChild`]): the one this client keeps under that
     /// name, or a fresh RESOLVE. A name that resolves to another table is
     /// refused `StaleCatalog`, so the statement is planned again.
-    pub async fn resolve_child(&mut self, child: u64, name: &RelName) -> Result<Arc<RelDescriptor>, ClientError> {
+    async fn resolve_child(&mut self, child: u64, name: &RelName) -> Result<Arc<RelDescriptor>, ClientError> {
         let desc = match self.kept_desc(name) {
             Some(desc) => desc,
             None => self.resolve_relation(name).await?,
@@ -583,7 +586,7 @@ fn retract(target: &RelDescriptor, held: ZSetBatch, pending: &mut Cascades) -> R
 fn own_partial(
     schema: &Arc<Schema>,
     spec: &ReadSpec,
-    live: ZSetBatch,
+    live: Batch,
     reply_schema: &Arc<Schema>,
 ) -> Result<ZSetBatch, ClientError> {
     let layout = schema.layout();
@@ -592,12 +595,9 @@ fn own_partial(
     if sink.output_schema().layout_digest() != reply_schema.layout().layout_digest() {
         return Err(ClientError::from("reply schema does not match the output layout"));
     }
-    if live.is_empty() {
-        return Ok(ZSetBatch::new(reply_schema));
-    }
     let mut filter = RowFilter::for_read(&spec.predicate, spec.bound.range(), layout, OnEvalError::Refuse)
         .map_err(|e| ClientError::from(e.to_string()))?;
-    sink.push(Cow::Owned(live.into_batch()), &mut filter)?;
+    sink.push(Cow::Owned(live), &mut filter)?;
     if let Some(e) = filter.failure().or(sink.failure()) {
         return Err(e.into());
     }
@@ -669,89 +669,178 @@ fn no_transaction() -> ClientError {
 }
 
 /// A transaction's buffered writes, which [`GnitzClient::txn_commit`] ships as one
-/// `PUSH_TXN` frame; dropping it sends nothing. Per tid, the families are the
-/// maximal same-mode runs of the writes in call order, the order the engine
-/// validates and applies them in.
+/// `PUSH_TXN` frame; dropping it sends nothing. Per table, the families are the
+/// maximal runs of its writes, in call order, under one target, mode and basis:
+/// the order the engine validates and applies them in. The engine folds each
+/// table's families apart from the others', so the frame carries a table's
+/// together, the tables in the order of their first write.
 #[derive(Default)]
 pub(crate) struct TxnBuffer {
-    /// Creation order; per tid, maximal same-mode runs of the caller's op
-    /// sequence. Only a tid's last family can still grow (a matching-mode
-    /// append extends it), which is what makes indexing a tid's families in
-    /// creation order the same as indexing in append order.
-    families: Vec<PushFamily>,
-    /// Every tid with a family.
-    tids: HashMap<u64, TidWrites>,
+    /// Every table written, in the order of its first write.
+    tables: Vec<TableWrites>,
     /// Set by [`GnitzClient::txn_abort`]; refuses every later write.
     aborted: bool,
     /// The open savepoints, oldest first.
     savepoints: Vec<Savepoint>,
-    /// The id the next savepoint opened takes.
-    next_savepoint: u64,
-    /// The families a blind push ([`Self::push_blind`]) has retracted rows
-    /// in.
-    blind_deletes: BTreeSet<usize>,
 }
 
-/// A savepoint of a transaction, as [`GnitzClient::txn_savepoint`] opened it:
-/// no two of one transaction share one.
+/// A savepoint, as [`GnitzClient::txn_savepoint`] opened it: no two the process
+/// opens share one, so a savepoint a transaction has ended names none of a
+/// later one's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SavepointId(u64);
 
-/// An open savepoint: the families the buffer held when it was opened. No
-/// write extends one of those while it is open, so a rollback to it is a
-/// truncation.
+/// The id the next savepoint opened takes.
+static NEXT_SAVEPOINT: AtomicU64 = AtomicU64::new(0);
+
+/// An open savepoint: the extent of each table the buffer held when it was
+/// opened, in [`TxnBuffer::tables`] order — a prefix of the tables, since a
+/// table is only ever appended.
 struct Savepoint {
     id: SavepointId,
     name: Option<String>,
-    families: usize,
+    marks: Vec<Mark>,
 }
 
-/// One tid's families and the read index over them.
-#[derive(Default)]
-struct TidWrites {
-    /// Its families' indices in `families`, in creation order.
-    fams: Vec<usize>,
+/// A table's extent: its families, and its last family's.
+#[derive(Clone, Copy)]
+struct Mark {
+    runs: usize,
+    last: RowMark,
+}
+
+/// One table's families and the read index over them.
+struct TableWrites {
+    /// Its families, in call order, at least one. Only the last one grows, and
+    /// only by appended rows, so row indices are stable.
+    runs: Vec<PushFamily>,
     /// Rows already folded into `last_op`: those of every family before
-    /// `fams[at]`, and the first `rows` of `fams[at]`. Only the last family
-    /// grows, so this is a watermark.
+    /// `runs[at]`, and the first `rows` of `runs[at]`.
     at: usize,
     rows: usize,
-    /// PK → `(position in fams, row index)` of the LAST op buffered on that PK,
-    /// in key order. Row indices are stable: `push` only ever extends a family
-    /// batch or pushes a new one. Weight-0 rows are not indexed — they are
-    /// inert, exactly as the engine's fold treats them.
+    /// PK → `(family, row)` of the LAST op buffered on that PK, in key order.
+    /// Weight-0 rows are not indexed — they are inert, exactly as the engine's
+    /// fold treats them.
     last_op: BTreeMap<PkBuf, (usize, usize)>,
+    /// The keys of `last_op` whose op is a retraction no read was built from.
+    blind_deletes: usize,
 }
 
-impl TidWrites {
-    /// The read index, once every row buffered since the last catch-up is
-    /// folded into it. Each row is folded at most once, so the whole index
-    /// costs O(rows buffered) across the transaction however often it is read —
-    /// and nothing at all for a transaction that never reads.
-    fn index(&mut self, families: &[PushFamily]) -> &BTreeMap<PkBuf, (usize, usize)> {
-        let TidWrites { fams, at, rows, last_op } = self;
+impl TableWrites {
+    /// A table's writes, its first family `first`.
+    fn new(first: PushFamily) -> TableWrites {
+        let (at, rows, last_op, blind_deletes) = (0, 0, BTreeMap::new(), 0);
+        TableWrites {
+            runs: vec![first],
+            at,
+            rows,
+            last_op,
+            blind_deletes,
+        }
+    }
+
+    fn tid(&self) -> u64 {
+        self.runs[0].target.tid
+    }
+
+    /// Append `f` to the last family where that is under the same target,
+    /// mode and basis, or open it as the next.
+    fn push(&mut self, f: PushFamily) -> Result<(), ClientError> {
+        self.check_layout(f.batch.schema())?;
+        let last = self.runs.last_mut().expect("a written table holds a family");
+        match (last.target, last.mode, last.basis) == (f.target, f.mode, f.basis) {
+            // Copies the batch first while its pusher still shares it, so a
+            // shared batch is never written; row indices are kept either way.
+            true => Arc::make_mut(&mut last.batch).extend_from(&f.batch),
+            false => self.runs.push(f),
+        }
+        Ok(())
+    }
+
+    /// Fold every row buffered since the last catch-up into the read index.
+    /// Each row is folded at most once, so the whole index costs O(rows
+    /// buffered) across the transaction however often it is read — and nothing
+    /// at all for a transaction that never reads.
+    fn index(&mut self) {
+        let TableWrites { runs, at, rows, last_op, blind_deletes } = self;
+        let blind = |&(r, row): &(usize, usize)| {
+            let run: &PushFamily = &runs[r];
+            run.basis.is_none() && run.batch.view().get_weight(row) < 0
+        };
         let from = *at;
-        for (p, &fam) in fams.iter().enumerate().skip(from) {
-            let batch = families[fam].batch.view();
-            let start = if p == from { *rows } else { 0 };
+        for (r, run) in runs.iter().enumerate().skip(from) {
+            let batch = run.batch.view();
+            let start = if r == from { *rows } else { 0 };
             for row in start..batch.len() {
                 if batch.get_weight(row) != 0 {
-                    last_op.insert(PkBuf::from_bytes(batch.get_pk_bytes(row)), (p, row));
+                    let was = last_op.insert(PkBuf::from_bytes(batch.get_pk_bytes(row)), (r, row));
+                    *blind_deletes -= usize::from(was.as_ref().is_some_and(blind));
+                    *blind_deletes += usize::from(blind(&(r, row)));
                 }
             }
-            (*at, *rows) = (p, batch.len());
+            (*at, *rows) = (r, batch.len());
         }
-        last_op
+    }
+
+    /// Its extent now.
+    fn mark(&self) -> Mark {
+        let last = self.runs.last().expect("a written table holds a family");
+        Mark {
+            runs: self.runs.len(),
+            last: last.batch.mark(),
+        }
+    }
+
+    /// Return it to extent `m`, which it has grown from since. A read index
+    /// that folded a row past `m` is rebuilt from scratch by its next read.
+    fn truncate(&mut self, m: Mark) {
+        self.runs.truncate(m.runs);
+        let last = self.runs.last_mut().expect("a written table holds a family");
+        if last.batch.mark() != m.last {
+            let grown = Arc::get_mut(&mut last.batch).expect("appended to since the mark, so held here alone");
+            grown.truncate_to(m.last);
+        }
+        if (self.at, self.rows) > (m.runs - 1, last.batch.len()) {
+            (self.at, self.rows) = (0, 0);
+            self.last_op.clear();
+            self.blind_deletes = 0;
+        }
+    }
+
+    /// `schema` has the layout of the table's first family, which every later
+    /// one shares. Refused `TxnConflict` otherwise, as COMMIT refuses a
+    /// relation altered since the transaction wrote it.
+    fn check_layout(&self, schema: &Schema) -> Result<(), ClientError> {
+        match (self.runs[0].batch.schema().layout()).same_region_types(schema.layout()) {
+            true => Ok(()),
+            false => Err(conflict(format!(
+                "relation {} changed layout during this transaction",
+                self.tid()
+            ))),
+        }
+    }
+
+    /// Keep the keys of `keys` this transaction has not written.
+    fn retain_unwritten(&mut self, keys: &mut PkKeys) {
+        self.index();
+        keys.retain(|k| !self.last_op.contains_key(k));
+    }
+
+    /// Whether the last op of this transaction on some key is a retraction
+    /// no read was built from: a row COMMIT deletes, and so cascades from,
+    /// where no statement has.
+    fn deletes_blind(&mut self) -> bool {
+        self.index();
+        self.blind_deletes > 0
     }
 }
 
 impl TxnBuffer {
-    /// The buffer's one write entry point: append `batch` to `tid`'s current run,
-    /// or open a new family when the mode differs (or `tid` has no family yet).
-    /// Empty batches contribute nothing and open no family.
+    /// The buffer's one write entry point: append `batch` to `tid`'s last
+    /// family where that is under the same target, mode and basis, or open a
+    /// new one. Empty batches contribute nothing and open no family.
     /// `basis`: the read `batch` was built from, `None` for none; a family
-    /// holds the [merge](ReadBasis::merge) of its batches'. A family the newest
-    /// savepoint holds is not extended: the write opens a new one.
+    /// holds the writes of one read, which COMMIT checks them against.
     ///
     /// `Error` mode rejects the whole transaction if any of these rows' PKs
     /// already exist, checked cumulatively in frame order against committed state
@@ -771,102 +860,49 @@ impl TxnBuffer {
     ) -> Result<(), ClientError> {
         self.refuse_aborted()?;
         let (target, batch) = (target.into(), batch.into());
-        let tid = target.tid;
         if batch.is_empty() {
             return Ok(());
         }
-        self.check_layout(tid, batch.schema())?;
-        let sealed = self.savepoints.last().map_or(0, |s| s.families);
-        let last = self.tids.get(&tid).and_then(|t| t.fams.last().copied());
-        match last.filter(|&i| i >= sealed && self.families[i].mode == mode) {
-            Some(i) => {
-                let f = &mut self.families[i];
-                // Copies the batch first while its pusher still shares it, so a
-                // shared batch is never written; row indices are kept either way.
-                Arc::make_mut(&mut f.batch).extend_from(&batch);
-                f.basis = ReadBasis::merge(f.basis, basis);
-                if f.target.token == 0 {
-                    f.target = target;
-                }
-            }
+        let f = PushFamily { target, batch, mode, basis };
+        match self.table_mut(target.tid) {
+            Some(t) => t.push(f),
             None => {
-                self.tids.entry(tid).or_default().fams.push(self.families.len());
-                self.families.push(PushFamily { target, batch, mode, basis });
+                self.tables.push(TableWrites::new(f));
+                Ok(())
             }
         }
-        Ok(())
     }
 
-    /// [`Self::push`] of a batch no read was built from, as
-    /// [`GnitzClient::push`] buffers one: a retraction in it is noted, as
-    /// one whose cascade only COMMIT applies.
-    pub(crate) fn push_blind(
-        &mut self,
-        target: impl Into<Target>,
-        batch: impl Into<Arc<ZSetBatch>>,
-        mode: WireConflictMode,
-    ) -> Result<(), ClientError> {
-        let (target, batch) = (target.into(), batch.into());
-        let (tid, view) = (target.tid, batch.view());
-        let retracts = (0..view.len()).any(|row| view.get_weight(row) < 0);
-        self.push(target, batch, mode, None)?;
-        if retracts {
-            let fam = self.tids[&tid].fams.last();
-            self.blind_deletes
-                .insert(*fam.expect("a retraction opens or extends a family"));
-        }
-        Ok(())
+    /// The families COMMIT ships.
+    fn into_families(self) -> Vec<PushFamily> {
+        self.tables.into_iter().flat_map(|t| t.runs).collect()
     }
 
-    /// The buffer as COMMIT ships it: its families as they would be had no
-    /// savepoint kept a write from extending one.
-    fn unsealed(self) -> TxnBuffer {
-        if self.families.len() == self.tids.len() {
-            return self;
-        }
-        let mut out = TxnBuffer::default();
-        for f in self.families {
-            out.push(f.target, f.batch, f.mode, f.basis)
-                .expect("a buffered family is admissible");
-        }
-        out
-    }
-
-    /// `schema` has the layout of `tid`'s first family, which every later one
-    /// shares. Refused `TxnConflict` otherwise, as COMMIT refuses a relation
-    /// altered since the transaction wrote it.
-    fn check_layout(&self, tid: u64, schema: &Schema) -> Result<(), ClientError> {
-        let Some(t) = self.tids.get(&tid) else {
-            return Ok(());
-        };
-        match self.families[t.fams[0]]
-            .batch
-            .schema()
-            .layout()
-            .same_region_types(schema.layout())
-        {
-            true => Ok(()),
-            false => Err(conflict(format!(
-                "relation {tid} changed layout during this transaction"
-            ))),
-        }
+    /// `tid`'s writes, if it has any.
+    fn table_mut(&mut self, tid: u64) -> Option<&mut TableWrites> {
+        self.tables.iter_mut().find(|t| t.tid() == tid)
     }
 
     /// See [`GnitzClient::txn_savepoint`].
     fn open_savepoint(&mut self, name: Option<&str>) -> Result<SavepointId, ClientError> {
         self.refuse_aborted()?;
-        let id = SavepointId(self.next_savepoint);
-        self.next_savepoint += 1;
-        let (name, families) = (name.map(str::to_owned), self.families.len());
-        self.savepoints.push(Savepoint { id, name, families });
+        let id = SavepointId(NEXT_SAVEPOINT.fetch_add(1, Ordering::Relaxed));
+        let marks = self.tables.iter().map(TableWrites::mark).collect();
+        self.savepoints
+            .push(Savepoint { id, name: name.map(str::to_owned), marks });
         Ok(id)
     }
 
-    /// See [`GnitzClient::txn_rollback_to`].
+    /// See [`GnitzClient::txn_rollback_to`]: every table returns to its
+    /// extent at the savepoint, and a table first written after it is gone.
     fn rollback_to_savepoint(&mut self, id: SavepointId) -> Result<(), ClientError> {
         let at = self.savepoint(id)?;
         self.savepoints.truncate(at + 1);
-        self.rollback(self.savepoints[at].families);
+        let marks = &self.savepoints[at].marks;
+        self.tables.truncate(marks.len());
+        for (t, &m) in self.tables.iter_mut().zip(marks) {
+            t.truncate(m);
+        }
         self.aborted = false;
         Ok(())
     }
@@ -891,24 +927,6 @@ impl TxnBuffer {
         (self.savepoints.iter().position(|s| s.id == id)).ok_or_else(|| ClientError::from("savepoint does not exist"))
     }
 
-    /// Return the buffer to its first `families` families, none of which has
-    /// grown since: those opened after are dropped, and a table first written
-    /// after is gone. A tid's read index that folded a dropped family is
-    /// rebuilt from scratch by its next read.
-    fn rollback(&mut self, families: usize) {
-        self.families.truncate(families);
-        self.blind_deletes.split_off(&families);
-        self.tids.retain(|_, t| {
-            // A tid's families are in creation order, so those kept are a prefix.
-            t.fams.truncate(t.fams.partition_point(|&f| f < families));
-            if t.at >= t.fams.len() {
-                (t.at, t.rows) = (0, 0);
-                t.last_op.clear();
-            }
-            !t.fams.is_empty()
-        });
-    }
-
     fn refuse_aborted(&self) -> Result<(), ClientError> {
         match self.aborted {
             true => Err(ClientError::from(
@@ -918,74 +936,14 @@ impl TxnBuffer {
         }
     }
 
-    /// The keys of `tid` this transaction has written, whatever its last op on
-    /// each: what a server read must leave out, ascending. `None` when it
-    /// wrote none.
-    fn written_keys(&mut self, tid: u64, stride: usize) -> Option<PkKeys> {
-        let index = self.tids.get_mut(&tid)?.index(&self.families);
-        if index.is_empty() {
-            return None;
-        }
-        let bytes: Vec<u8> = index.keys().flat_map(PkBuf::pk_bytes).copied().collect();
-        Some(PkKeys::from_sorted(stride, bytes))
-    }
-
-    /// Keep the keys of `keys` this transaction has not written to `tid`.
-    fn retain_unwritten(&mut self, tid: u64, keys: &mut PkKeys) {
-        if let Some(t) = self.tids.get_mut(&tid) {
-            let index = t.index(&self.families);
-            keys.retain(|k| !index.contains_key(k));
-        }
-    }
-
-    /// Whether the last op of this transaction on some key of `tid` is a
-    /// retraction a blind push buffered: a row COMMIT deletes, and so cascades
-    /// from, where no statement has.
-    fn deletes_blind(&mut self, tid: u64) -> bool {
-        let (families, blind) = (&self.families, &self.blind_deletes);
-        let Some(t) = self.tids.get_mut(&tid) else {
-            return false;
-        };
-        if !t.fams.iter().any(|f| blind.contains(f)) {
-            return false;
-        }
-        t.index(families);
-        let fams = &t.fams;
-        (t.last_op.values())
-            .any(|&(p, row)| blind.contains(&fams[p]) && families[fams[p]].batch.view().get_weight(row) < 0)
-    }
-
-    /// This transaction's live rows of `tid` in `schema`'s layout: the last op
-    /// on each key it wrote where that op inserts, each at weight 1, ascending
-    /// by key — under a `PkSet` bound, those of the bound's keys alone. Neither
-    /// a range bound nor a predicate is applied.
-    fn live_rows(&mut self, tid: u64, schema: &Arc<Schema>, bound: &ReadBound) -> ZSetBatch {
-        let families = &self.families;
-        let Some(t) = self.tids.get_mut(&tid) else {
-            return ZSetBatch::new(schema);
-        };
-        // This tid's families alone: a gather's sources all share its layout.
-        let views: Vec<MemBatch<'_>> = t.fams.iter().map(|&f| families[f].batch.view()).collect();
-        let index = t.index(families);
-        // A key set ascends, as the index does.
-        let ops: Box<dyn Iterator<Item = &(usize, usize)>> = match bound {
-            ReadBound::PkSet(set) => Box::new(set.iter().filter_map(|k| index.get(k))),
-            _ => Box::new(index.values()),
-        };
-        let picks: Vec<Pick> = ops
-            .filter(|&&(fam, row)| views[fam].get_weight(row) > 0)
-            .map(|&(fam, row)| (fam as u32, row as u32, 1))
-            .collect();
-        ZSetBatch::of(schema, gather_rows(&views, schema.layout(), &picks, 0))
-    }
-
     /// A read of `tid` under `spec`, replied in `reply`'s layout, split between
-    /// the server and this transaction: the spec the server is asked, `spec`
-    /// less every key the transaction wrote — a `PkSet` bound narrowed to the
-    /// others, any other bound carrying them as its exclusion; `None` where
-    /// the bound is its keys alone — and the transaction's live rows through
-    /// `spec` ([`own_partial`]), disjoint from the server's by key. Refused
-    /// where `schema` is not the layout `tid`'s writes hold.
+    /// the server and this transaction by one walk of the keys it wrote: the
+    /// spec the server is asked, `spec` less those keys — a `PkSet` bound
+    /// narrowed to the others, any other bound carrying them as its exclusion;
+    /// `None` where the bound is its keys alone — and the transaction's live
+    /// rows among them, the last op on each key where that op inserts, at
+    /// weight 1, through `spec` ([`own_partial`]), disjoint from the server's
+    /// by key. Refused where `schema` is not the layout `tid`'s writes hold.
     fn split_read(
         &mut self,
         tid: u64,
@@ -993,22 +951,48 @@ impl TxnBuffer {
         mut spec: ReadSpec,
         reply: &Arc<Schema>,
     ) -> Result<(Option<ReadSpec>, ZSetBatch), ClientError> {
-        if !self.tids.contains_key(&tid) {
+        let Some(t) = self.table_mut(tid) else {
             return Ok((Some(spec), ZSetBatch::new(reply)));
-        }
-        self.check_layout(tid, schema)?;
-        let live = self.live_rows(tid, schema, &spec.bound);
-        let own = own_partial(schema, &spec, live, reply)?;
+        };
+        t.check_layout(schema)?;
+        t.index();
+        let mut picks: Vec<Pick> = Vec::new();
+        let mut pick = |&(run, row): &(usize, usize)| {
+            if t.runs[run].batch.view().get_weight(row) > 0 {
+                picks.push((run as u32, row as u32, 1));
+            }
+        };
+        // A key set ascends, as the index does, so the picks ascend by key.
         let asked = match &mut spec.bound {
             ReadBound::PkSet(set) => {
-                self.retain_unwritten(tid, set);
+                set.retain(|k| t.last_op.get(k).map(&mut pick).is_none());
                 !set.is_empty()
             }
             _ => {
-                spec.exclude = self.written_keys(tid, schema.layout().pk_stride());
+                let stride = schema.layout().pk_stride();
+                let mut written = Vec::with_capacity(t.last_op.len() * stride);
+                for (key, op) in &t.last_op {
+                    written.extend_from_slice(key.pk_bytes());
+                    pick(op);
+                }
+                spec.exclude = (!written.is_empty()).then(|| PkKeys::from_sorted(stride, written));
                 true
             }
         };
+        if picks.is_empty() {
+            return Ok((asked.then_some(spec), ZSetBatch::new(reply)));
+        }
+        // The gather's sources are the families picked from alone, so a read
+        // costs no more for every family the table holds; they all share its
+        // layout.
+        let mut sources: Vec<u32> = picks.iter().map(|p| p.0).collect();
+        sources.sort_unstable();
+        sources.dedup();
+        let views: Vec<MemBatch<'_>> = (sources.iter()).map(|&r| t.runs[r as usize].batch.view()).collect();
+        for p in &mut picks {
+            p.0 = sources.binary_search(&p.0).expect("a picked family") as u32;
+        }
+        let own = own_partial(schema, &spec, gather_rows(&views, schema.layout(), &picks, 0), reply)?;
         Ok((asked.then_some(spec), own))
     }
 }

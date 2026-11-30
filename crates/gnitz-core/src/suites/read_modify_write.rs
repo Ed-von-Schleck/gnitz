@@ -113,3 +113,28 @@ fn a_write_the_read_saw_is_no_conflict() {
     assert_eq!(f.a.requests_sent() - before, 2, "SCAN_MULTI and PUSH_TXN");
     assert_eq!(row_1(&mut f.a, &target), [(101, 1)]);
 }
+
+/// Two statements of one transaction read `t` at watermarks a commit by `b`
+/// falls between, to the key the second reads and sees: each write is
+/// checked from its own read, so the transaction commits with `b`'s write in
+/// the second statement's.
+#[test]
+fn a_commit_a_later_statement_saw_is_no_conflict() {
+    let mut f = boot();
+    let target = Arc::clone(&f.target);
+    commit(&mut f.a, &target, 2, 0);
+    f.a.txn_begin().unwrap();
+    run_increment(&mut f, false, |_, _| {}).unwrap();
+    commit(&mut f.b, &target, 2, 100);
+    let s = Arc::clone(&target.schema);
+    let read = RmwRead {
+        target: &target,
+        bound: ReadBound::PkSet(s.pk_keys([[2]])),
+        predicate: Vec::new(),
+        keys: false,
+        whole_table: false,
+    };
+    block_on(f.a.read_modify_write(read, Ok::<_, ClientError>)).unwrap();
+    block_on(f.a.txn_commit()).unwrap();
+    assert_eq!(row_1(&mut f.a, &target), [(1, 1)]);
+}

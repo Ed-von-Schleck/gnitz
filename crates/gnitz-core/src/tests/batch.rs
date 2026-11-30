@@ -265,6 +265,18 @@ fn truncate_to_drops_the_rows_and_heap_since_the_mark() {
     assert_eq!(b, want);
 }
 
+/// A batch marked while read in its frame, then extended, which lays it out afresh,
+/// truncates to the rows it had at the mark.
+#[test]
+fn truncate_to_a_mark_taken_in_the_frame_keeps_the_rows_before_it() {
+    let (schema, want) = string_batch();
+    let mut b = decode_wal_blocks(Vec::new(), Some(owned_frame(&encode_wal_block(&want))), &schema).unwrap();
+    let m = b.mark();
+    b.extend_from(&want.gathered(&[2, 0]));
+    b.truncate_to(m);
+    assert_eq!(b, want);
+}
+
 /// A gather naming every row in place is the batch itself.
 #[test]
 fn an_in_place_gather_is_the_batch() {
@@ -670,7 +682,7 @@ fn owned_frame(block: &[u8]) -> FrameBlock<'static> {
 }
 
 /// A lone block of an owned frame is read where it lies, held or terminal: the regions and
-/// the heap are the frame's bytes.
+/// the heap are the frame's bytes, and stay so when it is extended by no rows.
 #[test]
 fn a_lone_owned_block_is_read_in_its_frame() {
     for (schema, batch) in [
@@ -682,7 +694,7 @@ fn a_lone_owned_block_is_read_in_its_frame() {
         for held in [false, true] {
             let frame = owned_frame(&block);
             let at = frame.frame.as_ptr() as usize + FRAME_HEAD + gnitz_wire::wal::WAL_HEADER_SIZE;
-            let got = match held {
+            let mut got = match held {
                 false => decode_wal_blocks(Vec::new(), Some(frame), &schema),
                 true => decode_wal_blocks(vec![frame], None, &schema),
             }
@@ -690,6 +702,12 @@ fn a_lone_owned_block_is_read_in_its_frame() {
             assert_eq!(got, batch);
             assert_eq!(got.view().pk().as_ptr() as usize, at, "the regions are the frame's");
             assert_eq!(got.view().null_breach(), None);
+            got.extend_from_owned(ZSetBatch::new(&schema));
+            assert_eq!(
+                got.view().pk().as_ptr() as usize,
+                at,
+                "extended by nothing, still the frame's"
+            );
         }
     }
 }

@@ -32,10 +32,8 @@ fn cat() -> TestCatalog {
 fn a_truncate_names_each_table_once() {
     let cat = cat();
     let p = plan(&cat, "TRUNCATE TABLE u, t, ONLY u CONTINUE IDENTITY RESTRICT").expect("plans");
-    let tids: Vec<u64> = p.targets.iter().map(|(_, t)| t.tid).collect();
+    let tids: Vec<u64> = p.targets.iter().map(|t| t.tid).collect();
     assert_eq!(tids, [2, 1]);
-    assert!(!p.cascade);
-    assert!(plan(&cat, "TRUNCATE t CASCADE").expect("plans").cascade);
 }
 
 #[test]
@@ -52,4 +50,42 @@ fn a_refused_truncate_names_its_rule() {
     ] {
         assert_rejects(sql, plan(&cat, sql), needle);
     }
+}
+
+/// Under CASCADE the tables whose foreign keys reference a named one are emptied
+/// too, down every chain and each once; without it such a table not named refuses
+/// the TRUNCATE, and naming it admits it.
+#[test]
+fn a_truncate_plans_its_referencing_tables() {
+    use gnitz_wire::{FkAction, FkChild};
+    let idv = || vec![col("id", TypeCode::I64), ncol("v", TypeCode::I64)];
+    let parent = |tid, children: &[(u64, &str)]| {
+        let mut desc = table(tid, idv(), vec![0]);
+        let reach = &mut Arc::get_mut(&mut desc).expect("a fresh descriptor").reach;
+        reach.children = (children.iter())
+            .map(|&(child, name)| FkChild {
+                child,
+                fk_col: 1,
+                parent_col: 0,
+                on_delete: FkAction::Restrict,
+                schema: crate::test_support::SN.to_owned(),
+                name: name.to_owned(),
+            })
+            .collect();
+        desc
+    };
+    let cat = catalog(vec![
+        ("p", parent(1, &[(2, "c"), (3, "d")])),
+        ("c", parent(2, &[(3, "d")])),
+        ("d", parent(3, &[])),
+    ]);
+    let tids = |sql| -> Vec<u64> {
+        (plan(&cat, sql).expect("plans").targets.iter())
+            .map(|t| t.tid)
+            .collect()
+    };
+    assert_eq!(tids("TRUNCATE p CASCADE"), [1, 2, 3]);
+    assert_eq!(tids("TRUNCATE d, c, p"), [3, 2, 1]);
+    let sql = "TRUNCATE p, c";
+    assert_rejects(sql, plan(&cat, sql), "'s.d' references 's.p'");
 }

@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use gnitz_wire::multi_frame::ReadBasis;
 use gnitz_zset::repr::MemBatch;
 use gnitz_zset::schema::probe_key;
-use rustc_hash::FxHashSet;
+use rustc_hash::FxHashMap;
 
 /// The keys a table's [`CommitLog`] holds at most, unless `GNITZ_OCC_LOG_KEYS`
 /// sets another positive count.
@@ -70,22 +70,32 @@ impl CommitLog {
         }
     }
 
-    /// Whether a commit after `read` refuses a write of `rows` built from it:
-    /// one wrote a key of `rows` — or, after a whole-table read, any row at
-    /// all. Where the log cannot tell, `read` being below its horizon, any
-    /// commit after it refuses.
-    pub(super) fn refuses(&self, read: ReadBasis, rows: MemBatch<'_>) -> bool {
+    /// Whether a commit after the read one of `writes` was built from refuses
+    /// it: one wrote a key of its rows — or, after a whole-table read, any row
+    /// at all. Where the log cannot tell, the read being below its horizon, any
+    /// commit after it refuses. One walk of the log back to the oldest read
+    /// checks every write.
+    pub(super) fn refuses<'a>(&self, writes: impl IntoIterator<Item = (ReadBasis, MemBatch<'a>)>) -> bool {
         let newest = self.keys.back().map_or(self.horizon, |&(_, lsn)| lsn);
-        if newest <= read.lsn {
-            return false;
+        // Each key's oldest read among the writes carrying it.
+        let mut read_of: FxHashMap<u64, u64> = FxHashMap::default();
+        let mut oldest = u64::MAX;
+        for (read, rows) in writes {
+            if newest <= read.lsn {
+                continue;
+            }
+            if read.whole_table || read.lsn < self.horizon {
+                return true;
+            }
+            oldest = oldest.min(read.lsn);
+            for row in 0..rows.len() {
+                let at = read_of.entry(probe_key(rows.get_pk_bytes(row))).or_insert(read.lsn);
+                *at = (*at).min(read.lsn);
+            }
         }
-        if read.whole_table || read.lsn < self.horizon {
-            return true;
-        }
-        let family: FxHashSet<u64> = (0..rows.len()).map(|row| probe_key(rows.get_pk_bytes(row))).collect();
         (self.keys.iter().rev())
-            .take_while(|&&(_, lsn)| lsn > read.lsn)
-            .any(|(key, _)| family.contains(key))
+            .take_while(|&&(_, lsn)| lsn > oldest)
+            .any(|&(key, lsn)| read_of.get(&key).is_some_and(|&read| lsn > read))
     }
 }
 

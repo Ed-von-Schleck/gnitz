@@ -102,13 +102,26 @@ impl Writes {
         self.table(tid).log.record(batch, lsn);
     }
 
-    /// Whether a commit after the read `family` was built from refuses it
-    /// ([`CommitLog::refuses`]); never for a blind family. The caller holds
-    /// the table's lock, so its record exists.
-    fn conflicts(&self, family: &TxnFamily) -> bool {
-        family
-            .read
-            .is_some_and(|read| self.tables.borrow()[&family.tid].log.refuses(read, family.rows.view()))
+    /// The first table, in frame order, whose families a commit after the read
+    /// one of them was built from refuses ([`CommitLog::refuses`]), each
+    /// table's checked together; never one of blind families alone. The caller
+    /// holds every family's table lock, so each one's record exists.
+    fn conflict(&self, families: &[TxnFamily]) -> Option<u64> {
+        let tables = self.tables.borrow();
+        let mut checked: Vec<u64> = Vec::new();
+        for f in families.iter().filter(|f| f.read.is_some()) {
+            if checked.contains(&f.tid) {
+                continue;
+            }
+            checked.push(f.tid);
+            let reads = (families.iter())
+                .filter(|g| g.tid == f.tid)
+                .filter_map(|g| Some((g.read?, g.rows.view())));
+            if tables[&f.tid].log.refuses(reads) {
+                return Some(f.tid);
+            }
+        }
+        None
     }
 
     /// Drop relation `id`'s write state and validation caches. The caller
@@ -279,11 +292,11 @@ pub(super) async fn commit_write(
         HeldTables::Shared(guards)
     };
     // OCC: refused when a commit after a family's basis read touched what
-    // the family was built from ([`Writes::conflicts`]). The write guard on
+    // the family was built from ([`Writes::conflict`]). The write guard on
     // its table keeps any other commit to it from landing before this one.
     // Every family's table is in `tids`, so the locking made its record, and
     // the catalog read guard keeps it.
-    if let Some(tid) = families.iter().find(|f| writes.conflicts(f)).map(|f| f.tid) {
+    if let Some(tid) = writes.conflict(&families) {
         return Err(WireFault {
             status: WireStatus::TxnConflict,
             text: format!(

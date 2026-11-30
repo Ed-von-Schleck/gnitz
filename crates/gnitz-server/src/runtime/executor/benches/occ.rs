@@ -49,10 +49,10 @@ fn occ_log_bench() {
                 let basis = lsn - tail.div_ceil(rows);
                 let family = make(1 << 50, rows);
                 let (hit, instr) = counter.measure(|| {
-                    log.refuses(
+                    log.refuses([(
                         ReadBasis { lsn: basis, whole_table: false },
                         black_box(family.as_mem_batch()),
-                    )
+                    )])
                 });
                 assert!(!hit);
                 println!(

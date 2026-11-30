@@ -52,18 +52,6 @@ pub struct ReadBasis {
 }
 
 impl ReadBasis {
-    /// The basis of a family holding writes built from `a` and from `b`: the
-    /// older read, whole where either was.
-    pub fn merge(a: Option<Self>, b: Option<Self>) -> Option<Self> {
-        match (a, b) {
-            (Some(a), Some(b)) => Some(ReadBasis {
-                lsn: a.lsn.min(b.lsn),
-                whole_table: a.whole_table || b.whole_table,
-            }),
-            (a, b) => a.or(b),
-        }
-    }
-
     /// Carry `basis` in a `PUSH_TXN` item's header: `arg0` is its watermark,
     /// or [`BLIND`], and `flags.whole_read` its `whole_table`.
     pub fn stamp(basis: Option<Self>, hdr: &mut ControlHeader) {

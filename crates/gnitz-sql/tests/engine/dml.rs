@@ -705,3 +705,53 @@ fn a_read_through_ctes_matches_the_flat_query() {
         assert_eq!(c, f, "`{cte}`");
     }
 }
+
+/// A TRUNCATE planned from descriptors another client's DDL has made stale —
+/// a referencing table altered, or dropped — is planned again from the
+/// server's, its referencing tables included.
+#[test]
+fn a_truncate_follows_its_referencing_tables_changed_since() {
+    let mut a = Db::boot(1);
+    let mut b = a.peer();
+    a.exec(
+        "CREATE TABLE p (id BIGINT PRIMARY KEY);
+         CREATE TABLE ch (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p(id));
+         INSERT INTO p VALUES (1); INSERT INTO ch VALUES (10, 1)",
+    );
+    b.exec("CREATE TABLE gc (id BIGINT PRIMARY KEY, cid BIGINT REFERENCES ch(id)); INSERT INTO gc VALUES (100, 10)");
+    a.exec("TRUNCATE p CASCADE");
+    assert!(a.scan("gc", &["id"]).is_empty());
+    a.exec("INSERT INTO p VALUES (2)");
+    b.exec("DROP TABLE gc; DROP TABLE ch");
+    a.exec("TRUNCATE p");
+    assert!(a.scan("p", &["id"]).is_empty());
+}
+
+/// A group of statements its ROLLBACK closes, one of them refused inside a
+/// transaction, fails with that refusal and writes nothing: run statement by
+/// statement, it would write what it discards.
+#[test]
+fn a_rolled_back_group_writes_nothing_when_a_read_is_refused() {
+    let mut db = Db::boot(1);
+    db.exec("CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT); CREATE VIEW vt AS SELECT id, v FROM t");
+    let e = db.try_exec("INSERT INTO t VALUES (1, 10); SELECT * FROM vt; ROLLBACK");
+    assert!(e.is_err_and(|e| e.to_string().contains("cannot read view")));
+    assert!(!db.client.txn_active());
+    assert!(db.scan("t", &["id", "v"]).is_empty());
+}
+
+/// A TRUNCATE of more tables than one multi-read carries reads them all.
+#[test]
+fn a_truncate_of_many_tables_empties_each() {
+    let mut db = Db::boot(1);
+    let names: Vec<String> = (0..20).map(|i| format!("t{i}")).collect();
+    for name in &names {
+        db.exec(&format!(
+            "CREATE TABLE {name} (id BIGINT PRIMARY KEY); INSERT INTO {name} VALUES (1)"
+        ));
+    }
+    db.exec(&format!("TRUNCATE {}", names.join(", ")));
+    for name in &names {
+        assert!(db.scan(name, &["id"]).is_empty(), "{name}");
+    }
+}

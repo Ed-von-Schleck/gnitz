@@ -88,8 +88,15 @@ impl ZSetBatch {
 
     /// The rows as a batch of their own, to write: a received block is copied out first.
     fn owned(&mut self) -> &mut Batch {
+        self.owned_with_room(0, 0)
+    }
+
+    /// [`Self::owned`], a batch copied out with room for `rows` more rows and
+    /// `heap` more heap bytes. The copy keeps the heap verbatim, so a heap
+    /// extent marked while the rows were the frame's still holds.
+    fn owned_with_room(&mut self, rows: usize, heap: usize) -> &mut Batch {
         if let Rows::Block { .. } = self.rows {
-            self.rows = Rows::Owned(Box::new(self.view().to_batch()));
+            self.rows = Rows::Owned(Box::new(self.view().to_batch_with_room(rows, heap)));
         }
         match &mut self.rows {
             Rows::Owned(b) => b,
@@ -190,13 +197,11 @@ impl ZSetBatch {
     pub(crate) fn extend_from(&mut self, other: &ZSetBatch) {
         assert!(self.same_layout(other), "extend_from: layout mismatch");
         let from = other.view();
-        if let Rows::Block { .. } = self.rows {
-            // Copied out and grown at once, rather than copied out to its own size first.
-            let joined = Batch::concat(self.layout(), [self.view(), from].into_iter());
-            *self = self.again(joined);
-        } else {
-            self.owned().append_ranges(&from, &[(0, from.len())]);
+        // Nothing to append: a batch read in its frame stays there.
+        if from.is_empty() {
+            return;
         }
+        (self.owned_with_room(from.len(), from.blob().len())).append_ranges(&from, &[(0, from.len())]);
     }
 
     /// `extend_from`, taking `other` whole when `self` is empty.
@@ -274,7 +279,7 @@ impl std::fmt::Debug for ZSetBatch {
 }
 
 /// A [`ZSetBatch`]'s extent at one moment, taken by [`ZSetBatch::mark`].
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct RowMark {
     rows: usize,
     heap: usize,
