@@ -12,11 +12,22 @@ use super::write_path::{ZoneError, ZoneSink};
 const SEQ_ID_NEXT_ID: u64 = 1;
 /// The committed checkpoint generation's counter (monotonic).
 const SEQ_ID_CHECKPOINT_GEN: u64 = 2;
+/// A follower's: the history of the primary it applied from.
+const SEQ_ID_FOLLOWED_HISTORY: u64 = 3;
+/// A follower's: the replication position it applied through.
+const SEQ_ID_FOLLOWED_POSITION: u64 = 4;
+/// Set once a follower was promoted: it took writes of its own.
+const SEQ_ID_PROMOTED: u64 = 5;
 
-// A SERIAL row is keyed by its table's id, so a scalar's key sits below every one.
-const _: () = assert!(
-    SEQ_ID_NEXT_ID < gnitz_wire::FIRST_USER_TABLE_ID && SEQ_ID_CHECKPOINT_GEN < gnitz_wire::FIRST_USER_TABLE_ID
-);
+// A SERIAL row is keyed by its table's id, so a scalar's key sits below every
+// one; the promoted flag's is the largest.
+const _: () = assert!(SEQ_ID_PROMOTED < gnitz_wire::FIRST_USER_TABLE_ID);
+
+/// Whether a follower takes `sequences` row `seq_id`: the next catalog id and
+/// every SERIAL table's. Every other scalar is the server's own.
+pub(super) fn is_replicated_sequence(seq_id: u64) -> bool {
+    seq_id == SEQ_ID_NEXT_ID || seq_id >= gnitz_wire::FIRST_USER_TABLE_ID
+}
 
 /// Operator-state format version: bump when what a trace holds changes in a way
 /// its schema does not show. It is part of every [`generation_stamp`], so no
@@ -110,11 +121,61 @@ impl CatalogEngine {
         value: u64,
         sink: &mut ZoneSink<'_>,
     ) -> Result<(), ZoneError> {
-        let delta = sequence_delta(seq_id, old, value);
+        self.log_sequences(sequence_delta(seq_id, old, Some(value)), sink)
+    }
+
+    /// Lay `delta`, rows of `sequences`, out through `sink`, then apply it;
+    /// nothing for an empty one.
+    fn log_sequences(&mut self, delta: Batch, sink: &mut ZoneSink<'_>) -> Result<(), ZoneError> {
+        if delta.is_empty() {
+            return Ok(());
+        }
         sink(SysFamily::Sequence, &delta).map_err(ZoneError::Refused)?;
         self.registry
             .ingest(SysFamily::Sequence.id(), delta)
             .map_err(ZoneError::Diverged)
+    }
+
+    /// The history and replication position this server applied through as a
+    /// follower, `None` before a bootstrap completed.
+    pub(crate) fn followed(&self) -> Option<(u64, u64)> {
+        Some((
+            self.sequence_value(SEQ_ID_FOLLOWED_HISTORY)?,
+            self.sequence_value(SEQ_ID_FOLLOWED_POSITION)?,
+        ))
+    }
+
+    /// Whether this server was a follower that was promoted.
+    pub(crate) fn promoted(&self) -> bool {
+        self.sequence_value(SEQ_ID_PROMOTED).is_some()
+    }
+
+    /// The `sequences` delta recording that this server applied through
+    /// `position` of `history`; `None` forgets what it followed.
+    pub(crate) fn followed_delta(&self, at: Option<(u64, u64)>) -> Batch {
+        let mut delta = sequence_delta(
+            SEQ_ID_FOLLOWED_HISTORY,
+            self.sequence_value(SEQ_ID_FOLLOWED_HISTORY),
+            at.map(|(history, _)| history),
+        );
+        delta.append_batch(&sequence_delta(
+            SEQ_ID_FOLLOWED_POSITION,
+            self.sequence_value(SEQ_ID_FOLLOWED_POSITION),
+            at.map(|(_, position)| position),
+        ));
+        delta
+    }
+
+    /// Record, through `sink`, that this follower was promoted, and forget what
+    /// it followed.
+    pub(crate) fn log_promoted(&mut self, sink: &mut ZoneSink<'_>) -> Result<(), ZoneError> {
+        let mut delta = self.followed_delta(None);
+        delta.append_batch(&sequence_delta(
+            SEQ_ID_PROMOTED,
+            self.sequence_value(SEQ_ID_PROMOTED),
+            Some(1),
+        ));
+        self.log_sequences(delta, sink)
     }
 
     /// Flush every system table in one barrier.
@@ -141,7 +202,7 @@ impl CatalogEngine {
         let counter = old.unwrap_or(0) + 1;
         self.registry.ingest(
             SysFamily::Sequence.id(),
-            sequence_delta(SEQ_ID_CHECKPOINT_GEN, old, counter),
+            sequence_delta(SEQ_ID_CHECKPOINT_GEN, old, Some(counter)),
         )?;
         self.flush_all_system_tables()
             .map_err(|e| format!("checkpoint generation flush failed: {e}"))?;
@@ -149,10 +210,14 @@ impl CatalogEngine {
     }
 }
 
-/// `sequences` row `seq_id` moved from `old` to `value`.
-fn sequence_delta(seq_id: u64, old: Option<u64>, value: u64) -> Batch {
+/// `sequences` row `seq_id` moved from `old` to `value`, `None` being no row;
+/// empty when they agree.
+fn sequence_delta(seq_id: u64, old: Option<u64>, value: Option<u64>) -> Batch {
     let mut bb = BatchBuilder::new(SysFamily::Sequence.schema());
-    for (next_val, w) in old.map(|v| (v, -1)).into_iter().chain([(value, 1)]) {
+    if old == value {
+        return bb.finish();
+    }
+    for (next_val, w) in old.map(|v| (v, -1)).into_iter().chain(value.map(|v| (v, 1))) {
         SeqTabRow { seq_id, next_val }.write(&mut bb, w);
     }
     bb.finish()

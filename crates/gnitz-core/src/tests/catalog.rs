@@ -58,7 +58,7 @@ impl Rows {
     }
 
     fn decode(&self) -> Catalog {
-        Catalog::decode(&self.0).unwrap()
+        Catalog::decode(self.0.each_ref()).unwrap()
     }
 }
 
@@ -173,7 +173,7 @@ fn an_undecodable_row_fails_the_read() {
         ..Default::default()
     };
     rows.schema(16, "app").table(17, 16, "bad", props);
-    let err = Catalog::decode(&rows.0).unwrap_err().to_string();
+    let err = Catalog::decode(rows.0.each_ref()).unwrap_err().to_string();
     assert!(err.contains("table 'bad'") && err.contains("SERIAL"), "{err}");
 }
 
@@ -185,7 +185,7 @@ fn a_column_gap_fails_the_read() {
     rows.schema(16, "app").table(17, 16, "t", TableProps::default());
     let def = ColumnDef::new("late", TypeCode::I64, false);
     rows.put(&ColTabRow::of(17, 1, &def, None), 1);
-    let err = Catalog::decode(&rows.0).unwrap_err().to_string();
+    let err = Catalog::decode(rows.0.each_ref()).unwrap_err().to_string();
     assert!(
         err.contains("column 1 of 17") && err.contains("expected index 0"),
         "{err}"

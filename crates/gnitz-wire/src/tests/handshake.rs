@@ -207,6 +207,23 @@ fn wire_layout_samples() -> Vec<u8> {
         after: vec![None, Some(PkBuf::from_bytes(&[1, 2]))],
     };
     out.extend(page.encode());
+    let poll = crate::repl::ReplPoll {
+        history: 1,
+        after: 2,
+        wait_ms: 3,
+        budget: 4,
+    };
+    out.extend(poll.encode());
+    let piece = crate::repl::Piece {
+        target: 5,
+        position: 6,
+        group: 7,
+        zone_end: true,
+    };
+    let hdr = piece.header();
+    for w in [hdr.flags.pack(), hdr.target_id, hdr.arg0, hdr.arg1] {
+        out.extend(w.to_le_bytes());
+    }
 
     out.extend(&client_hello(b"token")[HELLO.len()..]);
     for &status in AuthStatus::ALL {
@@ -220,7 +237,7 @@ fn wire_layout_samples() -> Vec<u8> {
 fn the_wire_layouts_are_pinned_to_the_epoch() {
     assert_eq!(
         (WIRE_EPOCH, crate::checksum(&wire_layout_samples())),
-        (44, 0xd07d_f03e_5c51_2b0c),
+        (45, 0x688b_e980_2fbe_3afc),
         "a client↔engine layout moved: bump WIRE_EPOCH and this digest together"
     );
 }

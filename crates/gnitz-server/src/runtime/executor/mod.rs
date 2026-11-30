@@ -20,8 +20,10 @@ mod committer;
 mod ddl;
 mod delta;
 mod family;
+mod follow;
 mod occ;
 mod read;
+mod repl;
 mod snapshot;
 mod tick;
 mod validate;
@@ -91,6 +93,8 @@ struct Shared {
     /// refuses BACKUP.
     backup_dir: Option<String>,
     clock: clock::Clock,
+    /// What this server follows, when it was started as a follower.
+    follower: Option<follow::Follower>,
 }
 
 impl Shared {
@@ -100,6 +104,7 @@ impl Shared {
         dispatcher: MasterDispatcher,
         hello_timeout: Duration,
         backup_dir: Option<String>,
+        follower: Option<follow::Follower>,
     ) -> (&'static Shared, CommitRequests, chan::Receiver<oneshot::Sender<()>>) {
         let boot_seed = dispatcher.sal().watermark();
         let (committer, committer_rx) = Committer::new();
@@ -114,6 +119,7 @@ impl Shared {
             last_snapshot: Cell::new(0),
             backup_dir,
             clock: clock::Clock::default(),
+            follower,
         }));
         (shared, committer_rx, asks)
     }
@@ -121,14 +127,30 @@ impl Shared {
     fn cat(&self) -> Ref<'_, CatalogEngine> {
         self.dispatcher.cat()
     }
+
+    /// The refusal of a client's write — a push, a DDL, an id allocation or a
+    /// SERIAL reservation — while this server follows a primary. The
+    /// follower's own writes take none of those entry points.
+    fn follower_refusal(&self) -> Result<(), WireFault> {
+        match self.follower.as_ref().and_then(follow::Follower::refusal) {
+            Some(refused) => Err(refused),
+            None => Ok(()),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 
-/// Serve `listeners` until a shutdown signal, having run the final checkpoint.
-pub(super) async fn serve(dispatcher: MasterDispatcher, backup_dir: Option<String>, listeners: Vec<ClientListener>) {
+/// Serve `listeners` until a shutdown signal, having run the final checkpoint;
+/// as a follower of `follow`, when it names a primary.
+pub(super) async fn serve(
+    dispatcher: MasterDispatcher,
+    backup_dir: Option<String>,
+    follow: Option<String>,
+    listeners: Vec<ClientListener>,
+) {
     let reactor = dispatcher.reactor();
     let hello_timeout = Duration::from_millis(gnitz_foundation::env::env_num(
         "GNITZ_HELLO_TIMEOUT_MS",
@@ -137,11 +159,30 @@ pub(super) async fn serve(dispatcher: MasterDispatcher, backup_dir: Option<Strin
     let patient_gap = Duration::from_millis(gnitz_foundation::env::env_num("GNITZ_PATIENT_TICK_GAP_MS", 10));
     let clock_resolution =
         Duration::from_millis(gnitz_foundation::env::env_num("GNITZ_CLOCK_RESOLUTION_MS", 1000).max(1));
-    let (shared, committer_rx, asks) = Shared::new(dispatcher, hello_timeout, backup_dir);
+    let followed = dispatcher.cat().followed();
+    let (follower, handoff) = match follow.map(|target| follow::Follower::new(target, followed)).transpose() {
+        Ok(made) => made.unzip(),
+        Err(e) => {
+            gnitz_error!("replication: the handoff could not be made: {e}");
+            return;
+        }
+    };
+    let (shared, committer_rx, asks) = Shared::new(dispatcher, hello_timeout, backup_dir, follower);
 
     let mut signals = signals::Signals::open();
     reactor.spawn(shared.dispatcher.sal().run_syncs(reactor));
     reactor.spawn(committer::run(committer_rx, shared));
+    // A follower's data directory served without --follow takes writes from
+    // here on.
+    if shared.follower.is_none() && followed.is_some() {
+        match repl::record_promotion(shared).await {
+            Ok(_) => gnitz_info!("replication: a follower's data directory, served without --follow: promoted"),
+            Err(e) => gnitz_error!("replication: recording the promotion failed: {}", e.text),
+        }
+    }
+    if let Some(handoff) = handoff {
+        reactor.spawn(follow::run(shared, handoff));
+    }
     // The views reaching the clock were rebuilt against the time it held
     // before this process, or none: they read this process's time from the
     // first request on.
@@ -356,12 +397,17 @@ async fn handle_message(
         }
         // A snapshot and a backup name no relation of the live catalog in
         // `target_id`: a page names one of the snapshot's.
-        Ok(ClientVerb::SnapshotOpen) => snapshot::open(shared, snapshots).await.map(Some),
+        Ok(ClientVerb::SnapshotOpen) => snapshot::open(shared, snapshots).await.map(|(id, _)| Some(id)),
         Ok(ClientVerb::SnapshotPage) => snapshot::page(shared, peer, snapshots, &hdr, blob)
             .await
             .map(|()| Some(0)),
         Ok(ClientVerb::SnapshotClose) => snapshot::close(shared, snapshots, hdr.arg0).await.map(|()| Some(0)),
         Ok(ClientVerb::Backup) => backup::backup(shared, blob).await.map(|()| Some(0)),
+        // Each answers with a header of its own rather than an ACK of `arg0`.
+        Ok(ClientVerb::ReplOpen) => repl::open(shared, peer, snapshots).await.map(|()| None),
+        Ok(ClientVerb::ReplStatus) => repl::status(shared, peer, &hdr).await.map(|()| None),
+        Ok(ClientVerb::ReplPoll) => repl::poll(shared, peer, blob).await.map(Some),
+        Ok(ClientVerb::Promote) => repl::promote(shared).await.map(Some),
         Err(e) => Err(e.into()),
     };
     match answered {

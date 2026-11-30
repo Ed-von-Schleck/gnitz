@@ -11,11 +11,14 @@ use std::sync::atomic::Ordering;
 use super::durable::Durable;
 use super::format::{
     GroupHead, Header, PAYLOAD_HEAD, PREFIX_BYTES, PRESENT, SAL_FORMAT, SalMessageKind, anchor_word, epoch_word,
-    group_header_size, group_total_size, next_epoch, payload_encode, payload_sizes, payload_spans,
+    group_header_size, group_total_size, next_epoch, payload_encode, payload_sizes, payload_spans, word_epoch,
+    word_offset,
 };
 use super::group::{Group, Routed};
+use super::log::Ring;
 use super::log::{ANCHOR_BYTES, MIN_SAL_BYTES, SalLog};
 use super::request::{Apply, Read};
+use super::retain::{Retention, cork_zones, expired};
 use super::tail::CommittedTail;
 use crate::catalog::SysFamily;
 use crate::runtime::park::{WorkerParks, WorkerSet};
@@ -23,6 +26,7 @@ use crate::runtime::reactor::Reactor;
 use crate::runtime::sync::{AsyncRwLock, Level, Parked, WriteGuard};
 use crate::runtime::w2m::RequestId;
 use gnitz_foundation::fault::Stage;
+use gnitz_foundation::posix_io::Mmap;
 use gnitz_store::relation::PkRule;
 use gnitz_wire::{MAX_WORKERS, WireFault, WireStatus};
 use gnitz_zset::repr::Batch;
@@ -150,6 +154,11 @@ pub(crate) struct SalWriter {
     parks: WorkerParks,
     /// How far the log is durable; see [`Self::durable_through`].
     durable: Durable,
+    /// Where each epoch's groups are kept for followers once a rewind drops
+    /// them from the ring; `None` keeps none.
+    retention: Option<Retention>,
+    /// The replication position of the last zone committed.
+    zones: Level,
 }
 
 impl SalWriter {
@@ -158,9 +167,22 @@ impl SalWriter {
     /// worker publishes it behind its boot recovery, which flushes the rows it
     /// replayed from the tail to its stores: until then the tail is those rows'
     /// only durable copy, which the rewind gives up.
-    pub(crate) async fn boot(tail: CommittedTail, parks: WorkerParks, reactor: Reactor) -> Self {
+    pub(crate) async fn boot(
+        tail: CommittedTail,
+        parks: WorkerParks,
+        reactor: Reactor,
+        retention: Option<Retention>,
+    ) -> Self {
+        // Kept before the rewind drops it: the tail's committed groups, which
+        // are every one a follower was ever sent of its epoch.
+        if let Some(retention) = &retention {
+            retention.keep(&tail.log, tail.epoch, tail.end);
+        }
         reactor.applied_through(epoch_word(tail.live_epoch, 0)).await;
-        Self::rewound(tail.log, parks, tail.live_epoch)
+        let mut writer = Self::rewound(tail.log, parks, tail.live_epoch);
+        writer.retention = retention;
+        writer.zones.raise(epoch_word(tail.epoch, tail.end));
+        writer
     }
 
     /// A writer over `log` rewound to cursor 0 of `epoch`, its watermark below
@@ -186,6 +208,8 @@ impl SalWriter {
             excl: AsyncRwLock::default(),
             parks,
             durable: Durable::default(),
+            retention: None,
+            zones: Level::default(),
         };
         writer.rewind(epoch);
         writer
@@ -445,6 +469,73 @@ impl SalWriter {
         self.watermark.get()
     }
 
+    /// The replication position of the published end: the offset in this
+    /// epoch the next group is laid out at.
+    pub(crate) fn position(&self) -> u64 {
+        epoch_word(self.epoch.get(), self.write_cursor.get())
+    }
+
+    /// The replication position of the last zone committed.
+    pub(crate) fn zones(&self) -> &Level {
+        &self.zones
+    }
+
+    /// Where closed epochs are kept for followers.
+    pub(crate) fn retention(&self) -> Option<&Retention> {
+        self.retention.as_ref()
+    }
+
+    /// Cork the frames of the committed zones after replication position
+    /// `position`, through every kept epoch into this one, while each is
+    /// durable and `out` has grown by less than `budget` bytes — one zone at
+    /// least, if one is there — and answer the position reached and the zones
+    /// corked. Nothing awaits here, so no rewind moves the ring under the walk.
+    pub(crate) fn cork_after(
+        &self,
+        position: u64,
+        budget: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(u64, usize), WireFault> {
+        let retention = (self.retention.as_ref()).ok_or("this server keeps no log for followers")?;
+        let live = self.epoch.get();
+        let mut from = word_offset(position);
+        let kept = match word_epoch(position) {
+            e if e == live && from > self.write_cursor.get() => {
+                return Err(expired(format!(
+                    "replication position {position:#x} is past the log's end"
+                )));
+            }
+            e if e == live => Vec::new(),
+            e => retention.mapped_from(e)?,
+        };
+        let sources = (kept.iter())
+            .map(|(e, map)| {
+                (
+                    *e,
+                    Ring::of(map.as_ref().as_ref().map_or(&[], Mmap::as_slice)),
+                    u64::MAX,
+                )
+            })
+            .chain([(live, self.log.ring(), self.durable.level().get())]);
+        let start = out.len();
+        let (mut reached, mut zones) = (position, 0);
+        for (epoch, ring, limit) in sources {
+            reached = epoch_word(epoch, from);
+            let left = budget.saturating_sub(out.len() - start);
+            if left == 0 && zones > 0 {
+                break;
+            }
+            let walked = cork_zones(ring, epoch, from, limit, left, out)?;
+            zones += walked.zones;
+            reached = epoch_word(epoch, walked.at);
+            if !walked.exhausted {
+                break;
+            }
+            from = 0;
+        }
+        Ok((reached, zones))
+    }
+
     /// Start making every group published at or below `lsn` durable, without
     /// waiting for it. Needs [`Self::run_syncs`] running.
     pub(crate) fn want_durable(&self, lsn: u64) {
@@ -564,7 +655,7 @@ impl<'a> SalExcl<'a> {
         SalScope {
             staged: Staged {
                 end: self.writer.write_cursor.get(),
-                zone_last: None,
+                zone: None,
                 zone_pushes: false,
             },
             in_unit: false,
@@ -576,6 +667,17 @@ impl<'a> SalExcl<'a> {
     /// Rewind into the next epoch — the base round's reclaim — and return
     /// that epoch.
     pub(crate) fn checkpoint_reset(&mut self) -> u32 {
+        let w = self.writer;
+        if let Some(retention) = &w.retention {
+            // Through the epoch's last zone: no group after it is ever sent.
+            let last = w.zones.get();
+            let end = if word_epoch(last) == w.epoch.get() {
+                word_offset(last)
+            } else {
+                0
+            };
+            retention.keep(&w.log, w.epoch.get(), end);
+        }
         let epoch = next_epoch(self.writer.epoch.get());
         self.writer.rewind(epoch);
         epoch
@@ -600,9 +702,9 @@ impl Drop for SalExcl<'_> {
 struct Staged {
     /// The end of the scope's latest group: the published end while it has none.
     end: u64,
-    /// The base of the latest zoned group: the zone's last member. `None` while
-    /// the scope has no zone.
-    zone_last: Option<u64>,
+    /// The base and end of the latest zoned group: the zone's last member.
+    /// `None` while the scope has no zone.
+    zone: Option<(u64, u64)>,
     /// A zoned group carries a push.
     zone_pushes: bool,
 }
@@ -643,7 +745,7 @@ impl SalScope<'_, '_> {
             }
         }
         if zoned {
-            self.staged.zone_last = Some(base);
+            self.staged.zone = Some((base, self.staged.end));
             self.staged.zone_pushes |= g.request.kind == SalMessageKind::Push;
         }
         Ok(())
@@ -701,18 +803,18 @@ impl SalScope<'_, '_> {
     pub(crate) fn commit(self) -> Option<u64> {
         let w = self.excl.writer;
         let from = w.write_cursor.get();
-        let Staged { end, zone_last, zone_pushes } = self.staged;
+        let Staged { end, zone, zone_pushes } = self.staged;
         let lsn = epoch_word(w.epoch.get(), end);
         // A scope that published nothing moves nothing.
         if end > from {
             w.watermark.set(lsn);
         }
-        let closed = match zone_last {
+        let closed = match zone {
             None => {
                 w.publish_range(from, end);
                 None
             }
-            Some(last) => {
+            Some((last, zone_end)) => {
                 if zone_pushes {
                     w.holds_pushes.set(true);
                 }
@@ -723,6 +825,7 @@ impl SalScope<'_, '_> {
                     std::process::abort();
                 }
                 w.publish_range(last, end);
+                w.zones.raise(epoch_word(w.epoch.get(), zone_end));
                 Some(lsn)
             }
         };

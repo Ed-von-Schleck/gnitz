@@ -28,6 +28,7 @@ mod bootstrap;
 mod hooks;
 mod precheck;
 mod relations;
+mod replica;
 mod sequences;
 mod sys_reads;
 mod sys_tables;
@@ -51,8 +52,8 @@ use relations::CatalogCacheSet;
 pub(crate) use relations::FkEdge;
 #[cfg(test)]
 pub(crate) use sys_tables::PUBLIC_SCHEMA_ID;
-pub(crate) use sys_tables::{DdlBundle, SysFamily, SysFamilyExt};
-pub(crate) use write_path::{ZoneError, ZoneSink};
+pub(crate) use sys_tables::{DdlBundle, SysFamily, SysFamilyExt, circuits_scan};
+pub(crate) use write_path::{AppliedDdl, ZoneError, ZoneSink};
 
 // ---------------------------------------------------------------------------
 // CatalogEngine

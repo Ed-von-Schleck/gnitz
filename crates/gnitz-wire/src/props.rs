@@ -124,6 +124,50 @@ impl ViewBudget {
     }
 }
 
+/// Binary units a size string takes, ascending.
+const SIZE_UNITS: [(&str, u64); 4] = [("B", 1), ("KB", 1 << 10), ("MB", 1 << 20), ("GB", 1 << 30)];
+
+/// Why a string is no size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SizeError {
+    /// Not `<uint><unit>`.
+    Malformed,
+    /// Zero, or past a `u64`.
+    OutOfRange,
+}
+
+/// `<uint><unit>`, with optional spaces around and between, unit in {B, KB,
+/// MB, GB} in any case, binary (KB = 2^10): a view's `capacity` and `delta`,
+/// and the server's `--repl-retain`. Zero is out of range: every size names a
+/// store that must hold something.
+pub fn parse_size(text: &str) -> Result<NonZeroU64, SizeError> {
+    let trimmed = text.trim();
+    let digits = trimmed.len() - trimmed.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    let (num, unit) = trimmed.split_at(digits);
+    // `None` for a count too long for a `u64`, which is out of range, not malformed.
+    let num = match num.parse::<u64>() {
+        Ok(n) => Some(n),
+        Err(e) if *e.kind() == std::num::IntErrorKind::PosOverflow => None,
+        Err(_) => return Err(SizeError::Malformed),
+    };
+    let unit = unit.trim();
+    let mult = (SIZE_UNITS.iter())
+        .find(|(u, _)| unit.eq_ignore_ascii_case(u))
+        .map(|&(_, m)| m)
+        .ok_or(SizeError::Malformed)?;
+    num.and_then(|n| n.checked_mul(mult))
+        .and_then(NonZeroU64::new)
+        .ok_or(SizeError::OutOfRange)
+}
+
+/// `bytes` in the largest unit that divides it: [`parse_size`]'s inverse.
+pub fn size_text(bytes: u64) -> String {
+    let (unit, mult) = (SIZE_UNITS.iter().rev())
+        .find(|&&(_, m)| bytes.is_multiple_of(m))
+        .expect("every count is a whole number of bytes");
+    format!("{} {unit}", bytes / mult)
+}
+
 #[cfg(test)]
 #[path = "tests/props.rs"]
 mod tests;

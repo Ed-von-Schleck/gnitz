@@ -24,8 +24,10 @@ const MAX_SNAPSHOTS_PER_CONNECTION: usize = 4;
 /// The snapshots one connection holds, by id, each with the master's own pin.
 pub(super) type HeldSnapshots = Vec<(u64, Snapshot)>;
 
-/// SNAPSHOT_OPEN: pin, and hold the snapshot for this connection.
-pub(super) async fn open(shared: &Shared, held: &mut HeldSnapshots) -> Result<u64, WireFault> {
+/// SNAPSHOT_OPEN: pin, and hold the snapshot for this connection. Answers its
+/// id and the replication position of its cut: the log position its pin was
+/// laid out at, which every zone it holds precedes.
+pub(super) async fn open(shared: &Shared, held: &mut HeldSnapshots) -> Result<(u64, u64), WireFault> {
     if held.len() >= MAX_SNAPSHOTS_PER_CONNECTION {
         return Err(format!("this connection holds {MAX_SNAPSHOTS_PER_CONNECTION} snapshots; close one first").into());
     }
@@ -34,9 +36,11 @@ pub(super) async fn open(shared: &Shared, held: &mut HeldSnapshots) -> Result<u6
     // No DDL moves the catalog between the master's pin and the workers'.
     let catalog = shared.catalog_rwlock.read().await;
     let mut pinned = None;
+    let mut position = 0;
     let cut = shared
         .dispatcher
         .scan_cut(|cut| {
+            position = shared.dispatcher.sal().position();
             cut.read(Read::Pin { snapshot: id })?;
             pinned = Some(shared.cat().registry.pin());
             Ok(())
@@ -49,7 +53,7 @@ pub(super) async fn open(shared: &Shared, held: &mut HeldSnapshots) -> Result<u6
         return Err(e);
     }
     held.push((id, pinned.expect("an accepted cut pinned")));
-    Ok(id)
+    Ok((id, position))
 }
 
 /// SNAPSHOT_PAGE: a page of `hdr.target_id` as snapshot `hdr.arg0` holds it.

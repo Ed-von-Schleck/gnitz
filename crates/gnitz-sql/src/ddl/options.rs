@@ -5,9 +5,9 @@ use crate::bind::bind_constant;
 use crate::error::GnitzSqlError;
 use crate::ir::BExpr;
 use gnitz_core::RelProps;
-use gnitz_wire::{TableDistribution, TableProps, ViewBudget, ViewProps};
+use gnitz_wire::{SizeError, TableDistribution, TableProps, ViewBudget, ViewProps, size_text};
 use sqlparser::ast::CreateTableOptions;
-use std::num::{IntErrorKind, NonZeroU64};
+use std::num::NonZeroU64;
 
 /// Every `WITH (…)` option key a `CREATE TABLE` or `CREATE VIEW` accepts, once.
 pub fn with_option_names() -> impl Iterator<Item = &'static str> {
@@ -134,10 +134,6 @@ pub(super) fn parse_table_options(table_options: &CreateTableOptions) -> Result<
 /// The `CREATE VIEW … WITH (…)` keys.
 const VIEW_OPTIONS: [&str; 3] = ["capacity", "delta", "compress"];
 
-/// Binary units accepted by a `WITH (<option> = '<uint><unit>')` size string,
-/// ascending.
-const SIZE_UNITS: [(&str, u64); 4] = [("B", 1), ("KB", 1 << 10), ("MB", 1 << 20), ("GB", 1 << 30)];
-
 /// Decode the `WITH (...)` clause of a `CREATE VIEW`.
 pub(super) fn parse_view_options(options: &CreateTableOptions) -> Result<ViewProps, GnitzSqlError> {
     let [capacity, delta, compress] = kv_options(options, "CREATE VIEW", VIEW_OPTIONS)?;
@@ -152,17 +148,6 @@ pub(super) fn parse_view_options(options: &CreateTableOptions) -> Result<ViewPro
     })
 }
 
-/// `bytes` in the largest of [`SIZE_UNITS`] that divides it: [`parse_size`]'s
-/// inverse.
-fn size_text(bytes: u64) -> String {
-    let (unit, mult) = SIZE_UNITS
-        .iter()
-        .rev()
-        .find(|&&(_, m)| bytes.is_multiple_of(m))
-        .expect("every count is a whole number of bytes");
-    format!("{} {unit}", bytes / mult)
-}
-
 /// The byte count of one size-valued `CREATE VIEW` option.
 fn size_option(option: &str, value: &sqlparser::ast::Expr) -> Result<NonZeroU64, GnitzSqlError> {
     let Ok(BExpr::LitStr(text)) = bind_constant(value) else {
@@ -173,39 +158,21 @@ fn size_option(option: &str, value: &sqlparser::ast::Expr) -> Result<NonZeroU64,
     parse_size(option, &text)
 }
 
-/// `<uint><unit>` with an optional space, unit in {B, KB, MB, GB}, binary
-/// (KB = 2^10). Zero and a `u64`-overflowing product are rejected: a zero
-/// capacity names a store that cannot hold its own skeleton, and a zero delta
-/// budget one that retains nothing.
+/// [`gnitz_wire::parse_size`], refused in `option`'s name. A zero capacity
+/// names a store that cannot hold its own skeleton, and a zero delta budget
+/// one that retains nothing.
 fn parse_size(option: &str, text: &str) -> Result<NonZeroU64, GnitzSqlError> {
-    let bad = || {
-        GnitzSqlError::rejected(format!(
-            "CREATE VIEW option `{option}`: '{text}' is not a size like '256 MB' \
-             (a positive integer followed by B, KB, MB or GB)"
-        ))
-    };
-    let trimmed = text.trim();
-    let digits = trimmed.len() - trimmed.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-    let (num, unit) = trimmed.split_at(digits);
-    // `None` for a count too long for a `u64`, which is out of range, not malformed.
-    let num = match num.parse::<u64>() {
-        Ok(n) => Some(n),
-        Err(e) if *e.kind() == IntErrorKind::PosOverflow => None,
-        Err(_) => return Err(bad()),
-    };
-    let unit = unit.trim();
-    let mult = SIZE_UNITS
-        .iter()
-        .find(|(u, _)| unit.eq_ignore_ascii_case(u))
-        .map(|&(_, m)| m)
-        .ok_or_else(bad)?;
-    num.and_then(|n| n.checked_mul(mult))
-        .and_then(NonZeroU64::new)
-        .ok_or_else(|| {
-            GnitzSqlError::rejected(format!(
-                "CREATE VIEW option `{option}`: '{text}' is out of range (must be positive and fit a u64)"
-            ))
+    gnitz_wire::parse_size(text).map_err(|e| {
+        GnitzSqlError::rejected(match e {
+            SizeError::Malformed => format!(
+                "CREATE VIEW option `{option}`: '{text}' is not a size like '256 MB' \
+                 (a positive integer followed by B, KB, MB or GB)"
+            ),
+            SizeError::OutOfRange => {
+                format!("CREATE VIEW option `{option}`: '{text}' is out of range (must be positive and fit a u64)")
+            }
         })
+    })
 }
 
 #[cfg(test)]

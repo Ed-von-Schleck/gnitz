@@ -26,6 +26,7 @@ JOBS       ?= 1                              # fuzz-server: AFL++ instances, one
 TIME       ?=                                # fuzz, fuzz-server: seconds to run (default: until stopped)
 IN         ?=                                # fuzz-replay: the input file to replay
 DURATION   ?= 600                            # difftest: seconds of random examples
+FOLLOWER   ?= 1                              # difftest: 1 runs a follower beside every example's server
 # image: the engine that builds and runs it, and the repository it is tagged
 # into. Commented above, not beside: make keeps the spaces before a `#`.
 CONTAINER  ?= $(shell command -v podman || command -v docker)
@@ -47,7 +48,7 @@ INTEGRATION := --features gnitz-sql/integration --features gnitz-core/integratio
 .PHONY: all help \
         test rust-engine-test fmt fmt-check clippy check verify \
         server release-server checked-server pyext pyext-release e2e e2e-tls e2e-release \
-        e2e-checked e2e-debug release-test difftest \
+        e2e-checked e2e-debug e2e-follower release-test difftest \
         clean distclean \
         bench-rust bench bench-full bench-disk bench-profile bench-compare bench-report bench-native \
         profiling-server pyext-profiling \
@@ -117,6 +118,7 @@ e2e: server pyext ## Run the Python E2E suite and the difftest's fixed-seed slic
 
 difftest: server pyext ## gnitz against Postgres, DuckDB and SQLite over random histories (DURATION=seconds; needs the Postgres server binaries)
 	cd crates/gnitz-py && DIFFTEST_REFS=postgres,duckdb,sqlite DIFFTEST_DURATION=$(DURATION) \
+		DIFFTEST_FOLLOWER=$(FOLLOWER) \
 		uv run pytest difftest/ -v
 
 e2e-tls: WORKERS = 4
@@ -150,6 +152,10 @@ e2e-checked: WORKERS = 4
 e2e-checked: checked-server pyext ## Run the E2E suite against the layout-verifying release server
 	cd crates/gnitz-py && GNITZ_SERVER_BIN=../../gnitz-server-checked GNITZ_WORKERS=$(WORKERS) \
 		uv run pytest tests/ -v $(if $(K),-k '$(K)')
+
+e2e-follower: WORKERS = 4
+e2e-follower: server pyext ## Run the E2E suite with a follower beside the session server, held to it before each test's schema is dropped
+	cd crates/gnitz-py && GNITZ_E2E_FOLLOWER=1 GNITZ_WORKERS=$(WORKERS) uv run pytest tests/ -v $(if $(K),-k '$(K)')
 
 release-test: e2e-release ## Validate the release build end-to-end
 

@@ -28,8 +28,14 @@ pub(super) const PRESENT: u64 = u32::MAX as u64;
 
 /// The epoch half of an [`epoch_word`].
 #[inline]
-pub(super) const fn word_epoch(word: u64) -> u32 {
+pub(crate) const fn word_epoch(word: u64) -> u32 {
     (word >> 32) as u32
+}
+
+/// The offset half of an [`epoch_word`].
+#[inline]
+pub(crate) const fn word_offset(word: u64) -> u64 {
+    word & u32::MAX as u64
 }
 
 /// The anchor of `epoch`: its complement in the low half, so no flipped bit
@@ -404,7 +410,7 @@ type ParsedPayload<'a> = (&'a [u8], Option<&'a [u8]>);
 /// Always inlined: left to the inliner, it becomes a call in the live drain
 /// whenever the worker's own code around it changes shape.
 #[inline(always)]
-fn payload_parse(bytes: &[u8]) -> Result<ParsedPayload<'_>, String> {
+pub(super) fn payload_parse(bytes: &[u8]) -> Result<ParsedPayload<'_>, String> {
     let Some((head, body)) = bytes.split_first_chunk::<PAYLOAD_HEAD>() else {
         return Err(format!("a payload of {} bytes holds no payload head", bytes.len()));
     };

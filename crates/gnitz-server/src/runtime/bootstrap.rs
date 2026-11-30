@@ -22,7 +22,7 @@ use crate::runtime::master::{MasterDispatcher, Workers};
 use crate::runtime::mesh::{self, Mesh};
 use crate::runtime::park::WorkerParks;
 use crate::runtime::reactor::{Limits, Reactor, check_host};
-use crate::runtime::sal::{CommittedTail, Ingest, SalWriter};
+use crate::runtime::sal::{CommittedTail, Ingest, Retention, SalWriter};
 use crate::runtime::signals;
 use crate::runtime::sync::{Either, select2};
 use crate::runtime::tls::{ResolvedTls, TlsListener};
@@ -181,6 +181,10 @@ pub(crate) struct ServerArgs {
     pub(crate) workers: Option<u32>,
     /// The directory BACKUP writes into; `None` refuses BACKUP.
     pub(crate) backup_dir: Option<String>,
+    /// The bytes of closed epochs kept for followers; `None` keeps none.
+    pub(crate) repl_retain: Option<u64>,
+    /// The primary this server follows.
+    pub(crate) follow: Option<String>,
 }
 
 /// The forked child's whole life: latch its rank, redirect its logs to
@@ -287,6 +291,9 @@ pub(crate) fn server_main(args: ServerArgs, tls: Option<ResolvedTls>) -> Result<
     // The committed tail every recovery replays, and the epoch this boot writes
     // at. Read once, before the fork.
     let mut tail = CommittedTail::open(data_dir)?;
+    let retention = (args.repl_retain)
+        .map(|budget| Retention::open(data_dir, budget))
+        .transpose()?;
     // The workers' parks, one W2M ring per worker, and the exchange mesh. None of
     // it is reclaimed on error: a failed boot exits the process, which returns
     // all of it to the kernel.
@@ -338,7 +345,7 @@ pub(crate) fn server_main(args: ServerArgs, tls: Option<ResolvedTls>) -> Result<
     let recovered = async {
         // The base tables the tail pushed to.
         let pushed = tail.pushed();
-        let sal = SalWriter::boot(tail, parks, reactor).await;
+        let sal = SalWriter::boot(tail, parks, reactor, retention).await;
         inject_recovery_panic("reset");
         let disp = MasterDispatcher::new(catalog, sal, reactor);
         // Boot is the lock's only holder: no task of the executor exists yet.
@@ -391,9 +398,18 @@ pub(crate) fn server_main(args: ServerArgs, tls: Option<ResolvedTls>) -> Result<
             ));
         }
     };
+    if args.follow.is_some() && dispatcher.cat().promoted() {
+        return Err(format!(
+            "{data_dir} was a follower that was promoted, and took writes its primary never made: it cannot \
+             follow again. Start it without --follow, or follow on an empty data directory"
+        ));
+    }
     // Outside the loop: the bind may sleep on an address still in use.
     let listeners = listen::bind_listeners(data_dir, &args.socket_path, args.socket_mode, tls)?;
-    match reactor.block_on(select2(executor::serve(dispatcher, args.backup_dir, listeners), death)) {
+    match reactor.block_on(select2(
+        executor::serve(dispatcher, args.backup_dir, args.follow, listeners),
+        death,
+    )) {
         Either::A(()) => Ok(ServerExit::Clean),
         Either::B((w, end)) => {
             gnitz_error!(

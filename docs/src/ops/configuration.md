@@ -24,9 +24,12 @@ server before it creates anything.
 | `--tls-client-ca=PEM` | none | Require client certificates signed by this CA. |
 | `--allow-unauthenticated` | off | Permit a non-loopback TLS bind without authentication. |
 | `--backup-dir=DIR` | none | Where [`\backup`](backup.md#backups) writes; without it backups are refused. |
+| `--repl-retain=SIZE` | none | Keep up to `SIZE` (`B`, `KB`, `MB`, `GB`) of the log for [followers](replication.md#retention); without it a follower is refused. |
+| `--follow=TARGET` | none | Run as a [follower](replication.md) of the server at `TARGET`. |
 
-[Security](security.md) covers the TLS options and
-[Backup and upgrades](backup.md) the backup directory.
+[Security](security.md) covers the TLS options,
+[Backup and upgrades](backup.md) the backup directory and
+[Replication and failover](replication.md) the last two.
 
 ## Environment
 
@@ -47,7 +50,8 @@ access token).
 ## The data directory
 
 Everything the server keeps lives in `<data_dir>`: the write-ahead log, the
-stored relations, the minted TLS certificate and the workers' logs. The
+stored relations, the log kept for followers, the minted TLS certificate and
+the workers' logs. The
 write-ahead log takes 1 GiB from the first boot on.
 `gnitz-server --disk-usage <data_dir>` prints what it holds on disk, by
 relation and store; it reads only the files, so it runs beside a live server.

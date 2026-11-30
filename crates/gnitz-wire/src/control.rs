@@ -116,6 +116,17 @@ impl ControlHeader {
         }
     }
 
+    /// The answer to `REPL_OPEN`: snapshot `snapshot` pinned at replication
+    /// position `position` of history `history`.
+    pub fn repl_cut(history: u64, snapshot: u64, position: u64) -> Self {
+        ControlHeader {
+            target_id: history,
+            arg0: snapshot,
+            arg1: position,
+            ..Default::default()
+        }
+    }
+
     /// The terminal of a `DELTA_POLL` view's train: the cursor `at` to read
     /// `view` from next, read back by [`Self::delta_cursor`].
     pub fn delta_terminal(view: u64, at: DeltaCursor) -> Self {
@@ -431,6 +442,25 @@ wire_enum! {
         /// Copy the data directory, at a checkpoint, under the backup directory
         /// the server was started with, as the entry the blob names.
         Backup = 17,
+        /// Pin every base table and system family at a point of the log that is
+        /// durable, for a follower's bootstrap. The reply ([`ControlHeader::repl_cut`])
+        /// names the snapshot in `arg0`, the replication position of the cut in
+        /// `arg1` and the server's history in `target_id`. The snapshot is the
+        /// connection's, as [`Self::SnapshotOpen`]'s is.
+        ReplOpen = 18,
+        /// The committed zones after a replication position, the blob a
+        /// [`crate::repl::ReplPoll`]: a train of [`crate::repl::Piece`] frames,
+        /// then an ACK whose `arg0` is the position the train reaches. Refused
+        /// [`WireStatus::ReplExpired`] for a position the server no longer holds
+        /// or one of another history.
+        ReplPoll = 19,
+        /// The server's replication position, once it is at or past `arg0`, or
+        /// `arg1` ms passed: a follower's applied position, a primary's last
+        /// durable zone's. ACKed with the position in `arg0` and the history in
+        /// `target_id`.
+        ReplStatus = 20,
+        /// Stop following: from the ACK on, a follower takes writes.
+        Promote = 21,
     }
 }
 
@@ -537,7 +567,11 @@ impl VerbShape {
             ClientVerb::AllocIds
             | ClientVerb::AllocSerialRange
             | ClientVerb::SnapshotOpen
-            | ClientVerb::SnapshotClose => (Never, Never, false, None),
+            | ClientVerb::SnapshotClose
+            | ClientVerb::ReplOpen
+            | ClientVerb::ReplStatus
+            | ClientVerb::Promote => (Never, Never, false, None),
+            ClientVerb::ReplPoll => (Must, Never, false, None),
             ClientVerb::DdlTxn => (Never, Must, false, items(usize::MAX, false)),
             // The blob is the shape record of the family's rows.
             ClientVerb::PushTxn => (Must, Must, true, items(usize::MAX, false)),
@@ -725,6 +759,9 @@ wire_enum! {
         /// a division by zero or an integer out of range. Nothing was written.
         /// The text is the error's alone, whichever worker raised it.
         DataError = 9,
+        /// A replication position the server no longer retains, or one of
+        /// another history: the follower bootstraps again.
+        ReplExpired = 10,
     }
 }
 

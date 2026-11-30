@@ -105,6 +105,18 @@ Options:
                        shares the data directory's filesystem, copied where it
                        does not. Start a server on an entry to restore it, at
                        any worker count. Without it BACKUP is refused.
+  --repl-retain=SIZE   Keep the log for followers: each epoch the log drops at a
+                       checkpoint is kept in <data_dir>/repl, the oldest
+                       deleted once they hold more than SIZE (B, KB, MB or GB;
+                       the newest is always kept). A follower that falls
+                       further behind reads the whole database again. Without
+                       it, a follower is refused.
+  --follow=TARGET      Run as a follower of the server at TARGET (a socket path
+                       or tls://HOST:PORT; GNITZ_TOKEN carries its access token):
+                       read the primary's database, then apply every zone it
+                       commits, maintaining every view here. Writes are refused
+                       until a client sends PROMOTE. A data directory that was
+                       promoted refuses --follow.
   --new-token          Start no server: mint an access token named <name>,
                        append its SHA-256 to <token_file> (written anew, owner-
                        only) and print the token, which is kept nowhere else.
@@ -185,6 +197,8 @@ fn parse_args(args: &[String], env_level: Option<&str>) -> Result<Args, String> 
     let mut names = Vec::new();
     let mut allow_unauthenticated = false;
     let mut backup_dir = None;
+    let mut repl_retain = None;
+    let mut follow = None;
     let mut socket_mode = 0o600;
     let mut positional: Vec<&String> = Vec::new();
     for arg in args {
@@ -216,6 +230,19 @@ fn parse_args(args: &[String], env_level: Option<&str>) -> Result<Args, String> 
             socket_mode = parse_socket_mode(val)?;
         } else if let Some(val) = arg.strip_prefix("--backup-dir=") {
             backup_dir = Some(parse_backup_dir(val)?);
+        } else if let Some(val) = arg.strip_prefix("--repl-retain=") {
+            repl_retain = Some(
+                gnitz_wire::parse_size(val)
+                    .map_err(|_| {
+                        format!("--repl-retain must be a positive size such as 1GB (B, KB, MB or GB; got {val:?})")
+                    })?
+                    .get(),
+            );
+        } else if let Some(val) = arg.strip_prefix("--follow=") {
+            if val.is_empty() {
+                return Err("--follow needs the primary's target".to_string());
+            }
+            follow = Some(val.to_string());
         } else if arg.starts_with('-') {
             return Err(format!("unknown option {arg:?}"));
         } else {
@@ -264,6 +291,8 @@ fn parse_args(args: &[String], env_level: Option<&str>) -> Result<Args, String> 
             socket_mode,
             workers,
             backup_dir,
+            repl_retain,
+            follow,
         },
     })
 }

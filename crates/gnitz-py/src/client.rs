@@ -467,8 +467,7 @@ impl PyClient {
     /// `KeyboardInterrupt`.
     #[pyo3(signature = (wait = 0.0))]
     fn sync(slf: &Bound<'_, Self>, wait: f64) -> PyResult<Py<PyAny>> {
-        let wait = Duration::try_from_secs_f64(wait)
-            .map_err(|_| PyValueError::new_err(format!("wait must be a non-negative number of seconds, not {wait}")))?;
+        let wait = wait_secs(wait)?;
         match &slf.get().mode {
             Mode::Loop(handle) => handle.get().sync(slf.py(), wait),
             Mode::Blocking(_) => Self::run(slf, whole!(|c| c.sync(wait).await?), PySynced::new),
@@ -546,6 +545,29 @@ impl PyClient {
     /// usable, so a retry is sound.
     fn checkpoint(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
         Self::run(slf, whole!(|c| c.checkpoint_mirror().await?), none)
+    }
+
+    // ----- Replication -----
+
+    /// replication_status(at=0, wait=0.0) -> (history, position)
+    ///
+    /// The server's replication history and position: a follower's, the
+    /// position it applied through, held up to `wait` seconds for it to reach
+    /// `at`; a primary's, the end of its log, made durable first.
+    #[pyo3(signature = (at = 0, wait = 0.0))]
+    fn replication_status(slf: &Bound<'_, Self>, at: u64, wait: f64) -> PyResult<Py<PyAny>> {
+        let wait = wait_secs(wait)?;
+        Self::run(
+            slf,
+            whole!(|c| c.repl_status(at, wait).await?),
+            |_, (history, position)| Ok((history, position)),
+        )
+    }
+
+    /// promote() — stop following the primary: the server takes writes from
+    /// here on.
+    fn promote(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
+        Self::run(slf, whole!(|c| c.promote().await?), none)
     }
 
     /// close_mirror()
@@ -708,4 +730,10 @@ pub(crate) trait VerbOp<T>:
 impl<T, F> VerbOp<T> for F where
     F: for<'a> FnOnce(&'a mut GnitzClient) -> BoxFut<'a, Result<Sent<T>, GnitzSqlError>> + Send + 'static
 {
+}
+
+/// A `wait` argument of seconds as a duration.
+fn wait_secs(wait: f64) -> PyResult<Duration> {
+    Duration::try_from_secs_f64(wait)
+        .map_err(|_| PyValueError::new_err(format!("wait must be a non-negative number of seconds, not {wait}")))
 }

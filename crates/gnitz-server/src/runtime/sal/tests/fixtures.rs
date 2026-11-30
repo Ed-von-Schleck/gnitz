@@ -114,6 +114,17 @@ impl SalWriter {
         self
     }
 
+    /// The writer keeping its closed epochs in `retention`.
+    pub(crate) fn retaining(mut self, retention: Retention) -> Self {
+        self.retention = Some(retention);
+        self
+    }
+
+    /// Everything published so far is durable, as an fdatasync would make it.
+    pub(crate) fn make_durable(&self) {
+        self.durable.mark(self.watermark());
+    }
+
     /// Sole write access; nothing else in a test holds it.
     pub(crate) fn excl(&self) -> SalExcl<'_> {
         try_poll_once(self.lock()).expect("uncontended")

@@ -1,19 +1,24 @@
-//! The catalog-zone write path: one protocol, three entry points.
+//! The catalog-zone write path: one protocol, four entry points.
 //! [`handle_ddl_txn`] ingests a client bundle of system-table families;
+//! [`apply_replicated`] a zone a follower's primary committed;
 //! [`allocate_ids`] and [`reserve_serial_range`] each advance one sequence.
 //! All take the SAL lock and emit the zone while the catalog applies it; only
-//! the DDL awaits the zone's fsync.
+//! a [`CatalogZone`] awaits the zone's fsync.
 //!
-//! A DDL bundle additionally runs under the catalog write and the apply lock.
+//! A [`CatalogZone`] additionally runs under the catalog write and the apply lock.
 //! A sequence advance needs none of that: it has no DAG evaluation, and the
 //! row it logs is one no worker reads.
 
 use super::validate;
 use super::{Shared, decode_fault, park_until};
-use crate::catalog::{DdlBundle, SysFamily, SysFamilyExt};
+use crate::catalog::{
+    AppliedDdl, CatalogEngine, DdlBundle, SysFamily, SysFamilyExt, ZoneError, ZoneSink, circuits_scan,
+};
+use crate::runtime::master::ApplyLock;
 use crate::runtime::sal::Read;
+use crate::runtime::sync::WriteGuard;
 use gnitz_foundation::fault::Switch;
-use gnitz_wire::{ClientVerb, Target, WireFault};
+use gnitz_wire::{ClientVerb, PkColList, Target, WireFault};
 use gnitz_zset::repr::Batch;
 use std::ops::Range;
 
@@ -44,82 +49,157 @@ pub(super) fn decode_bundle(frame: &[u8], body: Range<usize>) -> Result<DdlBundl
 
 /// DDL_TXN: apply a bundle of system-family batches as one durable SAL zone;
 /// a refused bundle leaves the catalog as it was. Returns the zone LSN.
-///
-/// The body runs under the catalog write, and the apply lock, so no tick is in
-/// flight, every broadcast DdlSync lands between epochs, and no checkpoint,
-/// which holds the lock from its base round through its ephemeral round, runs
-/// inside the DDL.
-///
-/// The bundle is applied and its zone laid out under one hold of the SAL lock,
-/// with no await between: a bundle the catalog or the log refuses is negated in
-/// master memory there, so no system flush sees a row no zone carries.
 pub(super) async fn handle_ddl_txn(shared: &Shared, frame: &[u8], body: Range<usize>) -> Result<u64, WireFault> {
+    shared.follower_refusal()?;
     // Decoded up front, before any lock.
     let families = decode_bundle(frame, body)?;
-    let unique_creates = families.unique_index_creates();
-    // A view reading the clock is computed against the time of its creation,
-    // not the one the clock held when nothing read it, or no time at all.
-    // Ahead of the catalog write: a step takes the catalog read, and the tick
-    // below takes the step before the view exists.
-    if families.circuit_scans(gnitz_wire::CLOCK.id) {
-        super::clock::advance(shared).await?;
+    let zone = CatalogZone {
+        scans_clock: families.circuit_scans(gnitz_wire::CLOCK.id),
+        creates_views: families.get(SysFamily::Circuit).is_some(),
+        unique_creates: families.unique_index_creates(),
+    };
+    zone.run(shared, |cat, sink| cat.apply_bundle(families, sink)).await
+}
+
+/// [`CatalogEngine::apply_replicated`] as one zone of this server's, under
+/// the protocol a DDL's zone runs under; each group is checked against its
+/// family's schema first.
+pub(super) async fn apply_replicated(
+    shared: &Shared,
+    groups: Vec<(SysFamily, Batch)>,
+    followed: Option<(u64, u64)>,
+) -> Result<(), WireFault> {
+    for (family, batch) in &groups {
+        if *batch.schema() != *family.schema() {
+            return Err(format!("replicated rows of {} under another layout", family.name()).into());
+        }
     }
-
-    // A checkpoint already queued, or due before the writes queued with this
-    // settle, finishes before the catalog write holds off readers.
-    shared.committer.settle().await;
-    let catalog = shared.catalog_rwlock.write().await;
-    // Every writer holds a catalog read until its fdatasync, so none is queued:
-    // a checkpoint due now runs, and the DDL's groups start on a log below the
-    // threshold. Ahead of the apply lock, which that checkpoint takes.
-    shared.committer.settle().await;
-    let applies = shared.dispatcher.apply_lock().await;
-
-    // Pre-flight every unique index of the bundle, then apply it and make its
-    // zone durable. Every `Err` leaves the catalog as it was.
-    let committed = async {
-        // Pre-flight global uniqueness for every unique secondary index in this
-        // bundle before opening the zone or mutating the catalog, so a
-        // violation needs no rollback.
-        for &(owner_id, cols) in &unique_creates {
-            validate::validate_unique_index_create(&shared.dispatcher, owner_id, cols).await?;
-        }
-        // Before the views exist: a tick owed now carries rows pushed ahead of
-        // them, and a stream's must not reach them.
-        if families.get(SysFamily::Circuit).is_some() {
-            shared.dispatcher.tick(&applies).await?;
-        }
+    // `sequences` rows alone — an id allocation, a SERIAL reservation, or no
+    // rows, which records the position only — change no relation: laid out as
+    // an allocation is, under the SAL lock alone.
+    if groups.iter().all(|(family, _)| *family == SysFamily::Sequence) {
         let mut excl = shared.dispatcher.sal().lock().await;
-        let (applied, zone_lsn) = shared
+        shared
             .dispatcher
-            .emit_zone(&mut excl, |cat, sink| cat.apply_bundle(families, sink))?;
-        // The families whose groups landed above the cut are owed the tick
-        // that follows the backfill, even when the zone dropped every view that
-        // scanned them; `applies` keeps every other emit from taking them first.
-        for &family in &applied.held_above {
-            shared.dispatcher.owe(&excl, family, 0);
-        }
-        drop(excl);
-        shared.dispatcher.sal().durable_through(zone_lsn).await;
-        Ok::<_, WireFault>((applied, zone_lsn))
+            .emit_zone(&mut excl, |cat, sink| cat.apply_replicated(groups, followed, sink))?;
+        return Ok(());
     }
-    .await;
-    // Release the pre-flight's index claims, committed or not, while the DDL
-    // still holds the apply lock. The release follows the zone in the log, so
-    // a worker enters the catalog's claim on an index the DDL created before it
-    // drops the pre-flight's. A claim left standing would keep an index no
-    // catalog row owns, whose directory the next checkpoint's sweep removes
-    // from under it.
-    if !unique_creates.is_empty()
-        && let Err(e) = shared.dispatcher.command(Read::ReleasePreflight).await
-    {
-        gnitz_fatal_abort!("releasing the unique-index pre-flight's claims failed: {}", e.text);
-    }
-    let (applied, zone_lsn) = committed?;
+    let circuits = || (groups.iter()).filter(|(family, _)| *family == SysFamily::Circuit);
+    let zone = CatalogZone {
+        scans_clock: circuits().any(|(_, rows)| circuits_scan(rows, gnitz_wire::CLOCK.id)),
+        creates_views: circuits().next().is_some(),
+        unique_creates: Vec::new(),
+    };
+    zone.run(shared, |cat, sink| cat.apply_replicated(groups, followed, sink))
+        .await
+        .map(drop)
+}
 
+/// What the protocol of a catalog zone that may change the DAG needs to know
+/// of it ahead of its apply.
+struct CatalogZone {
+    /// A circuit it creates scans the clock.
+    scans_clock: bool,
+    /// It holds circuit rows.
+    creates_views: bool,
+    /// Every unique index it creates, pre-flighted before the apply.
+    unique_creates: Vec<(u64, PkColList)>,
+}
+
+impl CatalogZone {
+    /// Apply the zone through `apply` and make it durable; returns its LSN.
+    ///
+    /// The body runs under the catalog write, and the apply lock, so no tick
+    /// is in flight, every broadcast DdlSync lands between epochs, and no
+    /// checkpoint, which holds the lock from its base round through its
+    /// ephemeral round, runs inside it.
+    ///
+    /// The zone is applied and laid out under one hold of the SAL lock, with
+    /// no await between: a zone the catalog or the log refuses is negated in
+    /// master memory there, so no system flush sees a row no zone carries.
+    async fn run(
+        self,
+        shared: &Shared,
+        apply: impl FnOnce(&mut CatalogEngine, &mut ZoneSink<'_>) -> Result<AppliedDdl, ZoneError>,
+    ) -> Result<u64, WireFault> {
+        // A view reading the clock is computed against the time of its
+        // creation, not the one the clock held when nothing read it, or no
+        // time at all. Ahead of the catalog write: a step takes the catalog
+        // read, and the tick below takes the step before the view exists.
+        if self.scans_clock {
+            super::clock::advance(shared).await?;
+        }
+
+        // A checkpoint already queued, or due before the writes queued with
+        // this settle, finishes before the catalog write holds off readers.
+        shared.committer.settle().await;
+        let catalog = shared.catalog_rwlock.write().await;
+        // Every writer holds a catalog read until its fdatasync, so none is
+        // queued: a checkpoint due now runs, and the zone's groups start on a
+        // log below the threshold. Ahead of the apply lock, which that
+        // checkpoint takes.
+        shared.committer.settle().await;
+        let applies = shared.dispatcher.apply_lock().await;
+
+        // Pre-flight every unique index, then apply the zone and make it
+        // durable. Every `Err` leaves the catalog as it was.
+        let committed = async {
+            // Pre-flight global uniqueness for every unique secondary index
+            // before opening the zone or mutating the catalog, so a violation
+            // needs no rollback.
+            for &(owner_id, cols) in &self.unique_creates {
+                validate::validate_unique_index_create(&shared.dispatcher, owner_id, cols).await?;
+            }
+            // Before the views exist: a tick owed now carries rows pushed ahead
+            // of them, and a stream's must not reach them.
+            if self.creates_views {
+                shared.dispatcher.tick(&applies).await?;
+            }
+            let mut excl = shared.dispatcher.sal().lock().await;
+            let (applied, zone_lsn) = shared.dispatcher.emit_zone(&mut excl, apply)?;
+            // The families whose groups landed above the cut are owed the tick
+            // that follows the backfill, even when the zone dropped every view
+            // that scanned them; `applies` keeps every other emit from taking
+            // them first.
+            for &family in &applied.held_above {
+                shared.dispatcher.owe(&excl, family, 0);
+            }
+            drop(excl);
+            shared.dispatcher.sal().durable_through(zone_lsn).await;
+            Ok::<_, WireFault>((applied, zone_lsn))
+        }
+        .await;
+        // Release the pre-flight's index claims, committed or not, while the
+        // zone's driver still holds the apply lock. The release follows the
+        // zone in the log, so a worker enters the catalog's claim on an index
+        // the zone created before it drops the pre-flight's. A claim left
+        // standing would keep an index no catalog row owns, whose directory the
+        // next checkpoint's sweep removes from under it.
+        if !self.unique_creates.is_empty()
+            && let Err(e) = shared.dispatcher.command(Read::ReleasePreflight).await
+        {
+            gnitz_fatal_abort!("releasing the unique-index pre-flight's claims failed: {}", e.text);
+        }
+        let (applied, zone_lsn) = committed?;
+        after_zone(shared, &applies, &applied).await;
+
+        if DDL_HOLD_FOR_CHECKPOINT.take_once() {
+            park_until(shared, "ddl hold", || applies.contended()).await;
+        }
+        drop((catalog, applies));
+        Ok(zone_lsn)
+    }
+}
+
+/// What follows an applied catalog zone, whoever wrote it: the per-relation
+/// state its drops reclaim, the fill of every view it created, and the tick
+/// that brings its rows, and every commit laid out before it, to the views.
+/// The zone is laid out, so a failure here is no refusal: the process aborts,
+/// and the boot rebuild refills what it left.
+async fn after_zone(shared: &Shared, applies: &WriteGuard<ApplyLock>, applied: &AppliedDdl) {
     // Every per-relation state a durable DROP reclaims. Every table lock is
-    // taken under a catalog read guard, so the catalog write guard held here
-    // proves no task holds or awaits a lock being removed.
+    // taken under a catalog read guard, so the catalog write guard the caller
+    // holds proves no task holds or awaits a lock being removed.
     for &id in &applied.dropped_relations {
         shared.writes.forget(id);
         shared.dispatcher.forget_relation(id);
@@ -127,33 +207,23 @@ pub(super) async fn handle_ddl_txn(shared: &Shared, frame: &[u8], body: Range<us
     for &(owner_id, cols) in &applied.dropped_indexes {
         shared.writes.checks.unique_filter_remove(owner_id, cols);
     }
-
-    // Populate every new view. A post-fsync Err cannot be rolled back (the CREATE
-    // is durable), so abort — restart's boot rebuild refills it.
     if let Err(e) = shared
         .dispatcher
-        .backfill_views_in_dep_order(&applies, &applied.created_views)
+        .backfill_views_in_dep_order(applies, &applied.created_views)
         .await
     {
-        gnitz_fatal_abort!("live CREATE VIEW backfill failed after the CREATE was made durable: {e}");
+        gnitz_fatal_abort!("the backfill of a view created by a laid-out catalog zone failed: {e}");
     }
-
     // After the backfill: a new view has read the sealed families, and their
     // rows reach the views that already scanned them. The tick takes whatever
     // user commit is pending too: every writer holds a catalog read until its
-    // fdatasync, so each of those was laid out before this DDL.
-    if let Err(e) = shared.dispatcher.tick(&applies).await {
-        gnitz_fatal_abort!("catalog tick failed after the DDL was made durable: {e}");
+    // fdatasync, so each of those was laid out before this zone.
+    if let Err(e) = shared.dispatcher.tick(applies).await {
+        gnitz_fatal_abort!("catalog tick failed after a catalog zone was laid out: {e}");
     }
     // Any DDL may change what a parked sync reads: a view dropped, a source's
     // token reset, catalog rows a view scans.
     shared.dispatcher.wake_watches();
-
-    if DDL_HOLD_FOR_CHECKPOINT.take_once() {
-        park_until(shared, "ddl hold", || applies.contended()).await;
-    }
-    drop((catalog, applies));
-    Ok(zone_lsn)
 }
 
 /// Allocate `count` contiguous catalog object ids and return the first. The
@@ -166,6 +236,7 @@ pub(super) async fn handle_ddl_txn(shared: &Shared, frame: &[u8], body: Range<us
 /// or through a checkpoint, and either makes this zone durable first. An allocation a crash loses was used by no
 /// durable row, and a client drops its allocated ids with its connection.
 pub(super) async fn allocate_ids(shared: &Shared, count: u64) -> Result<u64, WireFault> {
+    shared.follower_refusal()?;
     let mut excl = shared.dispatcher.sal().lock().await;
     let (base, _) = shared
         .dispatcher
@@ -182,6 +253,7 @@ pub(super) async fn allocate_ids(shared: &Shared, count: u64) -> Result<u64, Wir
 /// either makes this zone durable first. An advance a crash loses was used by no
 /// durable row, and a client drops its reserved ids with its connection.
 pub(super) async fn reserve_serial_range(shared: &Shared, seq: Target, count: u64) -> Result<u64, WireFault> {
+    shared.follower_refusal()?;
     // A read guard holds the token and the sequence's table against a DDL; the
     // SAL lock orders reservations among themselves, and everything under it is
     // synchronous.

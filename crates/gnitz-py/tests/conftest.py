@@ -10,6 +10,7 @@ from gnitz import aio
 from gnitz.testing import fresh_schema
 from _paths import REPO_ROOT
 from _uid import uid
+from _replication import check, follower_of, primary
 from _serverproc import MULTI, SWEEP_ENV, ServerProc
 
 _TMP_DIR = str(REPO_ROOT / "tmp")
@@ -34,6 +35,14 @@ os.environ.setdefault("PYTEST_DEBUG_TEMPROOT", _TMP_DIR)
 # So while it is set, each test, and each module's shared client, is served by a
 # fresh server of its own rather than the session's.
 _RECORDING = bool(os.environ.get("GNITZ_RECORD_FRAMES"))
+
+# `GNITZ_E2E_FOLLOWER=1` (`make e2e-follower`) runs a follower beside the
+# session server, at another worker count, and holds it to the session server
+# before each test's schema is dropped: every catalog family and every base
+# table, weights included. The views are left out: the suite's views read
+# streams, `NOW()` and floats, which a follower may hold differently by design.
+_FOLLOWING = os.environ.get("GNITZ_E2E_FOLLOWER") == "1"
+_session_follower = {"proc": None, "leader": None}
 
 # AF_UNIX caps sun_path at 108 bytes including the NUL, and the failure is an
 # opaque errno rather than a message naming the path. Every socket the suite
@@ -126,6 +135,17 @@ def _boot_session_server(srv, tmp_path_factory):
         shutil.rmtree(os.path.dirname(srv.data_dir), ignore_errors=True)
     srv.data_dir = str(tmp_path_factory.mktemp("d") / "data")
     srv.start()
+    if _FOLLOWING:
+        old = _session_follower["proc"]
+        if old is not None:
+            old.stop()
+            shutil.rmtree(os.path.dirname(old.data_dir), ignore_errors=True)
+        follower = follower_of(
+            srv, str(tmp_path_factory.mktemp("f") / "data"), os.path.join(os.path.dirname(srv.sock_path), "f.sock")
+        )
+        follower.start(workers=max(1, srv.workers - 1))
+        _session_follower["proc"] = follower
+        _session_follower["leader"] = srv
 
 
 @pytest.fixture(scope="session")
@@ -134,8 +154,12 @@ def _srv(tmp_path_factory, _sock_path):
     output goes to `tmp/server_debug.log` and its workers' logs are copied to
     `tmp/last_worker_N.log` at the end, so both outlive the run."""
     srv = ServerProc(None, _sock_path(), log_path=_LOG_PATH)
+    if _FOLLOWING:
+        primary(srv, retain="1GB")
     _boot_session_server(srv, tmp_path_factory)
     yield srv
+    if _session_follower["proc"] is not None:
+        _session_follower["proc"].stop()
     for i in range(srv.workers):
         src = os.path.join(srv.data_dir, f"worker_{i}.log")
         if os.path.exists(src):
@@ -213,9 +237,18 @@ def server(server_proc):
     return server_proc.target
 
 
+@contextlib.contextmanager
 def _in_fresh_schema(target, prefix):
-    """`fresh_schema` under a name no other test of the session uses."""
-    return fresh_schema(target, prefix + uid())
+    """`fresh_schema` under a name no other test of the session uses; under
+    `GNITZ_E2E_FOLLOWER`, the session follower is held to the server before
+    the schema is dropped."""
+    with fresh_schema(target, prefix + uid()) as conn:
+        yield conn
+        follower = _session_follower["proc"]
+        leader = _session_follower["leader"]
+        # Only the session server is followed; a module's own server is not.
+        if follower is not None and follower.proc is not None and target in (leader.sock_path, leader.target):
+            check(leader, follower, views=False)
 
 
 @pytest.fixture

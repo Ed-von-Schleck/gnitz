@@ -128,6 +128,8 @@ pub(crate) enum Request<'a> {
     SnapshotClose(u64),
     /// BACKUP into the backup directory's entry of this name.
     Backup(&'a str),
+    /// PROMOTE: stop following, and take writes.
+    Promote,
 }
 
 /// One request in flight, or a pushed train: how its reply decodes, the reply
@@ -140,6 +142,15 @@ enum Slot {
     /// RESOLVE: the descriptor, or `None` when no such relation exists.
     /// Uncorrelated on the wire, because the request names no id.
     Resolve { to: Promise<Option<Arc<RelDescriptor>>> },
+    /// A control-only reply, answered with its whole header: what a
+    /// replication verb's answer carries in more words than `arg0`.
+    Header { to: Promise<ControlHeader> },
+    /// REPL_POLL: its zones so far, answered at the terminal, which names the
+    /// position reached.
+    Repl {
+        train: crate::repl::ReplTrain,
+        to: Promise<crate::repl::ReplReply>,
+    },
     /// A reply of rows, one relation's train at a time: `train` is the one in
     /// progress, and `to` what its terminal answers.
     Rows { train: Train, to: RowsTo },
@@ -187,7 +198,7 @@ enum RowsTo {
 
 /// One relation's train, decoded under the schema its request named when it
 /// terminates.
-struct Train {
+pub(crate) struct Train {
     tid: u64,
     schema: Arc<Schema>,
     /// The continuation frames' blocks, undecoded until the train terminates
@@ -198,7 +209,7 @@ struct Train {
 }
 
 impl Train {
-    fn new(tid: u64, schema: &Arc<Schema>) -> Self {
+    pub(crate) fn new(tid: u64, schema: &Arc<Schema>) -> Self {
         Train {
             tid,
             schema: Arc::clone(schema),
@@ -211,7 +222,7 @@ impl Train {
     /// A continuation frame's is held, the frame owned, since a borrowed one
     /// lives in the transport window; the terminal frame's is decoded by
     /// [`Self::finish`], behind the held ones.
-    fn take(
+    pub(crate) fn take(
         &mut self,
         frame: &mut FrameBytes<'_>,
         block: std::ops::Range<usize>,
@@ -228,8 +239,12 @@ impl Train {
 
     /// The train's rows: the held blocks, then the terminal frame's block
     /// `last`.
-    fn finish(&mut self, last: Option<FrameBlock<'_>>) -> Result<ZSetBatch, ProtocolError> {
+    pub(crate) fn finish(&mut self, last: Option<FrameBlock<'_>>) -> Result<ZSetBatch, ProtocolError> {
         decode_wal_blocks(std::mem::take(&mut self.held), last, &self.schema)
+    }
+
+    pub(crate) fn schema(&self) -> &Arc<Schema> {
+        &self.schema
     }
 }
 
@@ -467,6 +482,7 @@ impl Session {
             Request::SnapshotOpen => (ClientVerb::SnapshotOpen, none, 0, &[]),
             Request::SnapshotClose(id) => (ClientVerb::SnapshotClose, none, id, &[]),
             Request::Backup(name) => (ClientVerb::Backup, none, 0, name.as_bytes()),
+            Request::Promote => (ClientVerb::Promote, none, 0, &[]),
             Request::DdlTxn(families) => {
                 let blocks = families.iter().map(|(family, b)| (*family, b.regions()));
                 self.enqueue(Slot::Ack { tid: 0, to }, |t| {
@@ -503,6 +519,30 @@ impl Session {
         let (to, sent) = promise();
         let frame = control_frame(ClientVerb::Resolve, Target::from(0), 0, qname.as_bytes());
         self.enqueue(Slot::Resolve { to }, frame);
+        sent
+    }
+
+    /// A control-only `verb` request of `arg0`, `arg1` and `blob`, answered
+    /// with its reply's whole header.
+    pub(crate) fn submit_header(&mut self, verb: ClientVerb, arg0: u64, arg1: u64, blob: &[u8]) -> Sent<ControlHeader> {
+        let (to, sent) = promise();
+        let hdr = ControlHeader {
+            arg0,
+            arg1,
+            ..ControlHeader::naming(verb, Target::from(0), 0)
+        };
+        self.enqueue(Slot::Header { to }, move |t| {
+            t.frame(|out| append_frame(out, &hdr, blob, None))
+        });
+        sent
+    }
+
+    /// REPL_POLL of `poll`.
+    pub(crate) fn submit_repl_poll(&mut self, poll: &gnitz_wire::repl::ReplPoll) -> Sent<crate::repl::ReplReply> {
+        let (to, sent) = promise();
+        let blob = poll.encode();
+        let slot = Slot::Repl { train: Default::default(), to };
+        self.enqueue(slot, control_frame(ClientVerb::ReplPoll, Target::from(0), 0, &blob));
         sent
     }
 
@@ -892,7 +932,7 @@ impl Slot {
             Slot::Ack { tid, .. } | Slot::Pushed { tid, .. } => Some(*tid),
             Slot::DeltaPoll { views, at, .. } => Some(views[*at]),
             Slot::Rows { train, .. } => Some(train.tid),
-            Slot::Resolve { .. } => None,
+            Slot::Resolve { .. } | Slot::Header { .. } | Slot::Repl { .. } => None,
         };
         if let Some(fault) = ctrl.fault(&buf) {
             let refused = ClientError::Refused(fault);
@@ -918,6 +958,12 @@ impl Slot {
             return Err(out_of_order(want, named));
         }
         match (&mut *self, ctrl.data.clone()) {
+            // A replication piece carries its member's shape record whether or
+            // not it carries rows.
+            (Slot::Repl { train, .. }, block) if ctrl.hdr.flags.continuation => {
+                let piece = gnitz_wire::repl::Piece::read(&ctrl.hdr).map_err(ProtocolError::DecodeError)?;
+                train.take(piece, &mut buf, ctrl.blob.clone(), block)?;
+            }
             (_, None) => {}
             (Slot::DeltaPoll { at, first, .. }, Some(block)) => {
                 if let Some(blocks) = polls.reading.get_mut(&kept_as(*first, *at)) {
@@ -930,7 +976,7 @@ impl Slot {
                 }
             }
             (Slot::Rows { train, .. }, Some(r)) => train.take(&mut buf, r, ctrl.hdr.flags.continuation)?,
-            (Slot::Ack { .. } | Slot::Resolve { .. }, Some(_)) => {
+            (Slot::Ack { .. } | Slot::Resolve { .. } | Slot::Header { .. } | Slot::Repl { .. }, Some(_)) => {
                 return Err(ProtocolError::DecodeError(
                     "a data block on a reply that carries no rows".into(),
                 ));
@@ -957,6 +1003,8 @@ impl Slot {
         };
         match self {
             Slot::Ack { to, .. } => to.fulfil(Ok(ctrl.hdr.arg0)),
+            Slot::Header { to } => to.fulfil(Ok(ctrl.hdr)),
+            Slot::Repl { train, to } => to.fulfil(Ok(train.finish(ctrl.hdr.arg0)?)),
             Slot::Resolve { to } => to.fulfil(Ok(resolve_descriptor(&ctrl, &buf)?)),
             Slot::Rows { train, to } => {
                 // The frame is taken out of `buf`, so a frame the transport handed over whole
@@ -1008,6 +1056,8 @@ impl Slot {
     fn fail(&mut self, why: ClientError, polls: &mut Polls) {
         match self {
             Slot::Ack { to, .. } => to.fulfil(Err(why)),
+            Slot::Header { to } => to.fulfil(Err(why)),
+            Slot::Repl { to, .. } => to.fulfil(Err(why)),
             Slot::Resolve { to } => to.fulfil(Err(why)),
             Slot::Rows { to, .. } => match to {
                 RowsTo::Scan(to) => to.fulfil(Err(why)),

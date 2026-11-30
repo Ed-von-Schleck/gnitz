@@ -420,7 +420,7 @@ impl GnitzClient {
     /// The whole catalog, read at one cut.
     pub async fn catalog(&mut self) -> Result<Catalog, ClientError> {
         let families = self.sys_cut(CATALOG_FAMILIES, ReadBound::None).await?;
-        Ok(Catalog::decode(&families)?)
+        Ok(Catalog::decode(families.each_ref())?)
     }
 
     // ── Schemas and relations ──────────────────────────────────────────────

@@ -174,6 +174,7 @@ fn walk_frame(root: &[u8], frame: &[u8], ctrl: DecodedControl, anatomy: &mut Ana
         ClientVerb::SnapshotPage => {
             attempt(root, anatomy, || gnitz_wire::snapshot::PageRequest::decode(blob)).and(None)
         }
+        ClientVerb::ReplPoll => attempt(root, anatomy, || gnitz_wire::repl::ReplPoll::decode(blob)).and(None),
         // A push's blob is its rows' shape record. A multi-item prologue's blob
         // is empty; its items carry the records.
         ClientVerb::Push | ClientVerb::PushTxn if !blob.is_empty() => {
@@ -191,6 +192,9 @@ fn walk_frame(root: &[u8], frame: &[u8], ctrl: DecodedControl, anatomy: &mut Ana
         | ClientVerb::AllocIds
         | ClientVerb::SnapshotOpen
         | ClientVerb::SnapshotClose
+        | ClientVerb::ReplOpen
+        | ClientVerb::ReplStatus
+        | ClientVerb::Promote
         | ClientVerb::Backup
         | ClientVerb::DeltaPoll
         | ClientVerb::ScanMulti => None,

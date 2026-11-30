@@ -29,6 +29,7 @@
 - [Security](ops/security.md)
 - [Configuration](ops/configuration.md)
 - [Backup and upgrades](ops/backup.md)
+- [Replication and failover](ops/replication.md)
 
 # Clients
 

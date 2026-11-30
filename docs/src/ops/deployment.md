@@ -4,8 +4,8 @@ A server is one process tree on one host: a *master* process, which accepts
 clients and coordinates, and a number of *worker* processes, each holding a
 share of every table's rows and maintaining the views over that share. It
 keeps its data in a data directory and listens on a Unix socket, and
-optionally on a TLS address. There is no replication or failover: a server
-is the only copy of its data, apart from [backups](backup.md).
+optionally on a TLS address. A second server can keep a copy of it and take
+over when it is lost: see [Replication and failover](replication.md).
 
 ```sh
 gnitz-server --workers=auto /var/lib/gnitz /run/gnitz/gnitz.sock

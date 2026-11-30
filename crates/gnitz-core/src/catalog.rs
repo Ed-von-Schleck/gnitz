@@ -7,17 +7,18 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 
 use gnitz_wire::{
     CatalogColumn, Circuit, CircuitRow, ColTabRow, ColumnDef, FkRef, IdxTabRow, PkColList, RelClass, SYSTEM_SCHEMA,
     SchemaTabRow, SysFamily, TableProps, TableTabRow, ViewParts, ViewProps, ViewTabRow, qualified_key,
 };
 
-use crate::{ProtocolError, RelName, ZSetBatch};
+use crate::{ProtocolError, RelName, Schema, ZSetBatch};
 
 /// The families a [`Catalog`] is decoded from, in the order
 /// [`Catalog::decode`] takes their rows.
-pub(crate) const CATALOG_FAMILIES: [SysFamily; 6] = [
+pub const CATALOG_FAMILIES: [SysFamily; 6] = [
     SysFamily::Schema,
     SysFamily::Table,
     SysFamily::View,
@@ -69,6 +70,13 @@ impl CatalogRelation {
             reads: Vec::new(),
             definition: Vec::new(),
         }
+    }
+
+    /// The layout its store holds its rows in: every column, dropped ones
+    /// included.
+    pub fn stored_schema(&self) -> Result<Arc<Schema>, String> {
+        let columns = self.columns.iter().map(|c| c.def.clone()).collect();
+        Ok(Arc::new(Schema::from_parts(columns, self.pk.as_slice())?))
     }
 
     /// What this relation is, as a RESOLVE of it answers.
@@ -149,7 +157,7 @@ impl Catalog {
 
     /// Decode the live rows of the [`CATALOG_FAMILIES`], read at one cut and in
     /// that order.
-    pub(crate) fn decode(families: &[ZSetBatch; CATALOG_FAMILIES.len()]) -> Result<Catalog, ProtocolError> {
+    pub fn decode(families: [&ZSetBatch; CATALOG_FAMILIES.len()]) -> Result<Catalog, ProtocolError> {
         let [schemas, tables, views, columns, indices, circuits] = families;
 
         let mut schema_names: HashMap<u64, String> = HashMap::new();

@@ -30,9 +30,8 @@ mod order;
 use std::fmt;
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
 
-use gnitz_core::{CatalogRelation, ClientError, DEFAULT_PAGE_ROWS, GnitzClient, RelName, Schema, ZSetBatch};
+use gnitz_core::{CatalogRelation, ClientError, DEFAULT_PAGE_ROWS, GnitzClient, RelName, ZSetBatch};
 use gnitz_foundation::posix_io::{create_dir_all_durable, fsync_dir, write_file_durable};
 use gnitz_wire::{PUBLIC_SCHEMA, RelClass, SYSTEM_SCHEMA, WireConflictMode};
 
@@ -230,7 +229,7 @@ async fn dump_rows(
     path: &Path,
 ) -> Result<u64, DumpError> {
     // Dropped columns included; the file has the visible ones.
-    let schema = stored_schema(rel)?;
+    let schema = rel.stored_schema()?;
     let mut file = columns::create(path, &schema)?;
     client
         .snapshot_read(snapshot, rel.id, &schema, DEFAULT_PAGE_ROWS, |batch| {
@@ -238,12 +237,6 @@ async fn dump_rows(
         })
         .await?;
     columns::finish(file)
-}
-
-/// The layout table `rel`'s store holds its rows in.
-fn stored_schema(rel: &CatalogRelation) -> Result<Arc<Schema>, DumpError> {
-    let columns = rel.columns.iter().map(|c| c.def.clone()).collect();
-    Ok(Arc::new(Schema::from_parts(columns, rel.pk.as_slice())?))
 }
 
 /// Restore the dump in `dir` into the database `client` is connected to.
@@ -314,7 +307,7 @@ pub async fn restore(client: &mut GnitzClient, dir: &Path) -> Result<Summary, Du
 
 /// Push the rows of the table file `path` into restored table `rel`.
 async fn restore_rows(client: &mut GnitzClient, rel: &CatalogRelation, path: &Path) -> Result<u64, DumpError> {
-    let schema = &stored_schema(rel)?;
+    let schema = &rel.stored_schema()?;
     let mut groups = columns::open(path, schema)?;
     // The columns that reference this table's own key.
     let refs: Vec<usize> = rel

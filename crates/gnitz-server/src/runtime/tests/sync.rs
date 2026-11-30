@@ -33,7 +33,8 @@ fn a_wake_queue_hands_out_every_value_before_its_end() {
 }
 
 /// Raising a level wakes each waiter at or below it once, keeps none of them
-/// and leaves the rest parked; a raise at or below the level moves nothing.
+/// and leaves the rest parked; a raise at or below the level moves nothing. A
+/// waiter that parks again keeps one entry, whoever parked in between.
 #[test]
 fn a_raised_level_wakes_the_waiters_at_or_below_it_and_no_other() {
     let level = Level::default();
@@ -43,8 +44,10 @@ fn a_raised_level_wakes_the_waiters_at_or_below_it_and_no_other() {
     let woken = || [w5.count(), w9.count()];
 
     assert_eq!((poll(0), poll(1)), (Poll::Pending, Poll::Pending));
+    assert_eq!((poll(0), poll(1)), (Poll::Pending, Poll::Pending));
+    assert_eq!(level.waiters.borrow().len(), 2);
     level.raise(7);
-    assert_eq!(woken(), [1, 0]);
+    assert_eq!(woken(), [1, 0], "once, though it parked twice");
     assert_eq!((poll(0), poll(1)), (Poll::Ready(()), Poll::Pending));
 
     level.raise(6);
@@ -52,7 +55,7 @@ fn a_raised_level_wakes_the_waiters_at_or_below_it_and_no_other() {
     assert_eq!(woken(), [1, 0]);
 
     level.raise(9);
-    assert_eq!(woken(), [1, 2], "once per time it parked");
+    assert_eq!(woken(), [1, 1], "once, though it parked twice");
     assert_eq!(poll(1), Poll::Ready(()));
     assert!(level.waiters.borrow().is_empty());
 }

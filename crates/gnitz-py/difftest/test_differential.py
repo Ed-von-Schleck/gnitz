@@ -8,6 +8,15 @@ transactions, and restart the server, gracefully or by SIGKILL; `check`
 compares every table and view, and `adhoc_read` a plain SELECT. Reading is
 a rule of its own, so a tick can carry any number of commits.
 
+With a follower (`DIFFTEST_FOLLOWER=1`) every example also runs one, at a
+worker count of its own, and `check` holds it to the references as it holds
+the primary, once it has applied every write the primary acknowledged; a
+relation reading a stream is left out, since a follower is sent no stream's
+rows. Rules restart the follower, and fail over to it: promote it, stop the
+primary, and follow the promoted server with a new follower. A sweep's
+primary keeps one epoch of its log, so a follower that falls behind reads
+the whole database again.
+
 The verdict is Postgres's answer when Postgres runs, else the other references'
 agreed one; a reference that disagrees with it is a harness finding, never
 gnitz's. Results compare as Z-sets: a view's rows with their weights against
@@ -26,7 +35,10 @@ from fractions import Fraction
 from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, initialize, precondition, rule, run_state_machine_as_test
 
+import gnitz
+
 import gen as G
+from _replication import RETAIN, caught_up, follower_of, primary
 from _serverproc import SWEEP_ENV, ServerProc
 from engines import EngineError, GnitzEngine, norm_row, run_script, runs
 from report import STATS, GnitzFinding, HarnessFinding, write_repro
@@ -99,6 +111,8 @@ class Differential(RuleBasedStateMachine):
         self.history: list[dict] = []
         self.n = 0
         self.gnitz = None
+        # The server following `gnitz`, when the session runs one.
+        self.follower = None
         self.broken = False
         self.stream_seq = 0
         # Statements that changed something, and their count at the last boot
@@ -217,13 +231,16 @@ class Differential(RuleBasedStateMachine):
         reads = {t.name} | self.constrained_by(t)
         self.judge("write", got, self.on_refs(step, lambda d: d.write(w), reads, {t.name}))
 
-    def compare(self, sql: str, render, reads: set[str], ordered: bool, what: str, refusable=False) -> bool:
-        """Read `sql` in gnitz and `render` in the references and hold one to
-        the other. A gnitz refusal is recorded when `refusable`, else a
-        finding; returns whether gnitz answered."""
+    def compare(self, sql: str, render, reads: set[str], ordered: bool, what: str, refusable=False,
+                engine=None) -> bool:
+        """Read `sql` in gnitz — `engine`, the primary unless given — and
+        `render` in the references and hold one to the other. A gnitz refusal
+        is recorded when `refusable`, else a finding; returns whether gnitz
+        answered."""
+        engine = engine or self.gnitz
         step = self.begin(sql)
         try:
-            got = self.gnitz.ordered(sql) if ordered else self.gnitz.bag(sql)
+            got = engine.ordered(sql) if ordered else engine.bag(sql)
         except EngineError as e:
             if str(e).startswith("GnitzDataError:"):
                 # An expression with no value, which the reference must raise too.
@@ -251,12 +268,33 @@ class Differential(RuleBasedStateMachine):
         return True
 
     def check_all(self):
+        self.check_relations(self.gnitz)
+        if self.follower is not None:
+            self.await_follower()
+            self.note("the follower, from here to the next note")
+            self.check_relations(self.follower, " on the follower")
+            self.note("the primary")
+        self.check_mark = self.mutations
+
+    def check_relations(self, engine, where=""):
+        """Hold `engine` to the references: every relation but a stream, and on
+        the follower, which is sent no stream's rows, every one reading one."""
         for rel in list(self.rels.values()):
             if rel.kind == "stream":
                 continue
+            if engine is self.follower and any(self.rels[s].kind == "stream" for s in rel.sources if s in self.rels):
+                continue
             sql = f"SELECT * FROM {rel.name}"
-            self.compare(sql, lambda d, sql=sql: sql, {rel.name} | rel.sources, False, rel.name)
-        self.check_mark = self.mutations
+            self.compare(sql, lambda d, sql=sql: sql, {rel.name} | rel.sources, False, rel.name + where,
+                         engine=engine)
+
+    def await_follower(self):
+        """Wait for the follower to apply every write the primary acknowledged."""
+        try:
+            caught_up(self.gnitz.proc.target, self.follower.proc.target)
+        except (AssertionError, gnitz.GnitzError) as e:
+            self.finding(GnitzFinding, f"the follower did not catch up: {e}\n--- follower log tail ---\n"
+                                       f"{self.follower.proc.log_tail()}")
 
     # ── lifecycle ───────────────────────────────────────────────────────────
 
@@ -271,18 +309,35 @@ class Differential(RuleBasedStateMachine):
             # The RAM tier spills at once, checkpoints come often, and a tick
             # fires on its own after a handful of rows.
             proc.extra_env = {**SWEEP_ENV, "GNITZ_TICK_COALESCE_ROWS": "4"}
+        if self.cfg.follower:
+            primary(proc, retain="1B" if sweep else RETAIN)
         proc.start(workers=workers)
         self.gnitz = GnitzEngine(proc)
         self.gnitz.connect()
         self.note(f"server: {workers} workers{', sweep' if sweep else ''}")
+        if self.cfg.follower:
+            self.start_follower(workers % 4 + 1)
+
+    def start_follower(self, workers):
+        """A follower of `gnitz` on a fresh data directory, itself keeping its
+        log, so a failover can follow it in turn."""
+        d = self.cfg.root / self.fresh("fo")
+        shutil.rmtree(d, ignore_errors=True)
+        d.mkdir(parents=True)
+        proc = primary(follower_of(self.gnitz.proc, str(d / "data"), str(d / "s.sock")))
+        proc.start(workers=workers)
+        self.follower = GnitzEngine(proc)
+        self.follower.connect()
+        self.note(f"follower: {workers} workers")
 
     def teardown(self):
         try:
             if self.gnitz is not None and not self.broken and self.mutations != self.check_mark:
                 self.check_all()
         finally:
-            if self.gnitz is not None:
-                self.gnitz.stop()
+            for engine in (self.follower, self.gnitz):
+                if engine is not None:
+                    engine.stop()
 
     @precondition(lambda self: self.mutations != self.boot_mark)
     @rule(graceful=st.booleans(), workers=st.integers(1, 4))
@@ -291,6 +346,10 @@ class Differential(RuleBasedStateMachine):
         self.note(f"restart ({'graceful' if graceful else 'SIGKILL'}) at {workers} workers")
         self.gnitz.proc.restart(graceful=graceful, workers=workers)
         self.gnitz.connect()
+        self.booted()
+
+    def booted(self):
+        """The server the references are held to has just booted."""
         # A boot empties every stream: what it ingested exists only as deltas.
         for s in self.of_kind("stream"):
             step = self.begin(f"-- boot: stream {s.name} holds nothing now")
@@ -298,6 +357,33 @@ class Differential(RuleBasedStateMachine):
         # What recovery left is worth a check, a further restart not yet.
         self.mutations += 1
         self.boot_mark = self.mutations
+
+    @precondition(lambda self: self.follower is not None and self.mutations != self.check_mark)
+    @rule(graceful=st.booleans(), workers=st.integers(1, 4))
+    @guarded
+    def restart_follower(self, graceful, workers):
+        self.note(f"follower restart ({'graceful' if graceful else 'SIGKILL'}) at {workers} workers")
+        self.follower.proc.restart(graceful=graceful, workers=workers)
+        self.follower.connect()
+
+    @precondition(lambda self: self.follower is not None)
+    @rule(workers=st.integers(1, 4))
+    @guarded
+    def failover(self, workers):
+        """Once the follower holds every acknowledged write, stop the primary,
+        promote the follower, and follow it with a new one."""
+        self.await_follower()
+        self.note("failover: the primary stops, the follower is promoted")
+        self.gnitz.stop()
+        try:
+            self.follower.conn.promote()
+        except gnitz.GnitzError as e:
+            self.finding(GnitzFinding, f"promoting the follower failed: {e}")
+        self.gnitz, self.follower = self.follower, None
+        # It boots as a primary from here on.
+        self.gnitz.proc.extra_args = [a for a in self.gnitz.proc.extra_args if not a.startswith("--follow=")]
+        self.booted()
+        self.start_follower(workers)
 
     # ── DDL ─────────────────────────────────────────────────────────────────
 

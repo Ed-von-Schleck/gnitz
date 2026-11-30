@@ -14,7 +14,7 @@ use std::io::Write;
 pub(super) fn workerless_committer(engine: CatalogEngine) -> (&'static Shared, impl Sized) {
     let (dispatcher, _) = test_dispatcher(0, engine);
     let reactor = dispatcher.reactor();
-    let (shared, requests, asks) = Shared::new(dispatcher, Duration::ZERO, None);
+    let (shared, requests, asks) = Shared::new(dispatcher, Duration::ZERO, None, None);
     reactor.spawn(committer::run(requests, shared));
     (shared, asks)
 }

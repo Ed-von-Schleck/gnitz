@@ -12,8 +12,8 @@ use super::codebook::Codebook;
 use super::encoding::*;
 use super::error::StorageError;
 use super::layout::*;
-use super::mmap::Mmap;
 use super::pk_filter;
+use gnitz_foundation::posix_io::Mmap;
 use gnitz_wire::{
     FIXED_REGION_BYTES, FixedInt, Heap, PkBuf, REG_NULL_BMP, REG_PAYLOAD_START, REG_PK, REG_WEIGHT, RowSource,
     read_u64_le,

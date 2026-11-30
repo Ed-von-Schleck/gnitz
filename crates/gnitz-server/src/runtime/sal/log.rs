@@ -4,6 +4,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io;
+use std::marker::PhantomData;
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -197,15 +198,14 @@ impl SalLog {
         unsafe { libc::madvise(base.cast(), len, libc::MADV_RANDOM) };
     }
 
-    /// The `len` ring bytes at `off`, or `None` when the ring does not hold
-    /// them all.
-    #[inline]
-    fn span(&self, off: usize, len: usize) -> Option<&[u8]> {
-        if off.checked_add(len)? > self.ring_len {
-            return None;
+    /// The ring as a read-only view.
+    #[inline(always)]
+    pub(super) fn ring(&self) -> Ring<'_> {
+        Ring {
+            ptr: self.ring,
+            len: self.ring_len,
+            _bytes: PhantomData,
         }
-        // SAFETY: bounded directly above.
-        Some(unsafe { std::slice::from_raw_parts(self.ring.add(off), len) })
     }
 
     /// The `len` ring bytes at `off`, to write.
@@ -275,13 +275,7 @@ impl SalLog {
     /// visible too (the publishing store lands last).
     #[inline]
     pub(super) fn prefix_word(&self, base: u64) -> u64 {
-        if base as usize + PREFIX_BYTES > self.ring_len {
-            return 0;
-        }
-        // SAFETY: bounded directly above, and aligned: `base` is 0 or the end
-        // of a group read off this ring, a multiple of `PREFIX_BYTES` whatever
-        // its directory says.
-        unsafe { word_atomic(self.ring, base as usize).load(Ordering::Acquire) }
+        self.ring().prefix_word(base)
     }
 
     /// Store the publication prefix word at `base`: 0 ends the log there, an
@@ -308,19 +302,90 @@ impl SalLog {
         word != 0 && word_epoch(word) == epoch
     }
 
-    /// The group of `epoch` whose header is at `cursor`, or `None` when the bytes
-    /// there are not one: a failed digest, a header naming another offset or
-    /// epoch, scalars the writer does not produce, or a size the mapping cannot
-    /// hold. Each bound precedes the read it guards.
-    ///
-    /// Reads header bytes without consulting the publication prefix. The caller
-    /// has seen a non-zero prefix word at `cursor`; on a live log, one carrying
-    /// `epoch`.
+    /// The group of `epoch` whose header is at `cursor`: see [`Ring::group_at`].
     ///
     /// Always inlined: the live drain reads every group through it, and as a
     /// call it hands the group back through memory.
     #[inline(always)]
     pub(super) fn group_at(&self, cursor: u64, epoch: u32) -> Option<SalMessage<'_>> {
+        self.ring().group_at(cursor, epoch)
+    }
+
+    /// Every group readable from offset 0 at `epoch`, up to the first that is not.
+    pub(super) fn walk(&self, epoch: u32) -> impl Iterator<Item = SalMessage<'_>> {
+        self.ring().walk(0, epoch)
+    }
+
+    /// Copy the ring's first `end` bytes into a new file at `path`, durably:
+    /// written beside it, synced, and renamed onto it, its directory synced. A
+    /// closed epoch's groups, kept for replication once the ring is rewound.
+    pub(super) fn copy_prefix(&self, end: u64, path: &std::path::Path) -> io::Result<()> {
+        let bytes = self
+            .ring()
+            .span(0, end as usize)
+            .ok_or_else(|| io::Error::other(format!("a ring prefix of {end} bytes")))?;
+        posix_io::write_file_durable(path, bytes, 0o644)
+    }
+}
+
+/// A read-only view of ring bytes: the live ring, or a closed epoch's copy.
+/// Every group a reader verifies, it verifies through here.
+#[derive(Clone, Copy)]
+pub(super) struct Ring<'a> {
+    ptr: *const u8,
+    len: usize,
+    _bytes: PhantomData<&'a [u8]>,
+}
+
+impl<'a> Ring<'a> {
+    /// The ring of `bytes`, which start at a group base aligned for an
+    /// `AtomicU64` unless there are none.
+    pub(super) fn of(bytes: &'a [u8]) -> Self {
+        debug_assert!(
+            bytes.is_empty() || bytes.as_ptr().addr().is_multiple_of(PREFIX_BYTES),
+            "a ring is word-aligned"
+        );
+        Ring {
+            ptr: bytes.as_ptr(),
+            len: bytes.len(),
+            _bytes: PhantomData,
+        }
+    }
+
+    /// The `len` ring bytes at `off`, or `None` when the ring does not hold
+    /// them all.
+    #[inline]
+    fn span(&self, off: usize, len: usize) -> Option<&'a [u8]> {
+        if off.checked_add(len)? > self.len {
+            return None;
+        }
+        // SAFETY: bounded directly above.
+        Some(unsafe { std::slice::from_raw_parts(self.ptr.add(off), len) })
+    }
+
+    /// The publication prefix word at `base`, or 0 when nothing was published
+    /// there or the ring does not hold it.
+    #[inline]
+    pub(super) fn prefix_word(&self, base: u64) -> u64 {
+        if base as usize + PREFIX_BYTES > self.len {
+            return 0;
+        }
+        // SAFETY: bounded directly above, and aligned: `base` is 0 or the end
+        // of a group read off this ring, a multiple of `PREFIX_BYTES` whatever
+        // its directory says.
+        unsafe { word_atomic(self.ptr, base as usize).load(Ordering::Acquire) }
+    }
+
+    /// The group of `epoch` whose header is at `cursor`, or `None` when the bytes
+    /// there are not one: a failed digest, a header naming another offset or
+    /// epoch, scalars the writer does not produce, or a size the ring cannot
+    /// hold. Each bound precedes the read it guards.
+    ///
+    /// Reads header bytes without consulting the publication prefix. The caller
+    /// has seen a non-zero prefix word at `cursor`; on a live log, one carrying
+    /// `epoch`.
+    #[inline(always)]
+    pub(super) fn group_at(&self, cursor: u64, epoch: u32) -> Option<SalMessage<'a>> {
         let hdr_off = cursor as usize + PREFIX_BYTES;
         let fixed = self.span(hdr_off, HDR_PREFIX)?.first_chunk()?;
         let hdr = self.span(hdr_off, header_len(fixed))?;
@@ -344,11 +409,11 @@ impl SalLog {
         })
     }
 
-    /// Every group readable from offset 0 at `epoch`, up to the first that is not.
-    /// Any non-zero prefix word counts as published: its epoch half is outside the
-    /// digest, and only the digested header's epoch decides.
-    pub(super) fn walk(&self, epoch: u32) -> impl Iterator<Item = SalMessage<'_>> {
-        let mut at = 0;
+    /// Every group readable from offset `from` at `epoch`, up to the first that
+    /// is not. Any non-zero prefix word counts as published: its epoch half is
+    /// outside the digest, and only the digested header's epoch decides.
+    pub(super) fn walk(self, from: u64, epoch: u32) -> impl Iterator<Item = SalMessage<'a>> {
+        let mut at = from;
         std::iter::from_fn(move || {
             if self.prefix_word(at) == 0 {
                 return None;

@@ -58,6 +58,8 @@ ends in `=*>` inside a transaction, and in `=!>` inside an aborted one.
 | `\! [COMMAND]` | Run a shell command. |
 | `\dump DIR`, `\restore DIR` | Dump the database into `DIR`, or restore a dump; see [Backup and upgrades](../ops/backup.md#dumps). |
 | `\backup NAME` | Have the server make a [backup](../ops/backup.md#backups) named `NAME`. |
+| `\replication` | Show the server's [replication](../ops/replication.md#watching-it) history and position. |
+| `\promote` | [Promote](../ops/replication.md#failover) a follower: it takes writes from then on. |
 
 ## `ON_ERROR_ROLLBACK`
 

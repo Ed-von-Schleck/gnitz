@@ -169,9 +169,9 @@ impl fmt::Display for DiskUsage {
             regions.sort_by_key(|&(_, &bytes)| std::cmp::Reverse(bytes));
             let shares: Vec<String> = regions
                 .iter()
-                .filter_map(|&((role, encoding), &bytes)| {
-                    let pct = bytes * 100 / t.bytes.max(1);
-                    (pct > 0).then(|| format!("{role} {encoding} {pct}%"))
+                .map(|&((role, encoding), &bytes)| match bytes * 100 / t.bytes.max(1) {
+                    0 => format!("{role} {encoding} <1%"),
+                    pct => format!("{role} {encoding} {pct}%"),
                 })
                 .collect();
             writeln!(

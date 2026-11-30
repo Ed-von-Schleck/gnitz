@@ -22,6 +22,8 @@ targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
 include = ["../../container/seccomp.json", "../../packaging/gnitz-server.service"]
 
 [dependencies]
+# The client a follower reads its primary through; no planner comes with it.
+gnitz-core.workspace = true
 gnitz-foundation.workspace = true
 gnitz-store.workspace = true
 gnitz-zset.workspace = true

@@ -137,25 +137,77 @@ impl CatalogEngine {
             }
             Err(cause) => cause,
         };
-        // Newest first: a group's hook reads what the groups before it registered.
+        Err(self.undo(zone, cause))
+    }
+
+    /// Negate what a refused write applied, newest first: a group's hook reads
+    /// what the groups before it registered.
+    fn undo(&mut self, zone: Vec<ZoneGroup>, cause: WireFault) -> ZoneError {
         let undone = zone
             .into_iter()
             .rev()
             .try_for_each(|g| self.apply_family(g.family, &g.batch.negated(), Landing::CUT));
-        Err(match undone {
+        match undone {
             Ok(()) => ZoneError::Refused(cause),
-            Err(e) => ZoneError::Diverged(format!("DDL refused ({cause}); undoing what it applied failed: {e}")),
-        })
+            Err(e) => ZoneError::Diverged(format!("catalog write refused ({cause}); undoing it failed: {e}")),
+        }
+    }
+
+    /// Apply catalog groups another server committed, each as it logged them —
+    /// its drop cascade already expanded, so neither prechecked nor expanded
+    /// again — in order, then record that this server applied through
+    /// `followed` (`None`: no position, as a bootstrap begins), each group laid
+    /// out through `sink` before it is applied. The `sequences` rows that are
+    /// each server's own are passed over. Undone as a refused
+    /// [`Self::apply_bundle`] is.
+    pub(crate) fn apply_replicated(
+        &mut self,
+        groups: Vec<(SysFamily, Batch)>,
+        followed: Option<(u64, u64)>,
+        sink: &mut ZoneSink<'_>,
+    ) -> Result<AppliedDdl, ZoneError> {
+        let mut groups: Vec<_> = (groups.into_iter())
+            .map(|(family, rows)| (family, Self::strip_local(family, rows)))
+            .collect();
+        groups.push((SysFamily::Sequence, self.followed_delta(followed)));
+        let mut zone = Vec::new();
+        match self.apply_groups(groups, &mut zone, sink) {
+            Ok(()) => Ok(AppliedDdl::of(&zone)),
+            Err(cause) => Err(self.undo(zone, cause)),
+        }
+    }
+
+    /// Apply `groups` in order, each laid out through `sink`, then pushed onto
+    /// `zone` before its ingest, which can fail after writing rows the undo
+    /// must negate; on `Err`, `zone` holds what was applied.
+    fn apply_groups(
+        &mut self,
+        groups: Vec<(SysFamily, Batch)>,
+        zone: &mut Vec<ZoneGroup>,
+        sink: &mut ZoneSink<'_>,
+    ) -> Result<(), WireFault> {
+        for (family, batch) in groups {
+            if batch.is_empty() {
+                continue;
+            }
+            sink(family, &batch)?;
+            // What a worker's `ddl_sync` of this group will read: it applies the
+            // same groups in the same order.
+            let scanned = self.dag.is_scanned(family.id());
+            zone.push(ZoneGroup { family, batch, scanned });
+            let applied = &zone.last().expect("pushed above").batch;
+            self.apply_family(family, applied, Landing::CUT)?;
+        }
+        Ok(())
     }
 
     /// The cross-family guards, then each family's precheck and its apply with the
     /// retraction of every system row its dropped relations own. A bundle that
     /// creates is applied in [`SysFamily::ALL`] order, so every register hook
     /// finds the families it reads applied; one that only drops in the reverse, so
-    /// a dependent is retired first. Each group is laid out through `sink`, then
-    /// pushed onto `zone` before its ingest, which can fail after writing rows the
-    /// undo must negate. Answers the ids the bundle created; on `Err`, `zone`
-    /// holds what was applied.
+    /// a dependent is retired first, each group as [`Self::apply_groups`] applies
+    /// it. Answers the ids the bundle created; on `Err`, `zone` holds what was
+    /// applied.
     fn apply_families(
         &mut self,
         families: DdlBundle,
@@ -172,18 +224,8 @@ impl CatalogEngine {
         }
         for (family, Block { batch, sigs }) in ordered {
             let dropped = self.precheck_family(family, &batch, &sigs)?;
-            for (family, batch) in self.with_owned_retractions(family, batch, dropped) {
-                if batch.is_empty() {
-                    continue;
-                }
-                sink(family, &batch)?;
-                // What a worker's `ddl_sync` of this group will read: it applies the
-                // same groups in the same order.
-                let scanned = self.dag.is_scanned(family.id());
-                zone.push(ZoneGroup { family, batch, scanned });
-                let applied = &zone.last().expect("pushed above").batch;
-                self.apply_family(family, applied, Landing::CUT)?;
-            }
+            let groups = self.with_owned_retractions(family, batch, dropped);
+            self.apply_groups(groups, zone, sink)?;
         }
         Ok(created)
     }

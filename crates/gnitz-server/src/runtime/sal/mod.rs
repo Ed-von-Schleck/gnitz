@@ -19,6 +19,8 @@
 //!   offset, and the walk over consecutive groups.
 //! - `reader` — [`SalReader`], a worker's live drain: the groups addressed to
 //!   it, each decoded to an [`Inbound`].
+//! - `retain` — [`Retention`], the closed epochs kept for followers, and the
+//!   walk that reads committed zones back as replication frames.
 //! - `tail` — [`CommittedTail`], what a boot replays: every zone closed before
 //!   the recovery walk's first defect, each member as the [`Ingest`] it carries.
 //! - `group` — one group as the writer encodes it: a request plus what varies
@@ -36,13 +38,16 @@ mod group;
 mod log;
 mod reader;
 mod request;
+mod retain;
 mod tail;
 mod writer;
 
 pub(crate) use format::SAL_FORMAT;
+pub(crate) use format::word_epoch;
 pub(crate) use group::Routed;
 pub(crate) use reader::{Inbound, ReplyRoute, SalReader};
 pub(crate) use request::{Apply, Ingest, KeptRead, Read};
+pub(crate) use retain::{Retention, expired};
 pub(crate) use tail::CommittedTail;
 pub(crate) use writer::{SalExcl, SalWriter};
 #[cfg(test)]

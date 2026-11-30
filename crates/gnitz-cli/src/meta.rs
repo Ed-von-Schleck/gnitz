@@ -278,6 +278,20 @@ pub const COMMANDS: &[MetaCommand] = &[
         run: |sh, c| sh.backup(c.arg()),
     },
     MetaCommand {
+        names: &["\\replication"],
+        args: "",
+        help: "show the server's replication history and position: a follower's applied, a primary's own",
+        arg: ArgKind::None,
+        run: |sh, _| sh.replication(),
+    },
+    MetaCommand {
+        names: &["\\promote"],
+        args: "",
+        help: "stop following the primary: the server takes writes from here on",
+        arg: ArgKind::None,
+        run: |sh, _| sh.promote(),
+    },
+    MetaCommand {
         names: &["\\e"],
         args: "[FILE]",
         help: "edit the last statement, or FILE, in $EDITOR",
@@ -674,6 +688,19 @@ impl Shell {
     fn backup(&mut self, name: &str) -> Result<Flow, Failed> {
         block_on(self.client.backup(name)).or_else(|e| self.fail(format!("\\backup: {e}")))?;
         self.status(&format!("backed up as {name}"));
+        Ok(Flow::Continue)
+    }
+
+    fn replication(&mut self) -> Result<Flow, Failed> {
+        let status = block_on(self.client.repl_status(0, std::time::Duration::ZERO));
+        let (history, position) = status.or_else(|e| self.fail(format!("\\replication: {e}")))?;
+        self.write_result(&format!("history {history:#018x}, position {position:#x}\n"));
+        Ok(Flow::Continue)
+    }
+
+    fn promote(&mut self) -> Result<Flow, Failed> {
+        block_on(self.client.promote()).or_else(|e| self.fail(format!("\\promote: {e}")))?;
+        self.status("promoted: this server takes writes");
         Ok(Flow::Continue)
     }
 

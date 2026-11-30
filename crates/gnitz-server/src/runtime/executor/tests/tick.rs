@@ -17,7 +17,7 @@ fn a_relations_first_unticked_commit_wakes_its_watches_and_refuses_new_ones() {
         let v = register_identity_view(&mut engine, t, "v", &cols);
         let w = register_identity_view(&mut engine, u, "w", &cols);
         let (dispatcher, _) = test_dispatcher(0, engine);
-        let (shared, _commits, _asks) = Shared::new(dispatcher, Duration::ZERO, None);
+        let (shared, _commits, _asks) = Shared::new(dispatcher, Duration::ZERO, None, None);
         let reactor = shared.dispatcher.reactor();
         let commit = |tid| {
             reactor.block_on(async {
@@ -57,7 +57,7 @@ fn a_read_of_a_ticked_view_neither_waits_on_nor_ticks_an_unrelated_commit() {
         let v = register_identity_view(&mut engine, t, "v", &cols);
         let w = register_identity_view(&mut engine, u, "w", &cols);
         let (dispatcher, _) = test_dispatcher(0, engine);
-        let (shared, _commits, _asks) = Shared::new(dispatcher, Duration::ZERO, None);
+        let (shared, _commits, _asks) = Shared::new(dispatcher, Duration::ZERO, None, None);
         let reactor = shared.dispatcher.reactor();
         reactor.block_on(async {
             let laid_out = shared.dispatcher.sal().lock().await;

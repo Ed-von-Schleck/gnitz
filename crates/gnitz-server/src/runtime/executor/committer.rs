@@ -111,11 +111,16 @@ impl Committer {
         self.queue(|done| CommitRequest::End(BatchEnd::Settle(done)))
     }
 
+    /// Run the checkpoint sequence behind every write queued ahead.
+    pub(super) fn checkpoint(&self) -> oneshot::Receiver<()> {
+        self.queue(|done| CommitRequest::End(BatchEnd::Checkpoint(done)))
+    }
+
     /// Refuse every write and backup from here on. Resolves once every write
     /// admitted before has committed and a checkpoint sequence has run over them.
     pub(super) fn close(&self) -> oneshot::Receiver<()> {
         self.closed.set(true);
-        self.queue(|done| CommitRequest::End(BatchEnd::Checkpoint(done)))
+        self.checkpoint()
     }
 
     fn admit<T>(

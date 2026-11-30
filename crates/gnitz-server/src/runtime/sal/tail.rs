@@ -13,9 +13,9 @@ use gnitz_zset::repr::Batch;
 /// The committed part of the un-checkpointed tail.
 pub(crate) struct CommittedTail {
     pub(super) log: SalLog,
-    epoch: u32,
+    pub(super) epoch: u32,
     /// The end of the last zone closed before the walk's first defect.
-    end: u64,
+    pub(super) end: u64,
     /// The epoch this boot writes and drains at: above the tail's.
     pub(super) live_epoch: u32,
 }

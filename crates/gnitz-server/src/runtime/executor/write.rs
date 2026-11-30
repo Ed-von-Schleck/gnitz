@@ -248,6 +248,7 @@ pub(super) async fn handle_write(
     frames: WriteFrames,
     followed: bool,
 ) -> Result<u64, WireFault> {
+    shared.follower_refusal()?;
     let _catalog = shared.catalog_rwlock.read().await;
     let families = admit_write(&shared.cat(), verb, frames)?;
     if verb == ClientVerb::Push && families.is_empty() {

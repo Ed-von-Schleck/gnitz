@@ -239,6 +239,16 @@ pub(super) fn check_batch_shape(family: SysFamily, batch: &Batch) -> Result<Vec<
     Ok(sigs)
 }
 
+/// Whether a live row of `circuits`, rows of `_system.circuits`, scans
+/// relation `id`. A row that does not decode is skipped: the precheck refuses
+/// a client's write over it.
+pub(crate) fn circuits_scan(circuits: &Batch, id: u64) -> bool {
+    circuits.live_rows().any(|i| {
+        let Ok(row) = gnitz_wire::CircuitRow::read(circuits, i);
+        gnitz_wire::Circuit::decode(&row.circuit).is_ok_and(|c| c.sources().any(|src| src == id))
+    })
+}
+
 /// One family's block of a `DDL_TXN` bundle, which [`check_batch_shape`]
 /// admitted, with the signatures it answered.
 pub(crate) struct Block {
@@ -288,16 +298,10 @@ impl DdlBundle {
     }
 
     /// Whether a circuit the bundle leaves live scans relation `id`, read before
-    /// the precheck. A row that does not decode is skipped; the precheck refuses
-    /// the bundle over it.
+    /// the precheck: see [`circuits_scan`].
     pub(crate) fn circuit_scans(&self, id: u64) -> bool {
-        let Some(Block { batch, sigs }) = self.get(SysFamily::Circuit) else {
-            return false;
-        };
-        sigs.iter().filter_map(|s| s.pos).any(|pos| {
-            let Ok(row) = gnitz_wire::CircuitRow::read(batch, pos);
-            gnitz_wire::Circuit::decode(&row.circuit).is_ok_and(|c| c.sources().any(|src| src == id))
-        })
+        self.get(SysFamily::Circuit)
+            .is_some_and(|b| circuits_scan(&b.batch, id))
     }
 
     /// The distinct `(owner, cols)` of every unique index the bundle's IDX_TAB

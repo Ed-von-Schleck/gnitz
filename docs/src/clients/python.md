@@ -161,6 +161,19 @@ duplicate key inside a nested block: it raises `gnitz.GnitzIntegrityError` at
 once, as under any [savepoint](../sql/transactions.md#savepoints), so the block
 can discard it.
 
+## Replication
+
+`replication_status(at=0, wait=0.0)` returns the server's replication history
+and position as `(history, position)`: a follower's applied position, held up
+to `wait` seconds for it to reach `at`; a primary's end of log. `promote()`
+promotes a follower. See [Replication and failover](../ops/replication.md).
+
+```python
+history, position = primary.replication_status()
+follower.replication_status(at=position, wait=10.0)
+follower.execute_sql("SELECT * FROM revenue")
+```
+
 ## Errors
 
 A failed request raises a `gnitz.GnitzError`; an argument the client rejects

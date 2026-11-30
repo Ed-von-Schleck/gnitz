@@ -17,6 +17,7 @@ mod mirror;
 mod pushed;
 pub mod recording;
 mod rel_name;
+mod repl;
 mod row;
 mod schema;
 mod snapshot;
@@ -29,7 +30,7 @@ mod txn;
 mod write_frames;
 
 pub use batch::{RowMark, ZSetBatch};
-pub use catalog::{Catalog, CatalogRelation, RelProps};
+pub use catalog::{CATALOG_FAMILIES, Catalog, CatalogRelation, RelProps};
 pub use client::{GnitzClient, env_target};
 pub use connection::{MAX_IN_FLIGHT, MAX_QUEUED_BYTES, RelDescriptor, ScanReply};
 pub use ddl::{ColumnChange, InlineUniqueIndex, PlannedView, TableDef, ViewBundle, pending_id};
@@ -38,6 +39,7 @@ pub use host::{BlockingHost, BoxFut, Host, Job, Op, Pending, Promise, Sent, bloc
 pub use mirror::{MirrorReads, MirrorStore, Planner, PollOutcome, PollResult, Subscription};
 pub use pushed::{Delivery, Pushed, Synced};
 pub use rel_name::RelName;
+pub use repl::{ReplCut, ReplGroup, ReplReply, ReplZone};
 pub use row::{ColumnIndex, Date, Decimal, FromValue, Row, Timestamp, Uuid, Value, ValueError};
 pub use schema::{Schema, sys_schema};
 pub use snapshot::DEFAULT_PAGE_ROWS;

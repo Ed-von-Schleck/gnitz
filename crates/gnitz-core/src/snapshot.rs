@@ -94,7 +94,7 @@ impl GnitzClient {
     }
 
     /// Every row of `family` as snapshot `id` holds it, in one batch.
-    async fn snapshot_rows(&mut self, id: u64, family: SysFamily) -> Result<ZSetBatch, ClientError> {
+    pub async fn snapshot_family(&mut self, id: u64, family: SysFamily) -> Result<ZSetBatch, ClientError> {
         let schema = sys_schema(family);
         let mut all = ZSetBatch::new(schema);
         self.snapshot_read(id, family.id(), schema, DEFAULT_PAGE_ROWS, |batch| {
@@ -109,16 +109,16 @@ impl GnitzClient {
     pub async fn snapshot_catalog(&mut self, id: u64) -> Result<Catalog, ClientError> {
         let mut families = Vec::with_capacity(CATALOG_FAMILIES.len());
         for family in CATALOG_FAMILIES {
-            families.push(self.snapshot_rows(id, family).await?);
+            families.push(self.snapshot_family(id, family).await?);
         }
         let families: [ZSetBatch; CATALOG_FAMILIES.len()] = families.try_into().expect("one batch per family");
-        Ok(Catalog::decode(&families)?)
+        Ok(Catalog::decode(families.each_ref())?)
     }
 
     /// Each SERIAL table's id and the last id its sequence has handed out, as
     /// snapshot `id` holds them.
     pub async fn snapshot_serials(&mut self, id: u64) -> Result<HashMap<u64, u64>, ClientError> {
-        let rows = self.snapshot_rows(id, SysFamily::Sequence).await?;
+        let rows = self.snapshot_family(id, SysFamily::Sequence).await?;
         let rows = rows.view();
         Ok(rows
             .live_rows()

@@ -102,8 +102,9 @@ impl<T> WakeQueue<T> {
 #[derive(Default)]
 pub(crate) struct Level {
     at: Cell<u64>,
-    /// Each parked waiter, with the value it waits for. A dropped waiter's
-    /// waker stays behind; its wake is a spurious poll.
+    /// Each parked task, once, with the lowest value it waits for. A dropped
+    /// waiter's waker stays behind until the task parks again or the level
+    /// reaches it; its wake is a spurious poll.
     waiters: RefCell<Vec<(u64, Waker)>>,
 }
 
@@ -133,7 +134,13 @@ impl Level {
         if self.at.get() >= v {
             return Poll::Ready(());
         }
-        self.waiters.borrow_mut().push((v, cx.waker().clone()));
+        // A task that parks again, as one whose earlier wait timed out does,
+        // takes over its own entry.
+        let mut waiters = self.waiters.borrow_mut();
+        match waiters.iter_mut().find(|(_, waker)| waker.will_wake(cx.waker())) {
+            Some((waits_for, _)) => *waits_for = (*waits_for).min(v),
+            None => waiters.push((v, cx.waker().clone())),
+        }
         Poll::Pending
     }
 }

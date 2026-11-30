@@ -2,7 +2,7 @@
 //! client reply.
 
 use gnitz_wire::{ControlHeader, WireFault};
-use gnitz_zset::repr::{Batch, WireRows};
+use gnitz_zset::repr::{Batch, MemBatch, WireRows};
 
 // ---------------------------------------------------------------------------
 // WireMsg
@@ -66,10 +66,28 @@ impl<'a> WireMsg<'a> {
         budget: usize,
         ends: bool,
     ) -> Result<(Self, usize), WireFault> {
-        // A train frame is its control header and its rows.
-        let rows = batch.wire_rows_within(from, budget.saturating_sub(gnitz_wire::CTRL_HEADER_SIZE));
-        let next = from + rows.map_or(0, |r| r.rows());
-        let msg = Self::train_frame(target_id, ends && next == batch.len(), rows);
+        let hdr = |last| ControlHeader::train(target_id, last);
+        Self::next_rows_frame(hdr, &[], batch.as_mem_batch(), from, budget, ends)
+    }
+
+    /// The next frame over `rows` under `blob`, as [`Self::next_train_frame`]
+    /// cuts one, its header `hdr(last)`.
+    pub(crate) fn next_rows_frame(
+        hdr: impl FnOnce(bool) -> ControlHeader,
+        blob: &'a [u8],
+        rows: MemBatch<'a>,
+        from: usize,
+        budget: usize,
+        ends: bool,
+    ) -> Result<(Self, usize), WireFault> {
+        // A frame is its control header, its blob and its rows.
+        let data = rows.wire_rows_within(from, budget.saturating_sub(gnitz_wire::CTRL_HEADER_SIZE + blob.len()));
+        let next = from + data.map_or(0, |r| r.rows());
+        let msg = WireMsg {
+            hdr: hdr(ends && next == rows.len()),
+            blob,
+            data,
+        };
         msg.check_size()?;
         Ok((msg, next))
     }

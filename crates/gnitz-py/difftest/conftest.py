@@ -5,6 +5,8 @@ Knobs (environment):
   DIFFTEST_REFS      comma list of postgres, duckdb, sqlite (default duckdb,sqlite)
   DIFFTEST_DURATION  seconds to keep drawing random examples; unset, a run is
                      a fixed-seed slice
+  DIFFTEST_FOLLOWER  1 runs a follower beside every example's server and holds
+                     it to the references too (default 0)
 """
 
 from __future__ import annotations
@@ -40,6 +42,7 @@ class Config:
     root: Path
     settings: settings
     duration: float | None
+    follower: bool
 
 
 def _settings() -> tuple[settings, float | None]:
@@ -81,7 +84,8 @@ def difftest():
                 refs.append(SQLiteRef(reg))
             else:
                 raise ValueError(f"unknown reference engine {n!r}")
-        yield Config(reg, Gnitz(reg), refs, ROOT, sett, duration)
+        follower = os.environ.get("DIFFTEST_FOLLOWER", "0") == "1"
+        yield Config(reg, Gnitz(reg), refs, ROOT, sett, duration, follower)
     finally:
         for r in refs:
             if r.conn is not None:

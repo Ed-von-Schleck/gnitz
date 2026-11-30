@@ -138,6 +138,7 @@ mod xxh;
 pub mod fields;
 pub mod frame_buf;
 pub mod multi_frame;
+pub mod repl;
 pub mod schema_record;
 pub mod snapshot;
 pub mod wal;

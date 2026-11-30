@@ -333,9 +333,11 @@ cargo's own output, linked by nothing and arbitrarily stale — never measure it
 Two sides that meet at the wire protocol: the **SQL/client side** (a library,
 also exposed as Python bindings) plans and drives queries, and ships them
 over `gnitz-wire`; the **engine** executes them as a multi-process server and
-never links the planner. `gnitz-mirror` is the sole crate on both sides, and
+never links the planner. `gnitz-mirror` is the one crate on both sides, and
 links no planner either; `gnitz-py` links it, so the Python extension carries the
-Z-set kernel and store too — but not the DBSP layer.
+Z-set kernel and store too — but not the DBSP layer. The server links the client
+core (`gnitz-core`), the client a follower reads its primary through, and no
+other crate of the client side.
 
 Two contracts decide what goes where. **The row kernels are `gnitz-zset`'s and
 `gnitz-trace`'s** — every operator, merge, sort, encoder and cursor — and the
@@ -662,6 +664,14 @@ the alias was planned.
 the view whole. That is a discontinuity every subscriber has to react to, and no
 cursor carries it: an expiry-driven reseed inside one boot keeps the tag and moves
 the tick forward, which is exactly what an ordinary advance looks like.
+
+## Replication
+
+A follower (`--follow`) applies its primary's committed zones in log order,
+each as one zone of its own, and maintains every view itself. **Only a durable
+zone leaves a primary.** A replication position means something only under the
+history it came from, and a history is minted per data directory's retention,
+which no backup copies.
 
 ## SAL durability contract
 

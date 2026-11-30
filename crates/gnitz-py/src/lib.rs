@@ -86,7 +86,7 @@ pub(crate) fn client_err(e: ClientError) -> PyErr {
             WireStatus::NotFound => GnitzNotFoundError::new_err(f.text),
             WireStatus::IntegrityViolation => GnitzIntegrityError::new_err(f.text),
             WireStatus::DataError => GnitzDataError::new_err(f.text),
-            WireStatus::Ok | WireStatus::Error => GnitzRefusedError::new_err(f.text),
+            WireStatus::Ok | WireStatus::Error | WireStatus::ReplExpired => GnitzRefusedError::new_err(f.text),
         },
         ClientError::Protocol(_) | ClientError::ConnectionLost(_) | ClientError::Closed => {
             GnitzConnectionError::new_err(e.to_string())

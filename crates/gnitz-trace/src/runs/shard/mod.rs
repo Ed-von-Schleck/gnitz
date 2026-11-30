@@ -12,7 +12,6 @@ mod encoding;
 mod error;
 mod file;
 mod layout;
-mod mmap;
 mod pk_filter;
 mod reader;
 
