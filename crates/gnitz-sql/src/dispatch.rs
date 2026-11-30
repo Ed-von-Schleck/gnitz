@@ -264,6 +264,17 @@ pub(crate) async fn execute_statement(
             )
             .await
         }
+        Statement::Truncate(t) => {
+            planned_kept(
+                client,
+                schema_name,
+                Descriptors::KEPT,
+                |cat| dml::plan_truncate(t, cat),
+                |_| true,
+                dml::execute_truncate,
+            )
+            .await
+        }
         // Refused, not failed: the transaction stays open.
         Statement::CreateTable(_)
         | Statement::CreateSchema { .. }

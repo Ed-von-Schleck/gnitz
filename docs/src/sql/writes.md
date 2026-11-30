@@ -62,6 +62,18 @@ is rounded half away from zero into the `BIGINT` column.
 its new key instead. The `WHERE` of an `UPDATE` or `DELETE` takes no subquery,
 and only `INSERT` takes `RETURNING`.
 
+## `TRUNCATE`
+
+```sql
+CREATE TABLE orders (id BIGINT PRIMARY KEY, item BIGINT REFERENCES stock (id));
+TRUNCATE orders, stock;
+```
+
+`TRUNCATE` deletes every row of the tables it names, all of them or none. As
+in PostgreSQL, a table another table's foreign key references is truncated
+only together with that table, even when no row references it: name both, or
+add `CASCADE`. `RESTART IDENTITY` is refused; `SERIAL` numbers keep counting.
+
 ## Transactions
 
 ```sql
@@ -74,9 +86,10 @@ COMMIT;
 A transaction's writes become visible together at `COMMIT`, and `ROLLBACK`
 discards them. Inside a transaction:
 
-- DDL is refused; `INSERT`, `UPDATE`, `DELETE`, `SELECT` and `EXPLAIN` run.
+- DDL is refused; `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `SELECT` and
+  `EXPLAIN` run.
 - A `SELECT` sees the state before the transaction, not its own writes; an
-  `UPDATE` or `DELETE` does see them.
+  `UPDATE`, `DELETE` or `TRUNCATE` does see them.
 - An `INSERT` into a stream is refused, and the transaction stays open.
 
 ```sql

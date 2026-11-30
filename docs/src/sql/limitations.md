@@ -148,7 +148,3 @@ CREATE VIEW mine AS
 ```text
 column "owner" is UUID; 128-bit columns cannot be used in expressions (a plain SELECT compares one with a value through its primary key or an index)
 ```
-
-## Writes
-
-**`TRUNCATE`** is not supported: `DELETE FROM t`.
