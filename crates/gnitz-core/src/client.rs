@@ -257,7 +257,8 @@ impl GnitzClient {
     }
 
     /// N bounded reads as one request, answered by the server in request
-    /// order: no commit is in some of the replies and not in others.
+    /// order: no commit is in some of the replies and not in others. None is
+    /// answered at once, sending nothing.
     pub fn scan_many(&mut self, scans: &[(Target, &ReadSpec, &Arc<Schema>)]) -> Pending<'_, Vec<ScanReply>> {
         let sent = self.session.submit_scan_multi(scans);
         self.wait(sent)

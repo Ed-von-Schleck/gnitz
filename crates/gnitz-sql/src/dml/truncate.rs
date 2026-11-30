@@ -1,17 +1,16 @@
 //! TRUNCATE: a DELETE of every row of each table it names, all in one
-//! transaction, so the tables are emptied together or not at all.
+//! write, so the tables are emptied together or not at all.
 //!
 //! As in PostgreSQL, a table another table's foreign key references is emptied
 //! only beside that table: whether or not a referencing row exists, and whatever
 //! the key's ON DELETE says. `CASCADE` adds every such table, transitively.
 
-use super::write::{Write, WritePlan, execute_write};
 use crate::SqlResult;
 use crate::catalog::Catalog;
 use crate::error::{GnitzSqlError, reject_if};
 use crate::names::extract_object_name;
 use crate::rules::{ClassWant, require_class};
-use gnitz_core::{GnitzClient, RelDescriptor, RelName};
+use gnitz_core::{GnitzClient, RelDescriptor, RelName, RmwRead, ZSetBatch};
 use gnitz_wire::ReadBound;
 use sqlparser::ast::{CascadeOption, Truncate, TruncateIdentityOption};
 use std::sync::Arc;
@@ -60,30 +59,21 @@ pub(crate) fn plan_truncate(t: &Truncate, cat: &dyn Catalog) -> Result<TruncateP
     })
 }
 
-/// Run a planned TRUNCATE: inside an open transaction its deletes are buffered
-/// with the rest; otherwise they are one transaction of their own.
+/// Run a planned TRUNCATE: one read of every table's keys and one write
+/// retracting them, buffered inside an open transaction.
 pub(crate) async fn execute_truncate(client: &mut GnitzClient, plan: TruncatePlan) -> Result<SqlResult, GnitzSqlError> {
     let targets = with_referencing(client, plan).await?;
-    let own = !client.txn_active();
-    if own {
-        client.txn_begin()?;
-    }
-    for target in targets {
-        // The read a WHERE-less DELETE plans: the whole table, unfiltered.
-        let write = Write::Delete {
-            bound: ReadBound::None,
-            predicate: Vec::new(),
-        };
-        if let Err(e) = execute_write(client, WritePlan { target, write }).await {
-            if own {
-                client.txn_rollback()?;
-            }
-            return Err(e);
-        }
-    }
-    if own {
-        client.txn_commit().await?;
-    }
+    let reads = targets.iter().map(|target| RmwRead {
+        target,
+        bound: ReadBound::None,
+        predicate: Vec::new(),
+        keys: true,
+    });
+    client
+        .read_modify_write_all(reads, |t, held| {
+            Ok::<_, GnitzSqlError>(ZSetBatch::key_rows(&t.schema, held.view().pk(), -1))
+        })
+        .await?;
     Ok(SqlResult::Ddl { tag: "TRUNCATE TABLE" })
 }
 

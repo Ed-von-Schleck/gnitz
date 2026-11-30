@@ -574,7 +574,7 @@ impl Session {
             .map(|&(target, _, schema)| Train::new(target.tid, schema))
             .collect();
         let Some(train) = next.pop() else {
-            return Sent::ready(Err(ClientError::from("a multi-read names no relation")));
+            return Sent::ready(Ok(Vec::new()));
         };
         let (to, sent) = promise();
         let slot = Slot::Rows {

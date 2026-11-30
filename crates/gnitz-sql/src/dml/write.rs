@@ -20,7 +20,7 @@ use crate::SqlResult;
 use crate::catalog::Catalog;
 use crate::error::GnitzSqlError;
 use crate::exec::client_map::ClientMap;
-use gnitz_core::{GnitzClient, RelDescriptor, ScanReply, ZSetBatch};
+use gnitz_core::{GnitzClient, RelDescriptor, RmwRead, ScanReply, ZSetBatch};
 use gnitz_wire::{ReadBound, RelClass, WireConflictMode};
 use sqlparser::ast::Statement;
 use std::sync::Arc;
@@ -107,23 +107,38 @@ pub(crate) async fn execute_write(client: &mut GnitzClient, plan: WritePlan) -> 
             return Ok(SqlResult::Rows(ScanReply { batch, lsn: None }));
         }
         Write::Upsert { rows, mut set } => {
-            let bound = ReadBound::PkSet(rows.pk_keys());
+            let read = RmwRead {
+                target: &target,
+                bound: ReadBound::PkSet(rows.pk_keys()),
+                predicate: Vec::new(),
+                keys: set.is_none(),
+            };
             let count = client
-                .read_modify_write(&target, bound, Vec::new(), set.is_none(), |held| {
-                    resolve_conflicts(rows, held, set.as_deref_mut())
-                })
+                .read_modify_write(read, |held| resolve_conflicts(rows, held, set.as_deref_mut()))
                 .await?;
             ("INSERT", count)
         }
         Write::Update { bound, predicate, mut set } => {
+            let read = RmwRead {
+                target: &target,
+                bound,
+                predicate,
+                keys: false,
+            };
             let count = client
-                .read_modify_write(&target, bound, predicate, false, |held| apply_set(&mut set, held, None))
+                .read_modify_write(read, |held| apply_set(&mut set, held, None))
                 .await?;
             ("UPDATE", count)
         }
         Write::Delete { bound, predicate } => {
+            let read = RmwRead {
+                target: &target,
+                bound,
+                predicate,
+                keys: true,
+            };
             let count = client
-                .read_modify_write(&target, bound, predicate, true, |held| {
+                .read_modify_write(read, |held| {
                     Ok::<_, GnitzSqlError>(ZSetBatch::key_rows(schema, held.view().pk(), -1))
                 })
                 .await?;

@@ -188,7 +188,7 @@ fn a_refused_submit_leaves_the_session_as_it_was() {
         assert_eq!(s.interest(), Interest::NONE, "{what}");
         assert!(!s.is_closed(), "{what}");
     };
-    assert!(matches!(s.submit_scan_multi(&[]).try_take(), Some(Err(_))));
+    assert!(matches!(s.submit_scan_multi(&[]).try_take(), Some(Ok(r)) if r.is_empty()));
     untouched(&s, "an empty multi-read");
     let oversize = Arc::new(oversize);
     let req = Request::Push {

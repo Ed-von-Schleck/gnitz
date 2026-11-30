@@ -82,59 +82,127 @@ impl GnitzClient {
         })
     }
 
-    /// Read `target`'s rows under `bound` and `predicate` — only their keys when
-    /// `keys` — as the open transaction sees them, hand them to `build`, and write
-    /// what it returns on the condition that `target` was not written after the
-    /// read. Returns the written row count.
-    ///
-    /// Inside a transaction COMMIT checks the condition. In autocommit the statement
-    /// is a transaction of its own, committed here; a conflict is refused
-    /// `TxnConflict` with nothing written, and is the caller's to run again.
+    /// [`Self::read_modify_write_all`] of one table.
     pub async fn read_modify_write<E: From<ClientError>>(
         &mut self,
-        target: &RelDescriptor,
-        bound: ReadBound,
-        predicate: Vec<u8>,
-        keys: bool,
+        read: RmwRead<'_>,
         build: impl FnOnce(ZSetBatch) -> Result<ZSetBatch, E>,
     ) -> Result<usize, E> {
-        let (tid, schema) = (target.tid, &target.schema);
-        let (reply, sink) = match keys {
-            true => key_reply(schema),
-            false => (Arc::clone(schema), ReadSink::all_rows()),
-        };
-        let spec = ReadSpec { bound, predicate, sink };
-        let rest = match (self.txn.as_mut(), &spec.bound) {
-            (Some(txn), ReadBound::PkSet(set)) => txn.unwritten(tid, set),
-            _ => None,
-        };
-        let (batch, basis) = match rest {
-            // Every key is the transaction's own: nothing is read, so the write
-            // depends on no committed state.
-            Some(rest) if rest.is_empty() => (ZSetBatch::new(&reply), BLIND),
-            rest => {
-                let narrowed = rest.map(|rest| ReadSpec {
-                    bound: ReadBound::PkSet(rest),
-                    predicate: spec.predicate.clone(),
-                    sink: spec.sink.clone(),
-                });
-                let ScanReply { batch, lsn, .. } = self
-                    .scan_served(target, narrowed.as_ref().unwrap_or(&spec), &reply)
-                    .await?;
-                (batch, lsn.expect("a server read carries its watermark"))
+        let mut build = Some(build);
+        self.read_modify_write_all([read], |_, held| build.take().expect("one read, one build")(held))
+            .await
+    }
+
+    /// Read every table of `reads` as the open transaction sees it, in one
+    /// request, and write what `build` returns for each table's rows, on the
+    /// condition that no table was written after its read. Each table is named
+    /// once, and `build` returns a batch in its table's layout. Returns the
+    /// written row count.
+    ///
+    /// The statement writes all of it or nothing: every read and build is done
+    /// before anything is buffered. Inside a transaction COMMIT checks the
+    /// condition. In autocommit the statement is a transaction of its own,
+    /// committed here; a conflict is refused `TxnConflict` with nothing written,
+    /// and is the caller's to run again.
+    pub async fn read_modify_write_all<'a, E: From<ClientError>>(
+        &mut self,
+        reads: impl IntoIterator<Item = RmwRead<'a>>,
+        mut build: impl FnMut(&RelDescriptor, ZSetBatch) -> Result<ZSetBatch, E>,
+    ) -> Result<usize, E> {
+        /// What a read asks the server.
+        enum Ask {
+            Whole,
+            /// Only the keys the transaction has not written.
+            Narrowed(Box<ReadSpec>),
+            /// Every key is the transaction's own: nothing is read, so the write
+            /// depends on no committed state.
+            Blind,
+        }
+        struct Planned<'a> {
+            target: &'a RelDescriptor,
+            reply: Arc<Schema>,
+            spec: ReadSpec,
+            keys: bool,
+            ask: Ask,
+        }
+        let mut planned: Vec<Planned<'a>> = Vec::new();
+        for RmwRead { target, bound, predicate, keys } in reads {
+            if planned.iter().any(|p| p.target.tid == target.tid) {
+                let e = format!("a read-modify-write names relation {} twice", target.tid);
+                return Err(ClientError::from(e).into());
             }
-        };
+            let (reply, sink) = match keys {
+                true => key_reply(&target.schema),
+                false => (Arc::clone(&target.schema), ReadSink::all_rows()),
+            };
+            let rest = match (self.txn.as_mut(), &bound) {
+                (Some(txn), ReadBound::PkSet(set)) => txn.unwritten(target.tid, set),
+                _ => None,
+            };
+            let ask = match rest {
+                None => Ask::Whole,
+                Some(rest) if rest.is_empty() => Ask::Blind,
+                Some(rest) => Ask::Narrowed(Box::new(ReadSpec {
+                    bound: ReadBound::PkSet(rest),
+                    predicate: predicate.clone(),
+                    sink: sink.clone(),
+                })),
+            };
+            let spec = ReadSpec { bound, predicate, sink };
+            planned.push(Planned { target, reply, spec, keys, ask });
+        }
+        let scans: Vec<(Target, &ReadSpec, &Arc<Schema>)> = (planned.iter())
+            .filter_map(|p| {
+                let spec = match &p.ask {
+                    Ask::Whole => &p.spec,
+                    Ask::Narrowed(spec) => spec,
+                    Ask::Blind => return None,
+                };
+                Some((Target::from(p.target), spec, &p.reply))
+            })
+            .collect();
+        let mut replies = self.scan_many(&scans).await?.into_iter();
         let mut own = TxnBuffer::default();
         let txn = self.txn.as_mut().unwrap_or(&mut own);
-        let batch = build(txn.overlay(tid, schema, &spec, keys, batch)?)?;
-        let count = batch.len();
-        txn.push(target, batch, WireConflictMode::Update, basis)?;
+        let mut built = Vec::with_capacity(planned.len());
+        for p in &planned {
+            let (batch, basis) = match p.ask {
+                Ask::Blind => (ZSetBatch::new(&p.reply), BLIND),
+                Ask::Whole | Ask::Narrowed(_) => {
+                    let ScanReply { batch, lsn, .. } = replies.next().expect("a reply per read asked");
+                    (batch, lsn.expect("a server read carries its watermark"))
+                }
+            };
+            // A layout change is refused here, before the first push: `push`
+            // checks against the same family, and a build keeps the layout.
+            let held = txn.overlay(p.target.tid, &p.target.schema, &p.spec, p.keys, batch)?;
+            let batch = build(p.target, held)?;
+            debug_assert!(
+                (batch.schema().layout()).same_region_types(p.target.schema.layout()),
+                "a build keeps its table's layout"
+            );
+            built.push((batch, basis));
+        }
+        let mut count = 0;
+        for (p, (batch, basis)) in planned.iter().zip(built) {
+            count += batch.len();
+            txn.push(p.target, batch, WireConflictMode::Update, basis)?;
+        }
         // Autocommit: the statement is a transaction of its own.
         if self.txn.is_none() && !own.families.is_empty() {
             self.ack(Request::PushTxn(&own.families)).await?;
         }
         Ok(count)
     }
+}
+
+/// One table a [`GnitzClient::read_modify_write_all`] reads and writes: its rows
+/// under `bound` and `predicate`, only their keys when `keys`.
+pub struct RmwRead<'a> {
+    pub target: &'a RelDescriptor,
+    pub bound: ReadBound,
+    pub predicate: Vec<u8>,
+    pub keys: bool,
 }
 
 fn no_transaction() -> ClientError {
