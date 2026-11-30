@@ -77,6 +77,15 @@ pub(crate) fn wide_rows(schema: &Arc<Schema>, n: usize, null_every: usize) -> ZS
 /// A scripted peer: the blocking far end of the socketpair a transport runs over.
 pub(crate) struct Peer(pub(crate) UnixStream);
 
+/// Dropping the peer is the transport's EOF. It shuts the socket down rather
+/// than only closing this fd: a child another test forks holds a copy of it
+/// until its exec, and the close alone would leave the socket open.
+impl Drop for Peer {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown(std::net::Shutdown::Both);
+    }
+}
+
 impl Peer {
     /// Write one length-prefixed frame.
     pub(crate) fn send(&self, payload: &[u8]) {
