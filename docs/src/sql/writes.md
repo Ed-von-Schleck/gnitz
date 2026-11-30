@@ -196,7 +196,8 @@ COMMIT;
 ```
 
 If another client writes one of those rows' keys after the read, the `COMMIT`
-is refused with nothing written, as it is for an `UPDATE` of the row; and once
+is refused with nothing written, as it is for an `UPDATE` of the row — or the
+`SELECT` itself, as a conflict, where that write deleted the row; and once
 the transaction commits, it refuses the `COMMIT` of another transaction that
 read one of them before. No statement waits for a lock: the conflict is found
 at `COMMIT`, so `NOWAIT` and `SKIP LOCKED` are refused. With a `LIMIT`, only

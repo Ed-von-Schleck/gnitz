@@ -36,24 +36,22 @@ fn read_as_seen(
     committed: ZSetBatch,
 ) -> Result<ZSetBatch, ClientError> {
     let (ask, own) = buf.split_read(tid, schema, spec, reply)?;
-    let mut out = match ask {
-        None => ZSetBatch::new(reply),
-        Some(ask) => {
-            let held = committed.view();
-            let keep: Vec<u32> = (0..held.len())
-                .filter(|&i| {
-                    let key = held.get_pk_bytes(i);
-                    let bounded = match &ask.bound {
-                        ReadBound::PkSet(set) => set.contains(key),
-                        _ => true,
-                    };
-                    bounded && !ask.exclude.as_ref().is_some_and(|x| x.contains(key))
-                })
-                .map(|i| i as u32)
-                .collect();
-            committed.gather(&keep)
-        }
+    let Some(ask) = ask else {
+        return Ok(own);
     };
+    let held = committed.view();
+    let keep: Vec<u32> = (0..held.len())
+        .filter(|&i| {
+            let key = held.get_pk_bytes(i);
+            let bounded = match &ask.bound {
+                ReadBound::PkSet(set) => set.contains(key),
+                _ => true,
+            };
+            bounded && !ask.exclude.as_ref().is_some_and(|x| x.contains(key))
+        })
+        .map(|i| i as u32)
+        .collect();
+    let mut out = committed.gather(&keep);
     out.extend_from_owned(own);
     Ok(out)
 }

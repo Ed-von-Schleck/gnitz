@@ -23,7 +23,7 @@
 
 use std::borrow::Cow;
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use gnitz_expr::{LogicalProgram, OnEvalError, RowFilter, leading_pk};
@@ -265,19 +265,15 @@ impl GnitzClient {
     /// A read of table `target` that locks rows (SELECT … FOR UPDATE), inside
     /// the open transaction: `spec`'s rows, replied in `reply`, a layout
     /// keeping the table's key region. `lock` picks, from those rows, the ones
-    /// whose keys it locks; `None` locks every row. Each row of those keys
-    /// that the server answered is written back unchanged, a read-modify-write
-    /// of that row, so a commit to one of its keys after this read refuses the
-    /// transaction's COMMIT, and the COMMIT refuses another transaction whose
-    /// read of one of them it follows. A row the transaction wrote itself is
-    /// not written again.
-    ///
-    /// The rows are read whole once and `spec`'s sink runs on the client, so
-    /// the rows written back are the ones that read returned. The workers
-    /// apply `spec`'s cut only where it reads the table's own layout; through
-    /// a map, every row the bound and predicate select is shipped. Refused
-    /// outside a transaction, while it is aborted, and where
-    /// [`Self::txn_scan_spec`] refuses the read.
+    /// whose keys it locks; `None` locks every row. Each row of those keys is
+    /// read again whole, by key, and written back unchanged, a read-modify-write
+    /// of that row whose basis is the first read: a commit to one of its keys
+    /// after that read refuses the transaction's COMMIT — refused at once
+    /// `TxnConflict` where it deleted the row before the second read — and the
+    /// COMMIT refuses another transaction whose read of one of them it follows.
+    /// A row the transaction wrote itself is not written again. Refused outside
+    /// a transaction, while it is aborted, and where [`Self::txn_scan_spec`]
+    /// refuses the read.
     pub async fn txn_read_for_update(
         &mut self,
         target: &RelDescriptor,
@@ -289,63 +285,38 @@ impl GnitzClient {
             return Err(no_transaction());
         }
         self.txn_refuse_aborted()?;
-        self.txn_refuse_unseen(target)?;
         let schema = &target.schema;
         debug_assert!(
             reply.layout().same_key_types(schema.layout()),
             "a locking read keeps its table's key"
         );
-        let ReadSpec { bound, predicate, sink, .. } = spec;
-        let whole_rows = match sink.map {
-            None => sink.clone(),
-            Some(_) => ReadSink::all_rows(),
-        };
-        let read = ReadSpec {
-            bound,
-            exclude: None,
-            predicate,
-            sink: whole_rows,
-        };
-        // The rows read already satisfy the bound and predicate: only the
-        // sink is left to run over them.
-        let finish = ReadSpec {
-            bound: ReadBound::None,
-            exclude: None,
-            predicate: Vec::new(),
-            sink,
-        };
-        let (ask, own) = self.txn_split_read(target, read, schema)?;
-        let Some(ask) = ask else {
+        // A table's read is the server's, so it carries an LSN where it asked
+        // the server at all.
+        let ScanReply { batch, lsn } = self.txn_scan_spec(target, spec, reply).await?;
+        let Some(lsn) = lsn else {
             // Every row is the transaction's own: there is nothing to lock.
-            return Ok(ScanReply {
-                batch: own_partial(schema, &finish, own, reply)?,
-                lsn: None,
-            });
+            return Ok(ScanReply { batch, lsn: None });
         };
-        let ScanReply { batch: served, lsn } = self.scan_served(target, &ask, schema).await?;
-        let lsn = lsn.expect("a server read carries its watermark");
-        let mut held = served.clone();
-        held.extend_from_owned(own);
-        let rows = own_partial(schema, &finish, held, reply)?;
-        let view = served.view();
-        let mut locked: Vec<u32> = match lock(&rows) {
-            None => (0..served.len() as u32).collect(),
-            Some(keys) => {
-                let keys_view = keys.view();
-                let keys: HashSet<&[u8]> = (0..keys.len()).map(|r| keys_view.get_pk_bytes(r)).collect();
-                (0..served.len() as u32)
-                    .filter(|&r| keys.contains(view.get_pk_bytes(r as usize)))
-                    .collect()
+        let mut keys = lock(&batch).as_ref().unwrap_or(&batch).pk_keys();
+        (self.txn.as_mut().expect("checked above")).retain_unwritten(target.tid, &mut keys);
+        if !keys.is_empty() {
+            let asked = keys.len();
+            let whole = ReadSpec::all_rows(ReadBound::PkSet(keys));
+            let rows = self.scan_served(target, &whole, schema).await?.batch;
+            if rows.len() != asked {
+                return Err(conflict(format!(
+                    "a row of relation {} this read locks was deleted since it was read",
+                    target.tid
+                )));
             }
-        };
-        // In key order, the order a worker's unique-key rule cancels a row
-        // written back unchanged in.
-        locked.sort_unstable_by_key(|&r| view.get_pk_bytes(r as usize));
-        let locked = served.gathered(&locked);
-        let basis = Some(ReadBasis { lsn, whole_table: false });
-        let txn = self.txn.as_mut().expect("checked above");
-        txn.push(target, locked, WireConflictMode::Update, basis)?;
-        Ok(ScanReply { batch: rows, lsn: Some(lsn) })
+            // In key order, the order a worker's unique-key rule cancels a row
+            // written back unchanged in.
+            let locked = ZSetBatch::of(schema, rows.into_batch().into_consolidated());
+            let basis = Some(ReadBasis { lsn, whole_table: false });
+            let txn = self.txn.as_mut().expect("checked above");
+            txn.push(target, locked, WireConflictMode::Update, basis)?;
+        }
+        Ok(ScanReply { batch, lsn: Some(lsn) })
     }
 
     /// [`Self::scan_spec`] as the open transaction sees it: the server's rows
@@ -474,7 +445,7 @@ impl GnitzClient {
             target,
             bound,
             predicate,
-            keys: !cascading,
+            keys: self.txn.is_none() || referenced_by_key(target),
             whole_table: false,
         };
         if !cascading {
@@ -536,7 +507,7 @@ impl GnitzClient {
                     target,
                     bound: ReadBound::Range(range),
                     predicate: Vec::new(),
-                    keys: target.reach.cascades().next().is_none(),
+                    keys: referenced_by_key(target),
                     whole_table: false,
                 });
             }
@@ -577,22 +548,29 @@ impl GnitzClient {
 /// once, and a referenced column is a key, so no value comes up twice.
 type Cascades = BTreeMap<(u64, u32), (RelName, BTreeSet<u128>)>;
 
-/// The retraction of `held`, rows of `target`, noting in `pending` the values
-/// they leave behind for each `ON DELETE CASCADE` key referencing `target`.
+/// Whether every `ON DELETE CASCADE` key referencing `target` references a
+/// PK column, so a read of its keys alone holds every value a cascade from its
+/// rows reads by ([`retract`]).
+fn referenced_by_key(target: &RelDescriptor) -> bool {
+    (target.reach.cascades()).all(|edge| target.schema.layout().is_pk_col(edge.parent_col as usize))
+}
+
+/// The retraction of `held`, rows of `target` — its keys alone where
+/// [`referenced_by_key`] — noting in `pending` the values they leave behind
+/// for each `ON DELETE CASCADE` key referencing `target`.
 fn retract(target: &RelDescriptor, held: ZSetBatch, pending: &mut Cascades) -> Result<ZSetBatch, ClientError> {
     let view = held.view();
     for edge in target.reach.cascades() {
-        let referenced = held.schema().layout().locate(edge.parent_col as usize);
         let (_, values) = match pending.entry((edge.child, edge.fk_col)) {
             Entry::Occupied(e) => e.into_mut(),
             Entry::Vacant(e) => e.insert((RelName::new(&edge.schema, &edge.name)?, BTreeSet::new())),
         };
-        // A NULL references nothing.
-        values.extend(
-            (0..held.len())
-                .filter(|&row| !referenced.is_null(&view, row))
-                .map(|row| referenced.opk_image(&view, row)),
-        );
+        // Located in the table's layout, whose key region `held` keeps: a key
+        // column reads the same off keys alone as off whole rows. A NULL
+        // references nothing.
+        let referenced = target.schema.layout().locate(edge.parent_col as usize);
+        let held = (0..held.len()).filter(|&row| !referenced.is_null(&view, row));
+        values.extend(held.map(|row| referenced.opk_image(&view, row)));
     }
     Ok(ZSetBatch::key_rows(&target.schema, view.pk(), -1))
 }
@@ -952,6 +930,14 @@ impl TxnBuffer {
         Some(PkKeys::from_sorted(stride, bytes))
     }
 
+    /// Keep the keys of `keys` this transaction has not written to `tid`.
+    fn retain_unwritten(&mut self, tid: u64, keys: &mut PkKeys) {
+        if let Some(t) = self.tids.get_mut(&tid) {
+            let index = t.index(&self.families);
+            keys.retain(|k| !index.contains_key(k));
+        }
+    }
+
     /// Whether the last op of this transaction on some key of `tid` is a
     /// retraction a blind push buffered: a row COMMIT deletes, and so cascades
     /// from, where no statement has.
@@ -1015,8 +1001,7 @@ impl TxnBuffer {
         let own = own_partial(schema, &spec, live, reply)?;
         let asked = match &mut spec.bound {
             ReadBound::PkSet(set) => {
-                let index = self.tids.get_mut(&tid).expect("checked above").index(&self.families);
-                set.retain(|k| !index.contains_key(k));
+                self.retain_unwritten(tid, set);
                 !set.is_empty()
             }
             _ => {

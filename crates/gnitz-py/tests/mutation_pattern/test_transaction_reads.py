@@ -132,3 +132,15 @@ def test_a_select_sees_an_insert_update_and_delete_and_commit_lands_them(client)
     q("COMMIT")
     assert bag(rows(client, "SELECT * FROM t")) == {(1, 10): 1, (2, 21): 1, (4, 40): 1}
 
+
+
+def test_a_row_the_transaction_overwrote_raises_nothing(client):
+    """A committed row whose key the transaction rewrote is not read, so an
+    expression that would raise over it raises nothing, as in PostgreSQL."""
+    q = client.execute_sql
+    q("CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL); "
+      "INSERT INTO t VALUES (1, 0), (2, 5)")
+    q("BEGIN; UPDATE t SET val = 2 WHERE pk = 1")
+    assert bag(rows(client, "SELECT pk FROM t WHERE 10 / val > 1")) == {(1,): 1, (2,): 1}
+    assert bag(rows(client, "SELECT pk, 10 / val AS q FROM t")) == {(1, 5): 1, (2, 2): 1}
+    q("ROLLBACK")
