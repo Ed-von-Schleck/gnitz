@@ -50,6 +50,15 @@ pub(crate) fn absent(text: String) -> ClientError {
     ClientError::Refused(WireFault { status: WireStatus::NotFound, text })
 }
 
+/// A `WireStatus::TxnConflict` refusal: nothing was written, and the
+/// transaction run again may succeed.
+pub(crate) fn conflict(text: impl std::fmt::Display) -> ClientError {
+    ClientError::Refused(WireFault {
+        status: WireStatus::TxnConflict,
+        text: format!("transaction conflict: {text}; retry"),
+    })
+}
+
 /// The absence a catalog lookup by name reports.
 pub fn not_found(noun: &'static str, name: impl std::fmt::Display) -> ClientError {
     absent(format!("{noun} '{name}' not found"))

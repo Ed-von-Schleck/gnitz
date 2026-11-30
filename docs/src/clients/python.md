@@ -126,9 +126,12 @@ with conn.transaction() as txn:
     txn.execute_sql("UPDATE orders SET amount = 0 WHERE id = 1")
 ```
 
-A clean exit commits, an exception rolls back. A commit that conflicts with
-another client's write raises `gnitz.GnitzConflictError` with nothing written;
-run the transaction again.
+A clean exit commits, an exception rolls back. A statement that fails inside
+the block aborts the transaction, as in [SQL](../sql/writes.md#transactions):
+later statements and pushes are refused, and the clean exit raises with
+nothing written.
+A commit that conflicts with another client's write raises
+`gnitz.GnitzConflictError` with nothing written; run the transaction again.
 
 ## Errors
 

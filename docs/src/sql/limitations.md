@@ -22,6 +22,7 @@ Each of these is described on the page it links to.
 | A quotient with a `DECIMAL` operand; `AVG` of integers or `DECIMAL`s | `NUMERIC` | `DOUBLE` ([Operators](functions.md#operators), [Aggregates](functions.md#aggregates)) |
 | `UNIQUE` | Checked row by row, so a swap of two values is refused | Checked against the statement's result, so a swap is accepted ([`CREATE TABLE`](tables.md#create-table)) |
 | A `SELECT` inside a transaction | Sees the transaction's own writes | Sees the state before the transaction ([Transactions](writes.md#transactions)) |
+| Several statements sent together, outside a transaction | One transaction | One transaction only when all are writes to tables; otherwise each is written as it runs ([Transactions](writes.md#transactions)) |
 | `VARCHAR(n)`, `CHAR(n)` | Enforce the length | Are `TEXT` ([Data types](types.md#notes)) |
 | `DECIMAL` | Optional precision, enforced | Precision required, at most 18, not enforced ([Data types](types.md#notes)) |
 | An `INSERT` naming a `SERIAL` column | Accepted | Refused ([Data types](types.md#notes)) |

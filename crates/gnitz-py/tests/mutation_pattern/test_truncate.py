@@ -92,10 +92,9 @@ def test_only_a_base_table_is_truncated(client):
         client.execute_sql("TRUNCATE t RESTART IDENTITY")
 
 
-def test_a_refused_truncate_in_a_transaction_stages_nothing(client, peer):
-    """A TRUNCATE refused on its second table, after the first's delete was
-    staged, stages nothing: the transaction stays open and its COMMIT keeps
-    the first table's rows."""
+def test_a_refused_truncate_in_a_transaction_writes_nothing(client, peer):
+    """A TRUNCATE refused on its second table aborts the transaction, and the
+    COMMIT that rolls it back keeps the first table's rows."""
     client.execute_sql(
         "CREATE TABLE a (id BIGINT PRIMARY KEY, v BIGINT NOT NULL); "
         "CREATE TABLE b (id BIGINT PRIMARY KEY, v BIGINT NOT NULL)"
@@ -107,5 +106,5 @@ def test_a_refused_truncate_in_a_transaction_stages_nothing(client, peer):
     peer().execute_sql("DROP TABLE b")
     with pytest.raises(gnitz.GnitzNotFoundError, match="'b' not found"):
         client.execute_sql("TRUNCATE a, b")
-    client.execute_sql("COMMIT")
+    assert [r["type"] for r in client.execute_sql("COMMIT")] == ["TransactionRolledBack"]
     assert _bag(client, "SELECT * FROM a") == {(1, 10): 1}

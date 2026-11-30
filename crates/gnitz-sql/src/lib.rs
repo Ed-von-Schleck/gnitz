@@ -54,7 +54,6 @@ pub use sqlparser;
 pub use types::type_names;
 
 use gnitz_core::{ClientError, GnitzClient, Planner, PollOutcome, ScanReply, Subscription};
-use select_cache::Script;
 use sqlparser::ast::Statement;
 use std::sync::Arc;
 
@@ -88,37 +87,20 @@ pub enum SqlResult {
 /// (and its `EXPLAIN`) over a relation the client's local copy holds is answered
 /// off that copy; everything else runs on the connection.
 ///
+/// The statements run as PostgreSQL runs them: a failure inside an open
+/// transaction, a script that does not parse included, aborts it, and outside
+/// one a script of two or more writes to tables is one implicit transaction. A
+/// script of any other statements runs one statement at a time, each committed
+/// as it runs.
+///
 /// A script of one `SELECT` run again on its thread is parsed no more. A rows
 /// read also keeps its plan, made again only when the session's schema name
 /// changes or a relation it reads resolves to another descriptor; any other
 /// read is planned on every run.
 pub async fn execute(client: &mut GnitzClient, schema_name: &str, sql: &str) -> Result<Vec<SqlResult>, GnitzSqlError> {
-    let stmts = match select_cache::parse(sql)? {
-        Script::Select(select) => {
-            return Ok(vec![
-                dispatch::execute_select(client, schema_name, |cat| select.plan(cat)).await?,
-            ]);
-        }
-        Script::Statements(stmts) => stmts,
-    };
-    let mut results = Vec::with_capacity(stmts.len());
-    // One begun by an earlier call is the caller's to end.
-    let mut began_here = false;
-    for (stmt, text) in &stmts {
-        match dispatch::execute_statement(client, schema_name, stmt, *text).await {
-            Ok(r) => {
-                began_here |= matches!(r, SqlResult::TransactionStarted);
-                results.push(r);
-            }
-            Err(e) => {
-                if began_here && client.txn_active() {
-                    let _ = client.txn_rollback();
-                }
-                return Err(e);
-            }
-        }
-    }
-    Ok(results)
+    // A script that does not parse fails inside an open transaction too.
+    let script = select_cache::parse(sql).inspect_err(|_| client.txn_abort())?;
+    dispatch::execute_script(client, schema_name, script).await
 }
 
 /// Every function name a statement may call, in the spelling the binder matches

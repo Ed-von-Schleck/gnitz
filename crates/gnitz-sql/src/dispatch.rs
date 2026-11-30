@@ -6,6 +6,7 @@ use crate::catalog::Catalog;
 use crate::dml::ReadPlan;
 use crate::error::{GnitzSqlError, reject_if, unsupported_clause};
 use crate::names::extract_global_name;
+use crate::select_cache::Script;
 use crate::source::StatementText;
 use crate::{ddl, dml};
 use gnitz_core::{GnitzClient, RelDescriptor, RelName};
@@ -120,9 +121,9 @@ async fn planned<T>(
     }
 }
 
-/// Times [`planned_kept`] plans a statement before a refusal that wrote
-/// nothing — `StaleCatalog` or `TxnConflict` — is the caller's to see. There is
-/// no backoff.
+/// Times [`planned_kept`] plans a statement, and [`execute_script`] runs an
+/// implicit transaction, before a refusal that wrote nothing — `StaleCatalog`
+/// or `TxnConflict` — is the caller's to see. There is no backoff.
 const RUN_MAX_ATTEMPTS: usize = 4;
 
 /// Plan and `run` a statement from the descriptors the client holds, until one
@@ -170,7 +171,7 @@ async fn planned_kept<P>(
 
 /// Plan a `SELECT` with `plan` and run it: what [`execute_statement`] does
 /// with one.
-pub(crate) async fn execute_select(
+async fn execute_select(
     client: &mut GnitzClient,
     schema_name: &str,
     plan: impl Fn(&dyn Catalog) -> Result<ReadPlan, GnitzSqlError>,
@@ -186,9 +187,117 @@ pub(crate) async fn execute_select(
     .await
 }
 
+/// Run `run`, one statement, in the client's session, as PostgreSQL does: while
+/// the open transaction is aborted it is refused, and its failure aborts the
+/// transaction. BEGIN, COMMIT and ROLLBACK are `txn_control`: an aborted
+/// transaction runs them, BEGIN refused by `txn_begin` itself, and their
+/// failure leaves the transaction as it was.
+async fn in_session<T>(
+    client: &mut GnitzClient,
+    txn_control: bool,
+    run: impl AsyncFnOnce(&mut GnitzClient) -> Result<T, GnitzSqlError>,
+) -> Result<T, GnitzSqlError> {
+    if !txn_control {
+        client.txn_refuse_aborted()?;
+    }
+    let ran = run(client).await;
+    if ran.is_err() && !txn_control {
+        client.txn_abort();
+    }
+    ran
+}
+
+/// Run `script` as PostgreSQL runs a query of several statements. Outside a
+/// transaction, a script of two or more writes a transaction can hold — an
+/// INSERT, UPDATE, DELETE or TRUNCATE, an INSERT into no stream — is one
+/// implicit transaction: all of it lands or none, and a conflict, at a
+/// statement or at its COMMIT, runs it again whole, as [`planned_kept`] runs a
+/// single autocommit write again. Any other script runs statement by
+/// statement, the first failure ending it; a transaction begun in it stays
+/// open, aborted by that failure.
+pub(crate) async fn execute_script(
+    client: &mut GnitzClient,
+    schema_name: &str,
+    script: Script<'_>,
+) -> Result<Vec<SqlResult>, GnitzSqlError> {
+    let stmts = match script {
+        Script::Select(select) => {
+            let run = async |c: &mut GnitzClient| execute_select(c, schema_name, |cat| select.plan(cat)).await;
+            return Ok(vec![in_session(client, false, run).await?]);
+        }
+        Script::Statements(stmts) => stmts,
+    };
+    if !implicit_transaction(client, schema_name, &stmts).await {
+        return each_statement(client, schema_name, &stmts).await;
+    }
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        client.txn_begin()?;
+        let ran = match each_statement(client, schema_name, &stmts).await {
+            Ok(results) => client.txn_commit().await.map(|_| results).map_err(GnitzSqlError::from),
+            Err(e) => {
+                client.txn_rollback()?;
+                Err(e)
+            }
+        };
+        match ran {
+            Err(GnitzSqlError::Client(e))
+                if e.status() == Some(WireStatus::TxnConflict) && attempt < RUN_MAX_ATTEMPTS => {}
+            ran => return ran,
+        }
+    }
+}
+
+async fn each_statement(
+    client: &mut GnitzClient,
+    schema_name: &str,
+    stmts: &[(Statement, StatementText<'_>)],
+) -> Result<Vec<SqlResult>, GnitzSqlError> {
+    let mut results = Vec::with_capacity(stmts.len());
+    for (stmt, text) in stmts {
+        let txn_control = matches!(
+            stmt,
+            Statement::StartTransaction { .. } | Statement::Commit { .. } | Statement::Rollback { .. }
+        );
+        let run = async |c: &mut GnitzClient| execute_statement(c, schema_name, stmt, *text).await;
+        results.push(in_session(client, txn_control, run).await?);
+    }
+    Ok(results)
+}
+
+/// Whether [`execute_script`] runs `stmts` as one implicit transaction.
+async fn implicit_transaction(
+    client: &mut GnitzClient,
+    schema_name: &str,
+    stmts: &[(Statement, StatementText<'_>)],
+) -> bool {
+    if stmts.len() < 2 || client.txn_active() {
+        return false;
+    }
+    let mut inserts = Vec::new();
+    for (stmt, _) in stmts {
+        match stmt {
+            Statement::Insert(insert) => inserts.push(insert),
+            Statement::Update(_) | Statement::Delete(_) | Statement::Truncate(_) => {}
+            _ => return false,
+        }
+    }
+    if inserts.is_empty() {
+        return true;
+    }
+    // A name no relation holds names no stream: its statement is refused in
+    // the transaction, which then writes nothing. A plan that fails to resolve
+    // a name leaves the script to run statement by statement.
+    let streams = planned(client, schema_name, Descriptors::KEPT, |cat| {
+        Ok(inserts.iter().any(|insert| dml::inserts_into_stream(insert, cat)))
+    });
+    streams.await.0.is_ok_and(|any| !any)
+}
+
 /// Route one statement, each planned from the [`Descriptors`] it admits: an
 /// EXPLAIN sends no request to check a kept one.
-pub(crate) async fn execute_statement(
+async fn execute_statement(
     client: &mut GnitzClient,
     schema_name: &str,
     stmt: &Statement,
@@ -239,6 +348,12 @@ pub(crate) async fn execute_statement(
             // AND CHAIN would open an immediate successor transaction.
             reject_if(*chain, CTX, "AND CHAIN")?;
             reject_if(modifier.is_some(), CTX, "a COMMIT modifier (TRY / CATCH)")?;
+            // An aborted transaction is rolled back, as PostgreSQL's COMMIT
+            // of one reports; `txn_commit` refuses one instead.
+            if client.txn_aborted() {
+                client.txn_rollback()?;
+                return Ok(SqlResult::TransactionRolledBack);
+            }
             // A conflict is surfaced, not retried: the transaction is already
             // closed.
             Ok(SqlResult::TransactionCommitted { lsn: client.txn_commit().await? })
@@ -275,7 +390,6 @@ pub(crate) async fn execute_statement(
             )
             .await
         }
-        // Refused, not failed: the transaction stays open.
         Statement::CreateTable(_)
         | Statement::CreateSchema { .. }
         | Statement::Drop { .. }

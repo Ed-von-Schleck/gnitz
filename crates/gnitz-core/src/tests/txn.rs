@@ -268,6 +268,20 @@ fn a_tid_refuses_a_second_layout() {
     buf.push(17, wide_row(), Error, BLIND).unwrap();
 }
 
+/// An aborted transaction refuses every later write and keeps what it held.
+#[test]
+fn an_aborted_buffer_refuses_a_write() {
+    let mut buf = TxnBuffer::default();
+    buf.push(16, kv_rows(&[(1, 10, 1)]), Update, BLIND).unwrap();
+    buf.aborted = true;
+    let refused = buf.push(16, kv_rows(&[(2, 20, 1)]), Update, BLIND).unwrap_err();
+    assert!(
+        refused.to_string().contains("current transaction is aborted"),
+        "{refused}"
+    );
+    assert_eq!(buf.families.iter().map(|f| f.batch.len()).sum::<usize>(), 1);
+}
+
 /// A keys reply carries no payload, so a buffered row joins it as its key alone.
 #[test]
 fn a_keys_reply_appends_keys_only() {

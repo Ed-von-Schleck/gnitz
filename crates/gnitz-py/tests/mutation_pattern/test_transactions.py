@@ -17,10 +17,11 @@ from _schemas import KV, kv
 
 def test_a_transaction_stages_its_writes_until_commit(client):
     """Every write inside BEGIN … COMMIT, and every SERIAL id RETURNING hands
-    back, is staged: a read and a scan see only committed state, a refused
-    statement stages nothing and leaves the transaction open, and COMMIT lands
-    the rest. A ROLLBACK leaves no residue — the same key commits after it — but
-    the ids it drew stay drawn."""
+    back, is staged: a read and a scan see only committed state, and COMMIT
+    lands it. A refused statement aborts the transaction, as in PostgreSQL:
+    every later statement is refused, and its COMMIT rolls it back. A ROLLBACK
+    leaves no residue — the same key commits after it — but the ids it drew
+    stay drawn."""
     q = client.execute_sql
     q("CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL); "
       "CREATE TABLE s (id SERIAL PRIMARY KEY, name TEXT NOT NULL); "
@@ -32,13 +33,19 @@ def test_a_transaction_stages_its_writes_until_commit(client):
     assert bag(rows(client, "INSERT INTO t VALUES (7, 70) RETURNING pk")) == {(7,): 1}
     [a] = rows(client, "INSERT INTO s (name) VALUES ('a') RETURNING id")
     assert q("UPDATE t SET val = 99 WHERE pk = 1")[0]["count"] == 1
-    for refused in ("UPDATE t SET nope = 1 WHERE pk = 1", "INSERT INTO t VALUES (2)",
-                    "UPDATE t SET val = NULL WHERE pk = 1"):
-        with pytest.raises(gnitz.GnitzRefusedError):
-            q(refused)
     assert bag(rows(client, "SELECT * FROM t")) == bag(scanned(client, "t")) == {(1, 10): 1}
     assert bag(scanned(client, "s")) == {}
     assert q("COMMIT")[0]["lsn"] > 0
+    assert bag(scanned(client, "t")) == {(1, 99): 1, (7, 70): 1}
+
+    for refused in ("UPDATE t SET nope = 1 WHERE pk = 1", "INSERT INTO t VALUES (2)",
+                    "UPDATE t SET val = NULL WHERE pk = 1"):
+        q("BEGIN; INSERT INTO t VALUES (9, 90)")
+        with pytest.raises(gnitz.GnitzRefusedError):
+            q(refused)
+        with pytest.raises(gnitz.GnitzRefusedError, match="current transaction is aborted"):
+            q("SELECT * FROM t")
+        assert [r["type"] for r in q("COMMIT")] == ["TransactionRolledBack"]
     assert bag(scanned(client, "t")) == {(1, 99): 1, (7, 70): 1}
 
     q("BEGIN; INSERT INTO t VALUES (8, 80)")

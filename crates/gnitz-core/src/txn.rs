@@ -3,6 +3,9 @@
 //! into, [`GnitzClient::txn_commit`] ships it as one atomic frame, and
 //! [`GnitzClient::txn_rollback`] discards it. Each refuses a call out of turn:
 //! a BEGIN inside a transaction, a COMMIT or ROLLBACK outside one.
+//! [`GnitzClient::txn_abort`] marks the open transaction failed, as a failed
+//! statement does in PostgreSQL: it then refuses every write and a BEGIN until
+//! a COMMIT or ROLLBACK ends it, and is discarded however it ends.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -15,7 +18,7 @@ use gnitz_zset::repr::{MemBatch, Pick, gather_rows};
 
 use crate::client::GnitzClient;
 use crate::connection::{RelDescriptor, Request, ScanReply};
-use crate::error::ClientError;
+use crate::error::{ClientError, conflict};
 use crate::write_frames::PushFamily;
 use crate::{Schema, ZSetBatch};
 
@@ -32,14 +35,37 @@ pub(crate) fn key_reply(schema: &Schema) -> (Arc<Schema>, ReadSink) {
 }
 
 impl GnitzClient {
-    /// True while a transaction is open.
+    /// True while a transaction is open, aborted or not.
     pub fn txn_active(&self) -> bool {
         self.txn.is_some()
+    }
+
+    /// True while the open transaction is aborted.
+    pub fn txn_aborted(&self) -> bool {
+        self.txn.as_ref().is_some_and(|t| t.aborted)
+    }
+
+    /// Refuses while the open transaction is aborted, as every statement but its
+    /// COMMIT or ROLLBACK is.
+    pub fn txn_refuse_aborted(&self) -> Result<(), ClientError> {
+        match &self.txn {
+            Some(txn) => txn.refuse_aborted(),
+            None => Ok(()),
+        }
+    }
+
+    /// Abort the open transaction, if one is open: it stays open until a COMMIT
+    /// or ROLLBACK ends it, and neither lands its writes.
+    pub fn txn_abort(&mut self) {
+        if let Some(txn) = &mut self.txn {
+            txn.aborted = true;
+        }
     }
 
     /// Open a transaction; errors if one is already open. Each family it buffers
     /// carries the basis of the read it was built from, which COMMIT checks.
     pub fn txn_begin(&mut self) -> Result<(), ClientError> {
+        self.txn_refuse_aborted()?;
         if self.txn.is_some() {
             return Err(ClientError::from("transaction already open"));
         }
@@ -54,10 +80,11 @@ impl GnitzClient {
     }
 
     /// Commit the open transaction atomically and return its durable zone LSN, `0`
-    /// when it wrote nothing. Errors if no transaction is open; the transaction is
-    /// closed even when the commit fails. The buffer ships as one `PUSH_TXN`
-    /// frame, whose families land together under one zone LSN or not at all; an
-    /// empty buffer sends nothing.
+    /// when it wrote nothing. Errors if no transaction is open, and refuses an
+    /// aborted one, sending nothing; the transaction is closed even when the
+    /// commit fails. The buffer ships as one `PUSH_TXN` frame, whose families
+    /// land together under one zone LSN or not at all; an empty buffer sends
+    /// nothing.
     ///
     /// A `StaleCatalog` refusal is reported as `TxnConflict`: a relation the
     /// transaction wrote has been altered since this client resolved it — which
@@ -67,16 +94,18 @@ impl GnitzClient {
     /// afresh.
     pub async fn txn_commit(&mut self) -> Result<u64, ClientError> {
         let buf = self.txn.take().ok_or_else(no_transaction)?;
+        if buf.aborted {
+            return Err(ClientError::from(
+                "the transaction was aborted by a failed statement; it is rolled back",
+            ));
+        }
         if buf.families.is_empty() {
             return Ok(0);
         }
         self.ack(Request::PushTxn(&buf.families)).await.map_err(|e| match e {
             ClientError::Refused(WireFault { status: WireStatus::StaleCatalog, text }) => {
                 self.kept.retain(|_, rel| !buf.tids.contains_key(&rel.tid));
-                ClientError::Refused(WireFault {
-                    status: WireStatus::TxnConflict,
-                    text: format!("transaction conflict: {text}; retry"),
-                })
+                conflict(text)
             }
             e => e,
         })
@@ -125,6 +154,7 @@ impl GnitzClient {
             keys: bool,
             ask: Ask,
         }
+        self.txn_refuse_aborted()?;
         let mut planned: Vec<Planned<'a>> = Vec::new();
         for RmwRead { target, bound, predicate, keys } in reads {
             if planned.iter().any(|p| p.target.tid == target.tid) {
@@ -222,6 +252,8 @@ pub(crate) struct TxnBuffer {
     families: Vec<PushFamily>,
     /// Every tid with a family.
     tids: HashMap<u64, TidWrites>,
+    /// Set by [`GnitzClient::txn_abort`]; refuses every later write.
+    aborted: bool,
 }
 
 /// One tid's families and the read index over them.
@@ -286,6 +318,7 @@ impl TxnBuffer {
         mode: WireConflictMode,
         basis: u64,
     ) -> Result<(), ClientError> {
+        self.refuse_aborted()?;
         let (target, batch) = (target.into(), batch.into());
         let tid = target.tid;
         if batch.is_empty() {
@@ -312,7 +345,9 @@ impl TxnBuffer {
         Ok(())
     }
 
-    /// `schema` has the layout of `tid`'s first family, which every later one shares.
+    /// `schema` has the layout of `tid`'s first family, which every later one
+    /// shares. Refused `TxnConflict` otherwise, as COMMIT refuses a relation
+    /// altered since the transaction wrote it.
     fn check_layout(&self, tid: u64, schema: &Schema) -> Result<(), ClientError> {
         let Some(t) = self.tids.get(&tid) else {
             return Ok(());
@@ -324,9 +359,18 @@ impl TxnBuffer {
             .same_region_types(schema.layout())
         {
             true => Ok(()),
-            false => Err(ClientError::from(format!(
+            false => Err(conflict(format!(
                 "relation {tid} changed layout during this transaction"
             ))),
+        }
+    }
+
+    fn refuse_aborted(&self) -> Result<(), ClientError> {
+        match self.aborted {
+            true => Err(ClientError::from(
+                "current transaction is aborted, commands ignored until end of transaction block",
+            )),
+            false => Ok(()),
         }
     }
 

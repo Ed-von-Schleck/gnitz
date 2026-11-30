@@ -28,6 +28,9 @@ gnitz --data ./devdb -f schema.sql
 ```
 
 Statements end with `;`. Tab completes keywords, names and meta-commands.
+Each statement runs on its own, as `psql` sends them, so several writes on one
+line are not one [transaction](../sql/writes.md#transactions). The prompt ends
+in `=*>` inside a transaction, and in `=!>` inside an aborted one.
 
 ## Meta-commands
 

@@ -34,11 +34,12 @@ impl Validator for SqlValidator {
     }
 }
 
-/// `schema=>`, psql's shape: `=*>` inside a transaction, `->` on a
-/// continuation line.
+/// `schema=>`, psql's shape: `=*>` inside a transaction, `=!>` inside an
+/// aborted one, `->` on a continuation line.
 struct ShellPrompt {
     schema: String,
-    in_transaction: bool,
+    /// psql's transaction mark, and the indicator's colour with it.
+    txn: (&'static str, Color),
 }
 
 impl Prompt for ShellPrompt {
@@ -55,8 +56,7 @@ impl Prompt for ShellPrompt {
             PromptEditMode::Vi(PromptViMode::Normal) => ":",
             _ => "=",
         };
-        let txn = if self.in_transaction { "*" } else { "" };
-        Cow::Owned(format!("{mark}{txn}> "))
+        Cow::Owned(format!("{mark}{}> ", self.txn.0))
     }
 
     fn render_prompt_multiline_indicator(&self) -> Cow<'_, str> {
@@ -76,10 +76,7 @@ impl Prompt for ShellPrompt {
     }
 
     fn get_indicator_color(&self) -> Color {
-        match self.in_transaction {
-            true => Color::Yellow,
-            false => Color::Green,
-        }
+        self.txn.1
     }
 }
 
@@ -206,7 +203,11 @@ pub fn run(shell: &mut Shell, vi: bool) -> ExitCode {
         }
         let prompt = ShellPrompt {
             schema: shell.options.schema.clone(),
-            in_transaction: shell.client.txn_active(),
+            txn: match (shell.client.txn_aborted(), shell.client.txn_active()) {
+                (true, _) => ("!", Color::Red),
+                (false, true) => ("*", Color::Yellow),
+                (false, false) => ("", Color::Green),
+            },
         };
         match line_editor.read_line(&prompt) {
             Ok(Signal::Success(buffer)) => {

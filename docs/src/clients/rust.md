@@ -309,6 +309,9 @@ let lsn = client.txn_commit().await?;
 Between `txn_begin` and `txn_commit` the client sends no write; the commit
 sends them all, written together or not at all. `txn_rollback` discards them.
 SQL's `BEGIN`, `COMMIT` and `ROLLBACK` open and end the same transaction. A
+statement that fails inside it aborts it, as in
+[SQL](../sql/writes.md#transactions): `txn_aborted` says so, later statements
+and pushes are refused, and `txn_commit` refuses it with nothing written. A
 commit that conflicts with another client's write fails with a `TxnConflict`
 refusal and writes nothing; run the transaction again.
 

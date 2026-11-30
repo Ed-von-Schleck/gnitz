@@ -90,7 +90,11 @@ discards them. Inside a transaction:
   `EXPLAIN` run.
 - A `SELECT` sees the state before the transaction, not its own writes; an
   `UPDATE`, `DELETE` or `TRUNCATE` does see them.
-- An `INSERT` into a stream is refused, and the transaction stays open.
+- An `INSERT` into a stream is refused.
+
+As in PostgreSQL, a statement that fails inside a transaction aborts it: every
+later statement is refused until `COMMIT` or `ROLLBACK` ends it, and either one
+discards its writes.
 
 ```sql
 CREATE TABLE clicks (id BIGINT PRIMARY KEY, page BIGINT) WITH (stream = true);
@@ -106,9 +110,24 @@ INSERT INTO clicks VALUES (1, 7);
 'clicks' is a stream; INSERT inside a transaction requires a base table
 ```
 
-```sql
-COMMIT;
+```sql,refused
+INSERT INTO stock VALUES (7, 'nail', 5);
 ```
+
+```text
+current transaction is aborted, commands ignored until end of transaction block
+```
+
+```sql
+ROLLBACK;
+```
+
+Several statements sent together outside a transaction, as one call of a
+client's SQL entry point, are one transaction when every one of them is an
+`INSERT`, `UPDATE`, `DELETE` or `TRUNCATE` and no `INSERT` names a stream: they
+are written together or not at all. Any other group runs one statement at a
+time, each written as it runs; PostgreSQL makes every such group one
+transaction.
 
 An `UPDATE` or `DELETE` reads the rows it changes. If another client writes
 any row of that table between the read and the `COMMIT`, the `COMMIT` is refused with
