@@ -32,7 +32,7 @@ fn cat() -> TestCatalog {
 fn a_truncate_names_each_table_once() {
     let cat = cat();
     let p = plan(&cat, "TRUNCATE TABLE u, t, ONLY u CONTINUE IDENTITY RESTRICT").expect("plans");
-    let tids: Vec<u64> = p.targets.iter().map(|t| t.tid).collect();
+    let tids: Vec<u64> = p.targets.iter().map(|(_, t)| t.tid).collect();
     assert_eq!(tids, [2, 1]);
     assert!(!p.cascade);
     assert!(plan(&cat, "TRUNCATE t CASCADE").expect("plans").cascade);

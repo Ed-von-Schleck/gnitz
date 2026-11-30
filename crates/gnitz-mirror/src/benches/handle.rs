@@ -47,6 +47,7 @@ fn copy_index_bench() {
             serial: false,
             schema: Arc::clone(&schema),
             indexes: indexed.then_some(index).into_iter().collect(),
+            reach: Default::default(),
             token: 1,
         };
         store.refill(&RelName::new("s", "v").unwrap(), &desc).unwrap();

@@ -33,9 +33,28 @@ impl GnitzSqlError {
     /// The text of a [`WireStatus::Error`] refusal; `None` for every other failure.
     pub(crate) fn rejection(&self) -> Option<&str> {
         match self {
-            GnitzSqlError::Client(ClientError::Refused(WireFault { status: WireStatus::Error, text })) => Some(text),
+            GnitzSqlError::Client(
+                ClientError::Refused(WireFault { status: WireStatus::Error, text })
+                | ClientError::RefusedInTransaction(text),
+            ) => Some(text),
             _ => None,
         }
+    }
+
+    /// This [`WireStatus::Error`] refusal, as one an open transaction alone
+    /// makes ([`ClientError::RefusedInTransaction`]).
+    pub(crate) fn in_transaction(self) -> Self {
+        match self {
+            GnitzSqlError::Client(ClientError::Refused(f)) if f.status == WireStatus::Error => {
+                GnitzSqlError::Client(ClientError::RefusedInTransaction(f.text))
+            }
+            other => other,
+        }
+    }
+
+    /// Whether this is a refusal an open transaction alone makes.
+    pub(crate) fn refused_in_transaction(&self) -> bool {
+        matches!(self, GnitzSqlError::Client(ClientError::RefusedInTransaction(_)))
     }
 
     /// This [`WireStatus::Error`] refusal, named with the clause it was raised in.

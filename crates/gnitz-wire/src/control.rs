@@ -519,7 +519,7 @@ pub(crate) struct VerbShape {
 /// Maximum relations in one `SCAN_MULTI`. The master holds one scan lease and
 /// one reply train of bookkeeping per relation; a handful of related tables
 /// covers a realistic consistent snapshot.
-const SCAN_MULTI_MAX_RELATIONS: usize = 16;
+pub const SCAN_MULTI_MAX_RELATIONS: usize = 16;
 
 impl VerbShape {
     pub(crate) const fn of(verb: ClientVerb) -> VerbShape {

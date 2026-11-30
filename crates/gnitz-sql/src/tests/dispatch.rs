@@ -91,3 +91,24 @@ fn each_statement_takes_its_turn_in_a_session() {
         assert_eq!(savepoint_name(&ident), name);
     }
 }
+
+/// Which blocks of a script run as one implicit transaction: two or more
+/// statements a transaction may hold, reads among them.
+#[test]
+fn a_block_of_reads_and_writes_is_one_implicit_transaction() {
+    let implicit_of = |sql: &str| implicit_transaction(&crate::source::split_statements(sql).unwrap());
+    for (sql, implicit) in [
+        ("INSERT INTO t VALUES (1); SELECT * FROM t", true),
+        ("SELECT * FROM t; EXPLAIN SELECT * FROM t", true),
+        ("DELETE FROM t; TRUNCATE t; COMMIT", true),
+        ("INSERT INTO t VALUES (1)", false),
+        (
+            "INSERT INTO t VALUES (1); CREATE TABLE u (id BIGINT PRIMARY KEY)",
+            false,
+        ),
+        ("INSERT INTO t VALUES (1); SAVEPOINT a", false),
+        ("BEGIN; INSERT INTO t VALUES (1)", false),
+    ] {
+        assert_eq!(implicit_of(sql), implicit, "{sql}");
+    }
+}

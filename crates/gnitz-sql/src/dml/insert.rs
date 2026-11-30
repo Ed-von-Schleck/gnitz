@@ -19,23 +19,13 @@ use crate::names::extract_object_name;
 use crate::rules::{ClassWant, column_names, require_class, require_column};
 use crate::validate::{QueryEnvelope, reject_unhonored_query_clauses};
 use gnitz_core::{ClientError, ProtocolError, RelDescriptor, RelName, Schema, ZSetBatch};
-use gnitz_wire::{FixedInt, RelClass};
+use gnitz_wire::FixedInt;
 use gnitz_zset::algebra::pk_firsts;
 use rustc_hash::FxHashMap;
 use sqlparser::ast::{
     ConflictTarget, DoUpdate, Expr, Insert, ObjectName, OnConflict, OnConflictAction, OnInsert, Parens, SetExpr,
     TableObject, Values,
 };
-
-/// Whether `insert` names a stream, which takes no transactional write.
-pub(crate) fn inserts_into_stream(insert: &Insert, cat: &dyn Catalog) -> bool {
-    let TableObject::TableName(name) = &insert.table else {
-        return false;
-    };
-    extract_object_name(name, cat.schema_name(), "INSERT")
-        .and_then(|name| cat.probe_relation(&name))
-        .is_ok_and(|rel| rel.class == RelClass::Stream)
-}
 
 /// Plan an INSERT; `in_txn` when it would be buffered in an open transaction.
 pub(super) fn plan_insert(insert: &Insert, cat: &dyn Catalog, in_txn: bool) -> Result<WritePlan, GnitzSqlError> {
@@ -129,7 +119,8 @@ pub(super) fn plan_insert(insert: &Insert, cat: &dyn Catalog, in_txn: bool) -> R
             &table_name,
             ClassWant::BaseTable,
             "INSERT inside a transaction",
-        )?;
+        )
+        .map_err(GnitzSqlError::in_transaction)?;
     }
     let schema = &target.schema;
 
@@ -178,6 +169,7 @@ pub(super) fn plan_insert(insert: &Insert, cat: &dyn Catalog, in_txn: bool) -> R
                 })
                 .transpose()?,
             rows,
+            name: table_name,
         },
         Some(set) => {
             // An ON CONFLICT resolves each key's first row; DO UPDATE refuses a

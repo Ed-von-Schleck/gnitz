@@ -86,18 +86,23 @@ COMMIT;
 A transaction's writes become visible together at `COMMIT`, and `ROLLBACK`
 discards them. Inside a transaction:
 
-- DDL is refused; `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `SELECT` and
-  `EXPLAIN` run.
+- DDL is refused; `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `SELECT` (with
+  [`FOR UPDATE`](#locking-rows)) and `EXPLAIN` run.
 - A `SELECT`, `UPDATE`, `DELETE` or `TRUNCATE` sees the transaction's own
   writes. A view holds committed writes only, so a `SELECT` of a view that
-  reads a table the transaction has written is refused. `ON DELETE CASCADE`
-  is applied at `COMMIT`, so a `SELECT` of a table that a delete in the
-  transaction cascades into is refused too.
+  reads a table the transaction has written is refused.
+- A `DELETE` applies `ON DELETE CASCADE` at once, as PostgreSQL does: the
+  rows referencing the rows it deletes, the transaction's own included, are
+  deleted by the same statement, down every level, and the statements after
+  it see them gone. A referencing row another client commits before the
+  `COMMIT` is deleted by the `COMMIT`; one that client changes, of the rows
+  the cascade deleted, makes the `COMMIT` fail as a conflict.
 - An `INSERT` into a stream is refused.
 - A duplicate key, or a broken `UNIQUE` or foreign key, is reported by
   `COMMIT`, which then writes nothing: the constraints behave as
   PostgreSQL's `DEFERRABLE INITIALLY DEFERRED` ones. `INSERT … ON CONFLICT`
-  handles a duplicate key at its own statement.
+  handles a duplicate key at its own statement, and so does an `INSERT`
+  while a [savepoint](#savepoints) is open.
 
 ```sql
 CREATE VIEW low_stock AS SELECT id, item FROM stock WHERE qty < 20;
@@ -153,12 +158,15 @@ ROLLBACK;
 
 Several statements sent together outside a transaction, as one call of a
 client's SQL entry point, are one transaction when every one of them is an
-`INSERT`, `UPDATE`, `DELETE` or `TRUNCATE` and no `INSERT` names a stream: they
-are written together or not at all. A `COMMIT` or `ROLLBACK` sent with them
-ends the group it closes: `COMMIT` writes a group of writes, `ROLLBACK`
-discards it, and the statements after it are a group of their own. Any other
-group runs one statement at a time, each written as it runs; PostgreSQL makes
-every such group one transaction.
+`INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `SELECT` or `EXPLAIN`: a `SELECT`
+among them sees the writes before it, and they are written together or not at
+all. A `COMMIT` or `ROLLBACK` sent with them ends the group it closes: `COMMIT`
+writes the group, `ROLLBACK` discards it, and the statements after it are a
+group of their own. A group that reaches a statement a transaction refuses —
+an `INSERT` into a stream, or a `SELECT` refused as shown above — runs again
+from its start one statement at a time, each written as it runs, and so does a
+group holding any other statement; PostgreSQL makes every such group one
+transaction.
 
 An `UPDATE`, `DELETE` or `INSERT ... ON CONFLICT` reads the rows it changes.
 If another client writes one of those rows' keys between the read and the
@@ -172,6 +180,44 @@ keys those writes touched, and then any write to the table after the read
 refuses the `COMMIT`. Outside a transaction the statement is retried a few
 times automatically, and reports the conflict only when another client keeps
 writing those rows.
+
+### Locking rows
+
+A plain `SELECT` inside a transaction holds nothing: when another client
+changes a row you read and you then write a value computed from it, your write
+lands over theirs, as under PostgreSQL's `READ COMMITTED`. `SELECT … FOR
+UPDATE` locks the rows it returns:
+
+```sql
+BEGIN;
+SELECT qty FROM stock WHERE id = 5 FOR UPDATE;
+UPDATE stock SET qty = 39 WHERE id = 5;
+COMMIT;
+```
+
+If another client writes one of those rows' keys after the read, the `COMMIT`
+is refused with nothing written, as it is for an `UPDATE` of the row; and once
+the transaction commits, it refuses the `COMMIT` of another transaction that
+read one of them before. No statement waits for a lock: the conflict is found
+at `COMMIT`, so `NOWAIT` and `SKIP LOCKED` are refused. With a `LIMIT`, only
+the rows returned are locked, and those an `OFFSET` skips, as in PostgreSQL.
+A locked row is written back unchanged at `COMMIT` — a durable write, which
+leaves every view of the table as it was — so the transaction counts as
+having written the table, and a `SELECT` of a view over it is then refused.
+Outside a transaction `FOR UPDATE` is a plain read.
+
+`FOR UPDATE` locks the rows of one table named in `FROM`, optionally as `OF`
+that table; a view, a `WITH` query, an aggregate, `DISTINCT` or `GROUP BY`
+is refused. A shared lock is refused, since two transactions sharing a row
+would conflict:
+
+```sql,refused
+SELECT * FROM stock FOR SHARE;
+```
+
+```text
+FOR SHARE is not supported: a row is locked by writing it back at COMMIT, so two transactions sharing one would conflict; use FOR UPDATE
+```
 
 ### Savepoints
 
@@ -206,5 +252,30 @@ find the newest savepoint of that name. `ROLLBACK TO` keeps the savepoint and
 forgets the ones made after it; `RELEASE` forgets it and those after it. An
 unknown name is an error, which aborts the transaction.
 
-A broken key, `UNIQUE` or foreign key is reported by `COMMIT` whether a
-savepoint is open or not, so `ROLLBACK TO` does not recover from one.
+While a savepoint is open, an `INSERT` checks its keys at once, against the
+committed rows and the transaction's own writes, and an `INSERT` of a
+duplicate key fails, so `ROLLBACK TO` recovers from it. `COMMIT` checks the
+keys again, and refuses a key another client committed in between.
+
+```sql
+BEGIN;
+SAVEPOINT before_hinge;
+```
+
+```sql,refused
+INSERT INTO stock VALUES (8, 'hinge', 30);
+```
+
+```text
+duplicate key value violates unique constraint "public_stock_pkey": Key (id)=(8) already exists
+```
+
+```sql
+ROLLBACK TO SAVEPOINT before_hinge;
+UPDATE stock SET qty = 30 WHERE id = 8;
+COMMIT;
+```
+
+A broken `UNIQUE` or foreign key is reported by `COMMIT` whether a savepoint is
+open or not, so `ROLLBACK TO` does not recover from one; nor from a duplicate
+key written without a savepoint open, or by a client's push of rows.

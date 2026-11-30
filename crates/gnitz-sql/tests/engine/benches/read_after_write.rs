@@ -7,16 +7,6 @@ use gnitz_wire::{ReadBound, ReadSpec, WireConflictMode};
 const WORKERS: usize = 4;
 const ITERS: u64 = 2000;
 
-/// Child pids of `pid`, over all its threads.
-fn children(pid: u32) -> Vec<u32> {
-    let mut out = Vec::new();
-    for task in std::fs::read_dir(format!("/proc/{pid}/task")).unwrap() {
-        let kids = std::fs::read_to_string(task.unwrap().path().join("children")).unwrap_or_default();
-        out.extend(kids.split_whitespace().map(|p| p.parse::<u32>().unwrap()));
-    }
-    out
-}
-
 /// Voluntary context switches of every thread of `pid`.
 fn voluntary_switches(pid: u32) -> u64 {
     let mut total = 0;

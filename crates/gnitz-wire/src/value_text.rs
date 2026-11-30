@@ -7,7 +7,9 @@
 
 use core::fmt;
 
-use crate::{ColType, FixedInt, FloatText, TypeCode, write_date, write_decimal, write_timestamp, write_uuid};
+use crate::{
+    ColType, FixedInt, FloatText, TypeCode, decode_opk_u128, write_date, write_decimal, write_timestamp, write_uuid,
+};
 
 /// The longest text any value-text writer produces: a UUID's 36. The others
 /// are shorter — a TIMESTAMP at most 29 (`-290308-12-21 19:59:05.224192`, at
@@ -46,6 +48,56 @@ impl fmt::Display for ValueText {
                 }
             }
         }
+    }
+}
+
+/// What an inserted key collided with, in a uniqueness refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyClash {
+    /// Another row of the same write.
+    InBatch,
+    /// A row the relation holds.
+    Committed,
+}
+
+/// A key as a refusal spells it: each PK column's value of the OPK bytes `pk`
+/// as a client prints it, `, `-joined; `types` are the PK columns' types in
+/// PK-list order.
+fn pk_text(types: impl IntoIterator<Item = ColType>, pk: &[u8]) -> String {
+    let mut off = 0;
+    let text = (types.into_iter())
+        .map(|ty| {
+            let cell = &pk[off..off + ty.tc.wire_stride()];
+            off += cell.len();
+            ValueText(ty, decode_opk_u128(cell, ty.tc)).to_string()
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    debug_assert_eq!(off, pk.len(), "one type per PK column");
+    text
+}
+
+/// The PostgreSQL-style refusal of an insert of key `pk` into `schema.table`,
+/// an integrity violation:
+/// `cols` names its PK columns, `, `-joined, and `types` are their types
+/// ([`pk_text`]). The engine's COMMIT-time check and a client's check at the
+/// statement both spell the refusal here.
+pub fn pk_violation(
+    schema: &str,
+    table: &str,
+    cols: &str,
+    types: impl IntoIterator<Item = ColType>,
+    pk: &[u8],
+    clash: KeyClash,
+) -> crate::WireFault {
+    let key = pk_text(types, pk);
+    let what = match clash {
+        KeyClash::InBatch => format!("Batch contains multiple rows with key ({cols})=({key})"),
+        KeyClash::Committed => format!("Key ({cols})=({key}) already exists"),
+    };
+    crate::WireFault {
+        status: crate::WireStatus::IntegrityViolation,
+        text: format!("duplicate key value violates unique constraint \"{schema}_{table}_pkey\": {what}"),
     }
 }
 

@@ -1,6 +1,6 @@
 use super::*;
 use crate::test_support::u64_i64_cols;
-use gnitz_wire::{FkAction, FkRef};
+use gnitz_wire::{FkAction, FkRef, RelDescriptorBlob, Target};
 
 // ── test_write_lock_set ─────────────────────────────────────────────────
 
@@ -109,6 +109,69 @@ fn a_write_locks_what_its_cascade_can_delete_from() {
         .collect();
     assert_eq!(by_parent, [(mid, Cascade), (held, Restrict)]);
 
+    engine.close();
+}
+
+/// A table's descriptor names the foreign keys referencing it and the tables
+/// whose deletes cascade into it, and a view's the tables it reads and the
+/// cascades into them. Creating or dropping a child changes its parent's
+/// descriptor, and so refuses a request built under the old token.
+#[test]
+fn a_descriptor_carries_the_cascades_and_its_token_follows_them() {
+    let (_dir, mut engine) = empty_catalog(1);
+    let table = |engine: &mut CatalogEngine, name: &str, fks: &[(u64, FkAction)]| {
+        let mut cols = vec![col_def("id", TypeCode::U64)];
+        for (i, &(parent, on_delete)) in fks.iter().enumerate() {
+            cols.push(fk_def_on_delete(&format!("r{i}"), TypeCode::U64, parent, 0, on_delete));
+        }
+        engine.create_table(&format!("public.{name}"), &cols, &[0]).unwrap()
+    };
+    let desc = |engine: &CatalogEngine, tid| {
+        let (blob, token) = engine.resolve_answer(tid).unwrap();
+        let d = RelDescriptorBlob::decode(&blob).unwrap();
+        let children: Vec<(u64, u32, FkAction, String)> = d
+            .reach
+            .children
+            .iter()
+            .map(|c| (c.child, c.fk_col, c.on_delete, format!("{}.{}", c.schema, c.name)))
+            .collect();
+        (children, d.reach.reads, d.reach.cascaded_from, token)
+    };
+    use FkAction::{Cascade, Restrict};
+    let root = table(&mut engine, "root", &[]);
+    let (_, _, _, token) = desc(&engine, root);
+    let held = table(&mut engine, "held", &[(root, Restrict)]);
+    let restricted = desc(&engine, root).3;
+    assert_ne!(restricted, token, "a restricting child");
+    let mid = table(&mut engine, "mid", &[(root, Cascade)]);
+    let leaf = table(&mut engine, "leaf", &[(mid, Cascade), (held, Cascade)]);
+    let stale = engine.check_token(Target { tid: root, token }).unwrap_err();
+    assert_eq!(stale.status, gnitz_wire::WireStatus::StaleCatalog);
+
+    let (children, reads, from, cascading) = desc(&engine, root);
+    assert_eq!(
+        children,
+        [
+            (held, 1, Restrict, "public.held".to_string()),
+            (mid, 1, Cascade, "public.mid".to_string())
+        ]
+    );
+    assert!(reads.is_empty() && from.is_empty());
+    assert_eq!(desc(&engine, mid).2, [root]);
+    assert_eq!(desc(&engine, leaf).2, [root, held, mid]);
+
+    let cols = vec![col_def("id", TypeCode::U64), col_def("r0", TypeCode::U64)];
+    let view = traced_view(&mut engine, leaf, "v", &cols);
+    let (children, reads, from, _) = desc(&engine, view);
+    assert!(children.is_empty());
+    assert_eq!((reads, from), (vec![leaf], vec![root, held, mid]));
+
+    engine.drop_view("public.v").unwrap();
+    engine.drop_table("public.leaf").unwrap();
+    engine.drop_table("public.mid").unwrap();
+    let stale = engine.check_token(Target { tid: root, token: cascading }).unwrap_err();
+    assert_eq!(stale.status, gnitz_wire::WireStatus::StaleCatalog);
+    assert_eq!(desc(&engine, root).3, restricted, "back to its answer before them");
     engine.close();
 }
 

@@ -5,9 +5,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use gnitz_wire::{
-    Circuit, CircuitRow, ColTabRow, ColumnDef, FkRef, IdxTabRow, IdxTabSlot, KeyRange, PkColList, RELTAB_PAY_NAME,
-    RELTAB_PAY_SCHEMA_ID, ReadBound, ReadSpec, SchemaTabRow, SysFamily, SysRow, TableProps, TableTabRow, ViewParts,
-    ViewProps, ViewTabRow, payload_bytes, payload_str, payload_u64,
+    Circuit, CircuitRow, ColTabRow, ColTabSlot, ColumnDef, FkRef, IdxTabRow, IdxTabSlot, KeyRange, PkColList,
+    RELTAB_PAY_NAME, RELTAB_PAY_SCHEMA_ID, ReadBound, ReadSpec, SchemaTabRow, SysFamily, SysRow, TableProps,
+    TableTabRow, ViewParts, ViewProps, ViewTabRow, payload_bytes, payload_str, payload_u64,
 };
 
 use crate::catalog::{CATALOG_FAMILIES, Catalog, idx_rows};
@@ -171,7 +171,9 @@ impl DdlBundle {
     }
 
     /// The relations whose descriptor the bundle changes: every row names its
-    /// relation in its leading key column, an index row in `owner_id`.
+    /// relation in its leading key column, an index row in `owner_id`; and a
+    /// foreign key column's row names the table it references, whose
+    /// descriptor lists the keys referencing it.
     fn relations_written(&self) -> HashSet<u64> {
         let mut ids = HashSet::new();
         for (family, rows) in self.families() {
@@ -181,6 +183,9 @@ impl DdlBundle {
                     SysFamily::Index => payload_u64(&rows, i, IdxTabSlot::owner_id as usize),
                     _ => gnitz_wire::sys_leading_id(rows.get_pk_bytes(i)),
                 });
+                if family == SysFamily::Column {
+                    ids.insert(payload_u64(&rows, i, ColTabSlot::fk_table_id as usize));
+                }
             }
         }
         ids

@@ -4,6 +4,7 @@ mod base_replay;
 mod data_format;
 mod ddl_txn;
 mod key_reply;
+mod read_for_update;
 mod read_modify_write;
 mod scan_spec_guard;
 mod snapshot;

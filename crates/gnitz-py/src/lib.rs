@@ -97,6 +97,7 @@ pub(crate) fn client_err(e: ClientError) -> PyErr {
         },
         ClientError::MirrorPoisoned => GnitzMirrorPoisonedError::new_err(e.to_string()),
         ClientError::MirrorBehind(_) => GnitzMirrorBehindError::new_err(e.to_string()),
+        ClientError::RefusedInTransaction(text) => GnitzRefusedError::new_err(text),
         e @ ClientError::Mirror(_) => gnitz_err(e),
     }
 }

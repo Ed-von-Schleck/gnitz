@@ -21,9 +21,10 @@ Each of these is described on the page it links to.
 | `AND`, `OR` with an operand that has no value | An error when that operand is evaluated first | No error when the other operand decides it ([Operators](functions.md#operators)) |
 | A quotient with a `DECIMAL` operand; `AVG` of integers or `DECIMAL`s | `NUMERIC` | `DOUBLE` ([Operators](functions.md#operators), [Aggregates](functions.md#aggregates)) |
 | `UNIQUE` | Checked row by row, so a swap of two values is refused | Checked against the statement's result, so a swap is accepted ([`CREATE TABLE`](tables.md#create-table)) |
-| A broken key, `UNIQUE` or foreign key inside a transaction | Fails its statement | Fails the `COMMIT`, as a `DEFERRABLE INITIALLY DEFERRED` constraint does ([Transactions](writes.md#transactions)) |
-| A `SELECT` inside a transaction | Sees the transaction's own writes | Sees them in a table; refused for a view over a table the transaction has written, and for a table a delete in it cascades into ([Transactions](writes.md#transactions)) |
-| Several statements sent together, outside a transaction | One transaction | One transaction only when all are writes to tables; otherwise each is written as it runs ([Transactions](writes.md#transactions)) |
+| A broken key, `UNIQUE` or foreign key inside a transaction | Fails its statement | Fails the `COMMIT`, as a `DEFERRABLE INITIALLY DEFERRED` constraint does; a duplicate key fails its `INSERT` while a savepoint is open ([Transactions](writes.md#transactions)) |
+| A `SELECT` inside a transaction | Sees the transaction's own writes | Sees them in a table, a `DELETE`'s `ON DELETE CASCADE` included; refused for a view over a table the transaction has written ([Transactions](writes.md#transactions)) |
+| `SELECT … FOR UPDATE` | Blocks another writer of a locked row until `COMMIT` | Blocks no one: a commit to a locked row refuses the `COMMIT`; one table, and no `FOR SHARE`, `NOWAIT` or `SKIP LOCKED` ([Locking rows](writes.md#locking-rows)) |
+| Several statements sent together, outside a transaction | One transaction | One transaction only when all are reads and writes, and none is one a transaction refuses; otherwise each is written as it runs ([Transactions](writes.md#transactions)) |
 | `VARCHAR(n)`, `CHAR(n)` | Enforce the length | Are `TEXT` ([Data types](types.md#notes)) |
 | `DECIMAL` | Optional precision, enforced | Precision required, at most 18, not enforced ([Data types](types.md#notes)) |
 | An `INSERT` naming a `SERIAL` column | Accepted | Refused ([Data types](types.md#notes)) |

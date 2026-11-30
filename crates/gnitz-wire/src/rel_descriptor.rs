@@ -1,8 +1,10 @@
 //! The relation-descriptor blob a RESOLVE reply carries: the relation's class,
-//! keys and indexes, and its schema record.
+//! keys and indexes, its schema record, and what a transaction's writes reach
+//! through it: the foreign keys referencing a table, and the tables a view
+//! reads.
 
 use crate::codec::{MAX_LIST_LEN, Reader, Wire, Writer, decode_all};
-use crate::{PkColList, SysFamily, ViewBudget};
+use crate::{FkAction, PkColList, SysFamily, ViewBudget};
 
 wire_enum! {
     /// What a relation is, as the client sees it.
@@ -80,6 +82,76 @@ impl Wire for RelIndex {
     }
 }
 
+/// One foreign key referencing a table: column `fk_col` of table `child`,
+/// named `schema.name`, references the table's column `parent_col`, and a
+/// delete of a referenced row does `on_delete`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct FkChild {
+    pub child: u64,
+    pub fk_col: u32,
+    pub parent_col: u32,
+    pub on_delete: FkAction,
+    pub schema: String,
+    pub name: String,
+}
+
+impl Wire for FkChild {
+    fn write(&self, w: &mut Writer) {
+        w.u64(self.child)
+            .u32(self.fk_col)
+            .u32(self.parent_col)
+            .put(&self.on_delete)
+            .put(&self.schema)
+            .put(&self.name);
+    }
+    fn read(r: &mut Reader) -> Result<Self, String> {
+        Ok(FkChild {
+            child: r.u64()?,
+            fk_col: r.u32()?,
+            parent_col: r.u32()?,
+            on_delete: r.get()?,
+            schema: r.get()?,
+            name: r.get()?,
+        })
+    }
+}
+
+/// What a transaction's writes reach through a relation.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct TxnReach {
+    /// The foreign keys referencing a table, one per key; empty for any
+    /// other relation.
+    pub children: Vec<FkChild>,
+    /// A view's sources that are no view, transitively, ascending; empty for
+    /// any other relation.
+    pub reads: Vec<u64>,
+    /// The tables a delete from which cascades, through one or more `ON
+    /// DELETE CASCADE` foreign keys, into this table — or, for a view, into a
+    /// table of [`Self::reads`] — ascending. A table is among its own where a
+    /// cascade comes back round to it.
+    pub cascaded_from: Vec<u64>,
+}
+
+impl TxnReach {
+    /// The `ON DELETE CASCADE` keys of [`Self::children`].
+    pub fn cascades(&self) -> impl Iterator<Item = &FkChild> {
+        (self.children.iter()).filter(|c| c.on_delete == FkAction::Cascade)
+    }
+}
+
+impl Wire for TxnReach {
+    fn write(&self, w: &mut Writer) {
+        w.list(&self.children).list(&self.reads).list(&self.cascaded_from);
+    }
+    fn read(r: &mut Reader) -> Result<Self, String> {
+        Ok(TxnReach {
+            children: r.list("child list", MAX_LIST_LEN)?,
+            reads: r.list("read list", MAX_LIST_LEN)?,
+            cascaded_from: r.list("cascaded-from list", MAX_LIST_LEN)?,
+        })
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct RelDescriptorBlob<'a> {
     pub class: RelClass,
@@ -90,6 +162,7 @@ pub struct RelDescriptorBlob<'a> {
     pub indexes: Vec<RelIndex>,
     /// The relation's [`crate::schema_record`], names included.
     pub schema: &'a [u8],
+    pub reach: TxnReach,
 }
 
 impl<'a> RelDescriptorBlob<'a> {
@@ -99,7 +172,8 @@ impl<'a> RelDescriptorBlob<'a> {
             .bool(self.pk_repeats)
             .bool(self.serial)
             .list(&self.indexes)
-            .bytes32(self.schema);
+            .bytes32(self.schema)
+            .put(&self.reach);
         w.into_vec()
     }
 
@@ -110,12 +184,14 @@ impl<'a> RelDescriptorBlob<'a> {
             let serial = r.bool()?;
             let indexes = r.list("index list", MAX_LIST_LEN)?;
             let schema = r.bytes32()?;
+            let reach = r.get()?;
             Ok(RelDescriptorBlob {
                 class,
                 pk_repeats,
                 serial,
                 indexes,
                 schema,
+                reach,
             })
         })
     }

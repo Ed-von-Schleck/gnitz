@@ -96,8 +96,9 @@ pub enum SqlResult {
 ///
 /// The statements run as PostgreSQL runs them: a failure inside an open
 /// transaction, a script that does not parse included, aborts it, and outside
-/// one two or more writes to tables, or writes a COMMIT or ROLLBACK closes,
-/// are one implicit transaction. Any other statements run one at a time, each
+/// one two or more reads and writes, or ones a COMMIT or ROLLBACK closes, are
+/// one implicit transaction. Statements of any other kind, and ones that
+/// reach a statement only a transaction refuses, run one at a time, each
 /// committed as it runs. A BEGIN inside a transaction, and a COMMIT or ROLLBACK
 /// outside one, succeeds and does nothing.
 ///

@@ -455,6 +455,7 @@ impl GnitzClient {
                     serial: false,
                     schema,
                     indexes,
+                    reach: upstream.reach.clone(),
                     token: 0,
                 });
                 (upstream, desc, spec)
@@ -966,6 +967,11 @@ impl GnitzClient {
         let m = self.mirror.as_deref()?;
         let view = m.views.get(&tid).filter(|v| v.plan.is_some())?;
         Some(view.upstream.tid)
+    }
+
+    /// The name of the view or alias this client mirrors under id `tid`.
+    pub(crate) fn mirrored_name(&self, tid: u64) -> Option<&RelName> {
+        Some(&self.mirror.as_deref()?.views.get(&tid)?.name)
     }
 
     /// The descriptor of the mirrored view `name`, while its copy answers

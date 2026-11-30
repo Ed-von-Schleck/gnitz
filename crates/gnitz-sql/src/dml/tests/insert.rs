@@ -325,14 +325,17 @@ fn a_refused_insert_names_its_rule() {
 }
 
 /// Inside a transaction an INSERT takes a base table only: the COMMIT would
-/// refuse a stream's rows, so the statement is refused before it is buffered.
+/// refuse a stream's rows, so the statement is refused before it is buffered,
+/// as a refusal only a transaction makes.
 #[test]
 fn an_insert_inside_a_transaction_refuses_a_stream() {
     let cat = cat();
     let in_txn = |sql: &str| plan_write(&parse_stmt(sql), &cat, true);
+    let refused = in_txn("INSERT INTO st VALUES (1, 5)");
+    assert!(refused.as_ref().is_err_and(GnitzSqlError::refused_in_transaction));
     assert_rejects(
         "a stream",
-        in_txn("INSERT INTO st VALUES (1, 5)"),
+        refused,
         "'st' is a stream; INSERT inside a transaction requires a base table",
     );
     assert!(in_txn("INSERT INTO t VALUES (1, 20, 'b')").is_ok());
@@ -357,7 +360,7 @@ fn returning_a_relations_columns_replies_the_rows_written() {
         ("k", "v, id", ["v", "id"], 1),
     ] {
         let sql = format!("INSERT INTO {rel} (id, v) VALUES (1, 10) RETURNING {list}");
-        let Write::Insert { rows, returning: Some(mut map) } = insert(&cat, &sql).unwrap().write else {
+        let Write::Insert { rows, returning: Some(mut map), .. } = insert(&cat, &sql).unwrap().write else {
             panic!("`{sql}` has no map")
         };
         let out = map.apply(rows.clone()).expect("the map refuses nothing");

@@ -126,9 +126,12 @@ pub(crate) enum QueryEnvelope {
     /// No envelope clause at all: a CTE body (nested CTE), a derived table, a
     /// sub-query inner, an INSERT source, a parenthesized set-op side.
     Bare,
-    /// A whole query — a view body or a direct SELECT: its `WITH` and its
-    /// `ORDER BY` / `LIMIT` / `OFFSET` are left to the caller.
+    /// A view body: its `WITH` and its `ORDER BY` / `LIMIT` / `OFFSET` are
+    /// left to the caller.
     WithAndTail,
+    /// A direct SELECT: [`Self::WithAndTail`]'s clauses and its row-locking
+    /// clauses (`FOR UPDATE`) are left to the caller.
+    DirectSelect,
 }
 
 /// Reject every `Query`-envelope clause a narrowing site does not consume, and
@@ -141,7 +144,8 @@ pub(crate) fn reject_unhonored_query_clauses<'a>(
     honored: QueryEnvelope,
     context: &str,
 ) -> Result<&'a sqlparser::ast::SetExpr, GnitzSqlError> {
-    let whole = matches!(honored, QueryEnvelope::WithAndTail);
+    let whole = matches!(honored, QueryEnvelope::WithAndTail | QueryEnvelope::DirectSelect);
+    let locking = matches!(honored, QueryEnvelope::DirectSelect);
     let sqlparser::ast::Query {
         // Returned for the caller to dispatch on (the SELECT / set-op / VALUES /
         // CTE body).
@@ -149,10 +153,10 @@ pub(crate) fn reject_unhonored_query_clauses<'a>(
         // Conditionally honored (see `QueryEnvelope`).
         with,
         limit_clause,
+        locks,
         // Never honored by any narrowing site.
         order_by,
         fetch,
-        locks,
         for_clause,
         settings,
         format_clause,
@@ -163,7 +167,7 @@ pub(crate) fn reject_unhonored_query_clauses<'a>(
     reject_if(!whole && limit_clause.is_some(), context, "LIMIT/OFFSET")?;
     reject_if(!whole && order_by.is_some(), context, "ORDER BY")?;
     reject_if(fetch.is_some(), context, "FETCH")?;
-    reject_if(!locks.is_empty(), context, "FOR UPDATE/SHARE")?;
+    reject_if(!locking && !locks.is_empty(), context, "FOR UPDATE/SHARE")?;
     reject_if(for_clause.is_some(), context, "FOR XML/JSON/BROWSE")?;
     reject_if(settings.is_some(), context, "SETTINGS")?;
     reject_if(format_clause.is_some(), context, "FORMAT")?;

@@ -3,6 +3,7 @@ by the write's fold and committed with the write or not at all."""
 
 import pytest
 import _fk
+from _read import bag, rows
 from _serverproc import NEEDS_MULTI
 
 
@@ -166,17 +167,19 @@ _WRITES = {
     "a child inserted under the parent the transaction deletes": (
         _PAIR, _PAIR_ROWS,
         "BEGIN; DELETE FROM parent WHERE id = 1; INSERT INTO child VALUES (13, 0, 1); COMMIT", None),
-    # A parent replaced under its key has not left.
+    # As in PostgreSQL, a DELETE inside a transaction cascades at once: a parent
+    # inserted again under its key has lost its children.
     "a parent deleted and re-inserted": (
         _PAIR, _PAIR_ROWS,
         "BEGIN; DELETE FROM parent WHERE id = 1; INSERT INTO parent VALUES (1, 101); COMMIT",
-        {**_PAIR_ROWS, "parent": [(1, 101), (2, 200)]}),
+        {"parent": [(1, 101), (2, 200)], "child": [(20, 0, 2)]}),
     "a parent's payload update": (
         _PAIR, _PAIR_ROWS, "UPDATE parent SET val = 101 WHERE id = 1",
         {**_PAIR_ROWS, "parent": [(1, 101), (2, 200)]}),
     # Through a UNIQUE column that is no key: the delete of its row cascades, a
     # NULL code references nothing, and moving the code off a surviving row is
-    # an update, which no action covers.
+    # an update, which no action covers. A code handed on after its row's
+    # delete has taken its references with it.
     "a referenced code's row": (
         _CODE, _CODE_ROWS, "DELETE FROM p WHERE pid = 1",
         {"p": [(2, 200), (3, None)], "c": [(20, 200), (30, None)]}),
@@ -186,7 +189,7 @@ _WRITES = {
     "a referenced code handed to another row": (
         _CODE, _CODE_ROWS,
         "BEGIN; DELETE FROM p WHERE pid = 1; UPDATE p SET code = 100 WHERE pid = 3; COMMIT",
-        {"p": [(2, 200), (3, 100)], "c": _CODE_ROWS["c"]}),
+        {"p": [(2, 200), (3, 100)], "c": [(20, 200), (30, None)]}),
     "second-level references through a key member and a payload column": (
         _DEEP, _DEEP_ROWS, "DELETE FROM a WHERE id = 1",
         {"a": [(2,)], "b": [(8, 80, 2, 800)], "by_key": [(3, 80), (4, None)],
@@ -205,11 +208,12 @@ _WRITES = {
         "BEGIN; UPDATE child SET u = 5 WHERE cid = 10; INSERT INTO child VALUES (11, 5, 2); "
         "DELETE FROM parent WHERE id = 1; COMMIT",
         {"parent": [(2,)], "child": [(11, 5, 2)]}),
-    # The same hand-over where nothing deletes row 1: the code has not left.
+    # The same hand-over where nothing deletes row 1: the delete of row 2 took
+    # code 200's reference with it.
     "a code moved onto a row that stays": (
         _MOVED, _MOVED_ROWS,
         "BEGIN; DELETE FROM p WHERE pid = 2; UPDATE p SET code = 200 WHERE pid = 1; COMMIT",
-        {"a": [(1,), (2,)], "p": [(1, 1, 200), (3, 2, 300)], "c": _MOVED_ROWS["c"]}),
+        {"a": [(1,), (2,)], "p": [(1, 1, 200), (3, 2, 300)], "c": [(11, 300)]}),
     # One restricting reference refuses the whole delete; once nothing restricts
     # the rows the cascade reaches, it runs.
     "a restricting grandchild": (_chain(last="RESTRICT"), _CHAIN_ROWS, "DELETE FROM a WHERE id IN (2, 3)", None),
@@ -230,3 +234,70 @@ _WRITES = {
 @pytest.mark.parametrize("ddl,seed,write,after", _WRITES.values(), ids=_WRITES.keys())
 def test_a_cascade_deletes_what_the_fold_leaves_referencing_a_deleted_row(client, ddl, seed, write, after):
     _fk.check(client, ddl, seed, write, after)
+
+
+# `p ◄ ch`, cascading; each case is a transaction whose DELETE of `p` row 1
+# PostgreSQL cascades at once, so the statements after it see `ch` without row
+# 10: `(statements after the delete, what each reports, ch's rows after COMMIT)`.
+_PG_CH = (
+    "CREATE TABLE p (id BIGINT PRIMARY KEY, x BIGINT); "
+    "CREATE TABLE ch (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p(id) ON DELETE CASCADE, v BIGINT)"
+)
+_AFTER_DELETE = {
+    "an UPDATE of a cascaded row touches nothing": (
+        ["UPDATE ch SET pid = 2 WHERE id = 10"], [0], [(20, 2, 0)]),
+    "an upsert of a cascaded row's key inserts": (
+        ["INSERT INTO ch VALUES (10, 2, 8) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v"], [1],
+        [(10, 2, 8), (20, 2, 0)]),
+    "an INSERT of a cascaded row's key is no duplicate": (
+        ["INSERT INTO ch VALUES (10, 2, 7)"], [1], [(10, 2, 7), (20, 2, 0)]),
+    "an UPDATE under the deleted parent finds nothing": (
+        ["UPDATE ch SET v = v + 1 WHERE pid = 1"], [0], [(20, 2, 0)]),
+}
+
+
+@pytest.mark.parametrize("stmts,counts,after", _AFTER_DELETE.values(), ids=_AFTER_DELETE.keys())
+def test_a_delete_in_a_transaction_cascades_before_the_next_statement(client, stmts, counts, after):
+    """As in PostgreSQL: the cascade is applied by the DELETE, so a SELECT of the
+    child sees it and every later statement reads the child without the rows it
+    deleted."""
+    q = client.execute_sql
+    _fk.seed(client, _PG_CH, {"p": [(1, 0), (2, 0)], "ch": [(10, 1, 0), (20, 2, 0)]})
+    q("BEGIN")
+    assert q("DELETE FROM p WHERE id = 1")[0]["count"] == 1
+    assert bag(rows(client, "SELECT * FROM ch")) == {(20, 2, 0): 1}
+    assert [q(s)[0]["count"] for s in stmts] == counts
+    q("COMMIT")
+    assert _fk.held(client, ["p", "ch"]) == _fk.want({"p": [(2, 0)], "ch": after})
+
+
+def test_a_cascade_in_a_transaction_runs_down_every_level(client):
+    """A DELETE inside a transaction cascades through every level at once, the
+    transaction's own descendants included and the ones it deleted itself
+    skipped, and a ROLLBACK TO SAVEPOINT takes all of it back."""
+    q = client.execute_sql
+    _fk.seed(client, _chain(), _CHAIN_ROWS)
+    q("BEGIN; INSERT INTO b VALUES (19, 1); INSERT INTO c VALUES (190, 'new', 19); "
+      "DELETE FROM c WHERE id = 100; SAVEPOINT s")
+    assert q("DELETE FROM a WHERE id = 1")[0]["count"] == 1
+    for t in "abc":
+        assert bag(rows(client, f"SELECT * FROM {t}")) == _fk.want(_chain_after({1}))[t]
+    q("ROLLBACK TO SAVEPOINT s")
+    assert {r[0] for r in rows(client, "SELECT * FROM c WHERE b_id < 20")} == {101, 110, 111, 120, 121, 190}
+    q("DELETE FROM a WHERE id IN (1, 2)")
+    q("COMMIT")
+    assert _fk.held(client, "abc") == _fk.want(_chain_after({1, 2}))
+
+
+def test_a_cascade_in_a_transaction_follows_a_self_reference(client):
+    """A table referencing itself cascades down its trees and round a ring
+    inside a transaction, each row once, rows the transaction inserted
+    included."""
+    q = client.execute_sql
+    _fk.seed(client, _TREE, {"tree": _TREE_A + _TREE_B + [(7, 9), (8, 7), (9, 8)]})
+    q("BEGIN; INSERT INTO tree VALUES (114, 11), (1141, 114)")
+    q("DELETE FROM tree WHERE id IN (11, 7)")
+    left = [r for r in _TREE_A if not str(r[0]).startswith("11")] + _TREE_B
+    assert bag(rows(client, "SELECT * FROM tree")) == _fk.want({"tree": left})["tree"]
+    q("COMMIT")
+    assert _fk.held(client, ["tree"]) == _fk.want({"tree": left})

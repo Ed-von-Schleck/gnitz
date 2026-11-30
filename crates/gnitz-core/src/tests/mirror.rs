@@ -224,6 +224,7 @@ impl Peer {
             serial: false,
             indexes: vec![],
             schema: &record,
+            reach: Default::default(),
         };
         let hdr = ControlHeader::ack(tid, 0);
         self.send(&encode_frame(hdr, &blob.encode(), None));
@@ -255,6 +256,7 @@ fn fixture(views: &[(u64, &str, u64)]) -> (GnitzClient, Peer, Log) {
             serial: false,
             schema: Arc::clone(&schema),
             indexes: Vec::new(),
+            reach: Default::default(),
             token: 0,
         };
         let entry = MirroredView {

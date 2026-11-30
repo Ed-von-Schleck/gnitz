@@ -12,6 +12,8 @@ mod placement;
 mod resolve;
 mod views;
 
+#[path = "benches/cascade_delete.rs"]
+mod cascade_delete_bench;
 #[path = "benches/read_after_write.rs"]
 mod read_after_write_bench;
 
@@ -207,5 +209,15 @@ pub fn cell(batch: &ZSetBatch, ci: usize, row: usize) -> i64 {
 pub fn at_weight_one(rows: &[Vec<i64>]) -> Vec<Vec<i64>> {
     let mut out: Vec<Vec<i64>> = rows.iter().map(|r| r.iter().copied().chain([1]).collect()).collect();
     out.sort();
+    out
+}
+
+/// Child pids of `pid`, over all its threads.
+pub fn children(pid: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    for task in std::fs::read_dir(format!("/proc/{pid}/task")).unwrap() {
+        let kids = std::fs::read_to_string(task.unwrap().path().join("children")).unwrap_or_default();
+        out.extend(kids.split_whitespace().map(|p| p.parse::<u32>().unwrap()));
+    }
     out
 }

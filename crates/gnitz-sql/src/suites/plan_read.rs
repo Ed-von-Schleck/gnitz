@@ -543,6 +543,7 @@ fn a_distinct_reads_as_rows_only_over_a_sets_whole_key() {
         serial: false,
         schema: std::sync::Arc::clone(&tv.schema),
         indexes: Vec::new(),
+        reach: Default::default(),
         token: 0,
     };
     cat.insert(&in_sn("bv"), std::sync::Arc::new(bag));
@@ -610,6 +611,41 @@ fn a_reproducing_read_at_the_column_cap_ships_no_program() {
     let plan = read(&cat, "SELECT * FROM wide").unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(plan.reply_schema(), wide.schema.as_ref());
     assert!(plan.spec().expect("a relation read").sink.map.is_none());
+}
+
+/// `FOR UPDATE` over one table plans the read it locks: the plain read's
+/// spec, marked as locking, and EXPLAIN says so.
+#[test]
+fn for_update_plans_the_read_it_locks() {
+    let cat = cat();
+    for (sql, plain) in [
+        (
+            "SELECT v FROM t WHERE id = 3 FOR UPDATE",
+            "SELECT v FROM t WHERE id = 3",
+        ),
+        (
+            "SELECT * FROM t AS a ORDER BY w LIMIT 2 FOR UPDATE OF a",
+            "SELECT * FROM t AS a ORDER BY w LIMIT 2",
+        ),
+        ("SELECT w FROM t FOR UPDATE OF t FOR UPDATE", "SELECT w FROM t"),
+    ] {
+        let locking = read(&cat, sql).unwrap_or_else(|e| panic!("`{sql}`: {e:?}"));
+        let plain = read(&cat, plain).unwrap_or_else(|e| panic!("`{plain}`: {e:?}"));
+        assert!(locking.locks() && !plain.locks(), "`{sql}`");
+        assert_eq!(locking.spec(), plain.spec(), "`{sql}`");
+        let lines = explain(&cat, sql);
+        assert!(
+            lines.last().is_some_and(|l| l.starts_with("lock: ")),
+            "`{sql}`: {lines:?}"
+        );
+    }
+    // A subscription is never a lock.
+    let plan = read(&cat, "SELECT * FROM t FOR UPDATE").unwrap_or_else(|e| panic!("{e:?}"));
+    let refused = plan.into_subscription().err().map(|e| e.to_string());
+    assert!(
+        refused.as_ref().is_some_and(|e| e.contains("FOR UPDATE")),
+        "{refused:?}"
+    );
 }
 
 // ── Rejections ───────────────────────────────────────────────────────────────
@@ -681,7 +717,56 @@ fn a_read_the_planner_rejects_names_its_rule() {
             "SELECT id FROM t QUALIFY ROW_NUMBER() OVER (ORDER BY id) = 1",
             "QUALIFY",
         ),
-        ("SELECT id FROM t FOR UPDATE", "FOR UPDATE"),
+        // A row lock this planner does not take, in PostgreSQL's words where it has them.
+        ("SELECT id FROM t FOR SHARE", "FOR SHARE is not supported"),
+        (
+            "SELECT id FROM t FOR UPDATE NOWAIT",
+            "FOR UPDATE NOWAIT is not supported",
+        ),
+        (
+            "SELECT id FROM t FOR UPDATE SKIP LOCKED",
+            "FOR UPDATE SKIP LOCKED is not supported",
+        ),
+        ("SELECT id FROM t FOR UPDATE FOR SHARE", "FOR SHARE is not supported"),
+        (
+            "SELECT id FROM t FOR UPDATE OF u",
+            "relation \"u\" in FOR UPDATE clause not found in FROM clause",
+        ),
+        (
+            "SELECT id FROM t AS a FOR UPDATE OF t",
+            "relation \"t\" in FOR UPDATE clause not found in FROM clause",
+        ),
+        (
+            "SELECT id FROM t FOR UPDATE OF sn.t",
+            "must specify unqualified relation names",
+        ),
+        ("SELECT id FROM tv FOR UPDATE", "cannot lock rows in view \"tv\""),
+        ("SELECT * FROM st FOR UPDATE", "is a stream"),
+        (
+            "SELECT COUNT(*) FROM t FOR UPDATE",
+            "FOR UPDATE is not allowed with aggregate functions",
+        ),
+        (
+            "SELECT DISTINCT v FROM t FOR UPDATE",
+            "FOR UPDATE is not allowed with DISTINCT clause",
+        ),
+        (
+            "SELECT v FROM t GROUP BY v FOR UPDATE",
+            "FOR UPDATE is not allowed with GROUP BY clause",
+        ),
+        (
+            "SELECT v FROM t UNION SELECT k FROM u FOR UPDATE",
+            "FOR UPDATE is not allowed with UNION/INTERSECT/EXCEPT",
+        ),
+        (
+            "WITH c AS (SELECT id FROM t) SELECT id FROM c FOR UPDATE",
+            "a WITH query cannot be locked",
+        ),
+        (
+            "SELECT id FROM (SELECT id FROM t) d FOR UPDATE",
+            "only a table named in FROM can be locked",
+        ),
+        ("SELECT t.id FROM t JOIN u ON t.v = u.k FOR UPDATE", "(JOIN)"),
         ("SELECT id FROM t SETTINGS max_threads = 1", "SETTINGS"),
         ("SELECT id FROM t FORMAT JSON", "FORMAT"),
         // Zero rows would make a stream indistinguishable from an empty table.

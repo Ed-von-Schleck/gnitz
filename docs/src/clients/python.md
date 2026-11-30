@@ -157,7 +157,10 @@ with conn.transaction():
 
 A broken key, `UNIQUE` or foreign key raises at the outermost block's commit,
 not inside the block that made it, as in
-[SQL](../sql/writes.md#transactions).
+[SQL](../sql/writes.md#transactions). The exception is a SQL `INSERT` of a
+duplicate key inside a nested block: it raises `gnitz.GnitzIntegrityError` at
+once, as under any [savepoint](../sql/writes.md#savepoints), so the block can
+discard it.
 
 ## Errors
 

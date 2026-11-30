@@ -385,20 +385,32 @@ fn in_order(b: &ZSetBatch) -> Vec<(u64, i64, i64)> {
 /// The live rows are the last op on each key the transaction wrote where that op
 /// inserts, at weight 1 and ascending by key; a key set narrows them to its keys.
 /// The written keys are every key with an op, whatever its sign, and a table is
-/// deleted from while some key's last op retracts.
+/// deleted from blind while a blind push retracted some of its rows and some
+/// key's last op retracts; a retraction a read was built from is not blind,
+/// and a rollback forgets a blind one it discards.
 #[test]
 fn live_rows_are_each_written_keys_last_insert() {
     let s = kv_schema(TypeCode::I64);
     let mut buf = TxnBuffer::default();
     buf.push(7, kv_rows(&[(4, 40, 2), (1, 10, 1), (3, 30, 1)]), Error, None)
         .unwrap();
-    assert!(!buf.deletes_from(7), "inserts alone delete nothing");
-    buf.push(7, del(3), Update, None).unwrap();
+    assert!(!buf.deletes_blind(7), "inserts alone delete nothing");
+    let basis = Some(ReadBasis { lsn: 1, whole_table: false });
+    buf.push(7, del(5), Update, basis).unwrap();
+    assert!(!buf.deletes_blind(7), "a statement's delete");
+    let at = buf.open_savepoint(None).unwrap();
+    buf.push_blind(7, del(3), Update).unwrap();
     buf.push(7, kv_rows(&[(3, 33, 1)]), Error, None).unwrap();
-    assert!(!buf.deletes_from(7), "a delete then a re-insert leaves the key");
-    buf.push(7, del(2), Update, None).unwrap();
-    assert!(buf.deletes_from(7));
-    assert!(!buf.deletes_from(8), "a table the transaction never wrote");
+    assert!(!buf.deletes_blind(7), "a delete then a re-insert leaves the key");
+    buf.push_blind(7, del(2), Update).unwrap();
+    assert!(buf.deletes_blind(7));
+    assert!(!buf.deletes_blind(8), "a table the transaction never wrote");
+    buf.rollback_to_savepoint(at).unwrap();
+    assert!(!buf.deletes_blind(7), "the blind delete rolled back");
+    buf.push_blind(7, del(3), Update).unwrap();
+    buf.push(7, kv_rows(&[(3, 33, 1)]), Error, None).unwrap();
+    buf.push_blind(7, del(2), Update).unwrap();
+    buf.release_savepoint(at).unwrap();
 
     let live = buf.live_rows(7, &s, &ReadBound::None);
     assert_eq!(in_order(&live), [(1, 10, 1), (3, 33, 1), (4, 40, 1)]);
@@ -407,7 +419,7 @@ fn live_rows_are_each_written_keys_last_insert() {
     assert!(buf.live_rows(8, &s, &ReadBound::None).is_empty());
 
     let stride = s.layout().pk_stride();
-    assert_eq!(buf.written_keys(7, stride), Some(s.pk_keys([[1], [2], [3], [4]])));
+    assert_eq!(buf.written_keys(7, stride), Some(s.pk_keys([[1], [2], [3], [4], [5]])));
     assert_eq!(buf.written_keys(8, stride), None);
 }
 
@@ -451,79 +463,70 @@ fn the_own_partial_keeps_what_the_read_keeps() {
     assert!(own_partial(&s, &spec, live(), &keys_only).is_err());
 }
 
-/// The client catalog a refusal is decided over: parent `t1`, `t2` referencing it
-/// ON DELETE CASCADE and `t3` referencing `t2` so, `t4` referencing `t1` with
-/// RESTRICT, unrelated `t5`; `v10` over `t5`, `v11` over `v10`, `v12` over `t3`,
-/// `v13` over `t4`.
-fn fk_catalog() -> Catalog {
-    use crate::catalog::RelProps;
-    use gnitz_wire::{CatalogColumn, ColumnDef, FkAction, FkRef, PkColList, TableProps, ViewProps};
-    let rel = |id: u64, fk: Option<(u64, FkAction)>, reads: &[u64]| {
-        let props = match reads {
-            [] => RelProps::Table(TableProps::default()),
-            _ => RelProps::View(ViewProps::default()),
-        };
-        let column = |name: &str, fk| CatalogColumn {
-            def: ColumnDef::new(name, TypeCode::I64, false),
-            fk,
-        };
-        let fk = fk.map(|(table_id, on_delete)| FkRef { table_id, col: 0, on_delete });
-        CatalogRelation {
-            id,
-            schema: "s".into(),
-            name: format!("{}{id}", if reads.is_empty() { "t" } else { "v" }),
-            props,
-            columns: vec![column("id", None), column("parent", fk)],
-            pk: PkColList::from_slice(&[0]),
-            indexes: Vec::new(),
+/// A descriptor of class `class` under id `tid`, reading the tables `reads`
+/// and reached by cascades from the tables `cascaded_from`.
+fn reach_desc(tid: u64, class: RelClass, reads: &[u64], cascaded_from: &[u64]) -> RelDescriptor {
+    RelDescriptor {
+        tid,
+        class,
+        pk_repeats: false,
+        serial: false,
+        schema: kv_schema(TypeCode::I64),
+        indexes: Vec::new(),
+        reach: gnitz_wire::TxnReach {
+            children: Vec::new(),
             reads: reads.to_vec(),
-            definition: Vec::new(),
-        }
-    };
-    Catalog {
-        schemas: vec!["s".into()],
-        relations: vec![
-            rel(1, None, &[]),
-            rel(2, Some((1, FkAction::Cascade)), &[]),
-            rel(3, Some((2, FkAction::Cascade)), &[]),
-            rel(4, Some((1, FkAction::Restrict)), &[]),
-            rel(5, None, &[]),
-            rel(10, None, &[5]),
-            rel(11, None, &[10]),
-            rel(12, None, &[3]),
-            rel(13, None, &[4]),
-        ],
+            cascaded_from: cascaded_from.to_vec(),
+        },
+        token: 0,
     }
 }
 
-/// A view is refused while a table it reaches, transitively, is written or
-/// reached by a cascade from a delete; a table only while such a cascade reaches
-/// it. A RESTRICT reference cascades nothing, and an insert starts no cascade.
+/// A view is refused while it reads a table the transaction has written, or
+/// one a cascade from a blind delete reaches; a table only while such a
+/// cascade reaches it. A statement's delete, whose cascade it applied itself,
+/// counts as a write alone, and an insert starts no cascade.
 #[test]
 fn a_read_is_refused_where_the_transactions_writes_cannot_reach_it() {
-    let cat = fk_catalog();
-    let refused = |id: u64, written: &[u64], deleting: &[u64]| unseen_writes(&cat, id, written, deleting);
-    for id in [1, 2, 3, 4, 5, 12, 13, 99] {
-        assert_eq!(refused(id, &[5], &[]), None, "relation {id}, t5 written");
+    use RelClass::{FedView, Stream, Table, View};
+    let name = |id: u64| format!("s.r{id}");
+    // `t2` is reached from `t1`, `t3` from both; `v10` reads `t5`, `v12` `t3`.
+    let t2 = reach_desc(2, Table, &[], &[1]);
+    let t3 = reach_desc(3, Table, &[], &[1, 2]);
+    let t5 = reach_desc(5, Table, &[], &[]);
+    let v10 = reach_desc(10, View, &[5], &[]);
+    let v12 = reach_desc(12, FedView, &[3], &[1, 2]);
+    let s = reach_desc(13, Stream, &[], &[]);
+    let refused = |d: &RelDescriptor, written: &[u64], deleting: &[u64]| unseen_writes(d, written, deleting, name);
+
+    for d in [&t2, &t3, &t5, &v12, &s] {
+        assert_eq!(refused(d, &[5], &[]), None, "relation {}, t5 written", d.tid);
     }
-    for id in [10, 11] {
-        let why = refused(id, &[5], &[]).expect("a view over t5");
-        assert!(why.contains(&format!("view 's.v{id}'")), "{why}");
-        assert!(why.contains("this transaction has written 's.t5'"), "{why}");
+    let why = refused(&v10, &[5], &[]).expect("a view over t5");
+    assert!(
+        why.contains("view 's.r10'") && why.contains("this transaction has written 's.r5'"),
+        "{why}"
+    );
+    for d in [&t2, &t3, &t5, &v10] {
+        assert_eq!(refused(d, &[1, 2, 3], &[]), None, "relation {}, t1 deleted from", d.tid);
     }
-    for id in [1, 2, 3, 4, 5, 10, 11, 12, 13] {
-        assert_eq!(refused(id, &[1], &[]), None, "relation {id}, t1 inserted into");
-    }
-    for (id, refused_as) in [(2, "table 's.t2'"), (3, "table 's.t3'"), (12, "view 's.v12'")] {
-        let why = refused(id, &[1], &[1]).expect("reached by the cascade");
-        assert!(why.contains(refused_as), "{why}");
+    let why = refused(&v12, &[1, 2, 3], &[]).expect("a view over t3, which the cascade wrote");
+    assert!(why.contains("this transaction has written 's.r3'"), "{why}");
+    for d in [&t2, &t3] {
+        let why = refused(d, &[1], &[1]).expect("reached by the cascade");
+        assert!(why.contains(&format!("table 's.r{}'", d.tid)), "{why}");
         assert!(
-            why.contains("a delete from 's.t1' in this transaction cascades to"),
+            why.contains("a delete pushed to 's.r1' in this transaction cascades to"),
             "{why}"
         );
     }
-    for id in [1, 4, 5, 10, 11, 13] {
-        assert_eq!(refused(id, &[1], &[1]), None, "relation {id}, t1 deleted from");
+    let why = refused(&v12, &[1], &[1]).expect("reads a table the cascade reaches");
+    assert!(
+        why.contains("view 's.r12'") && why.contains("cascades to a table it reads"),
+        "{why}"
+    );
+    for d in [&t5, &v10, &s] {
+        assert_eq!(refused(d, &[1], &[1]), None, "relation {}, t1 deleted blind", d.tid);
     }
 }
 

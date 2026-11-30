@@ -105,6 +105,15 @@ impl Wire for u32 {
     }
 }
 
+impl Wire for u64 {
+    fn write(&self, w: &mut Writer) {
+        w.u64(*self);
+    }
+    fn read(r: &mut Reader) -> Result<Self, String> {
+        r.u64()
+    }
+}
+
 impl Wire for bool {
     fn write(&self, w: &mut Writer) {
         w.bool(*self);

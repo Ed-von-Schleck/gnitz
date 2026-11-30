@@ -33,6 +33,10 @@ pub enum ClientError {
     /// handler raised. Carries the host's own error so the binding re-raises
     /// exactly what the handler produced.
     Interrupted(Arc<dyn std::error::Error + Send + Sync>),
+    /// A [`WireStatus::Error`] refusal an open transaction alone makes: the
+    /// same statement outside one is not refused for this reason. Raised on
+    /// the client, before the statement reads or buffers anything.
+    RefusedInTransaction(String),
 }
 
 impl ClientError {
@@ -40,6 +44,7 @@ impl ClientError {
     pub fn status(&self) -> Option<WireStatus> {
         match self {
             ClientError::Refused(fault) => Some(fault.status),
+            ClientError::RefusedInTransaction(_) => Some(WireStatus::Error),
             _ => None,
         }
     }
@@ -114,6 +119,7 @@ impl fmt::Display for ClientError {
                  read yet; sync before reading it"
             ),
             ClientError::Interrupted(e) => write!(f, "interrupted: {e}"),
+            ClientError::RefusedInTransaction(text) => write!(f, "{text}"),
         }
     }
 }

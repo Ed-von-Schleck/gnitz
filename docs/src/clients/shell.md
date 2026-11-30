@@ -65,8 +65,9 @@ fail alone, as in `psql`: each statement in a transaction runs under a
 [savepoint](../sql/writes.md#savepoints) of its own, which a failure rolls back
 to, so the transaction stays open and unaborted. `interactive` does so only in
 an interactive session, not in a script; `off`, the default, lets a failure
-abort the transaction. A broken key, `UNIQUE` or foreign key is still
-reported by the `COMMIT`.
+abort the transaction. A duplicate key fails its `INSERT` alone, since a
+savepoint is open; a broken `UNIQUE` or foreign key is still reported by the
+`COMMIT`.
 
 ## Watching a view
 

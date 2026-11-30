@@ -187,6 +187,18 @@ fn wire_layout_samples() -> Vec<u8> {
         serial: true,
         indexes: vec![RelIndex { cols, is_unique: true }],
         schema: &record,
+        reach: TxnReach {
+            children: vec![FkChild {
+                child: 70,
+                fk_col: 2,
+                parent_col: 0,
+                on_delete: FkAction::Cascade,
+                schema: "s".into(),
+                name: "c".into(),
+            }],
+            reads: vec![3],
+            cascaded_from: vec![5, 70],
+        },
     };
     out.extend(desc.encode());
     let page = snapshot::PageRequest {
@@ -208,7 +220,7 @@ fn wire_layout_samples() -> Vec<u8> {
 fn the_wire_layouts_are_pinned_to_the_epoch() {
     assert_eq!(
         (WIRE_EPOCH, crate::checksum(&wire_layout_samples())),
-        (43, 0x8c92_18a2_25c5_8215),
+        (44, 0xd07d_f03e_5c51_2b0c),
         "a client↔engine layout moved: bump WIRE_EPOCH and this digest together"
     );
 }

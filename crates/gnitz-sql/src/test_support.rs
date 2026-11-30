@@ -67,6 +67,7 @@ pub(crate) fn rel(
         serial: false,
         schema: Arc::new(schema(columns, &pk_cols)),
         indexes,
+        reach: Default::default(),
         token: 0,
     })
 }
@@ -136,6 +137,7 @@ pub(crate) fn register(cat: &TestCatalog, name: &str, tid: u64, class: RelClass,
             serial: false,
             schema: Arc::clone(&view.schema),
             indexes: Vec::new(),
+            reach: Default::default(),
             token: 0,
         }),
     );

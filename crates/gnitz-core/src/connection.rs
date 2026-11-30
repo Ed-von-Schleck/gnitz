@@ -24,7 +24,7 @@ use gnitz_wire::Target;
 use gnitz_wire::multi_frame::{self, DeltaCursor, SubId, kept_as};
 use gnitz_wire::{
     CONNECT_TIMEOUT, ClientVerb, ControlHeader, DecodedControl, PkBuf, RelClass, RelDescriptorBlob, RelIndex,
-    ServerLane, SysFamily, WireConflictMode, append_frame, peek_control_block,
+    ServerLane, SysFamily, TxnReach, WireConflictMode, append_frame, peek_control_block,
 };
 
 /// Requests one connection may hold in flight; `submit` refuses past it. A bound
@@ -71,6 +71,8 @@ pub struct RelDescriptor {
     pub serial: bool,
     pub schema: Arc<Schema>,
     pub indexes: Vec<RelIndex>,
+    /// What a transaction's writes reach through this relation.
+    pub reach: TxnReach,
     /// The RESOLVE answer's descriptor token: what a request built from this
     /// descriptor carries, for the server to refuse it once the relation
     /// resolves differently.
@@ -1053,6 +1055,7 @@ fn resolve_descriptor(ctrl: &DecodedControl, frame: &[u8]) -> Result<Option<Arc<
         serial: desc.serial,
         schema,
         indexes: desc.indexes,
+        reach: desc.reach,
         token: ctrl.hdr.arg0,
     })))
 }

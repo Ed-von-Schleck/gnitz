@@ -50,6 +50,10 @@ pub(crate) struct ReadPlan {
     /// ORDER BY / OFFSET / LIMIT over the finished result; unordered for a constant row,
     /// which one row sorts to itself.
     pub(super) cut: ResultCut,
+    /// `FOR UPDATE`: inside a transaction, the rows the result holds are
+    /// locked ([`GnitzClient::txn_read_for_update`]). Only a rows read of a
+    /// table sets it.
+    pub(super) locks: bool,
 }
 
 #[derive(Clone)]
@@ -92,6 +96,12 @@ impl ReadPlan {
         }
     }
 
+    /// Whether the read locks the rows it returns.
+    #[cfg(test)]
+    pub(crate) fn locks(&self) -> bool {
+        self.locks
+    }
+
     /// The `ReadSpec` this read ships; `None` for a constant row.
     #[cfg(test)]
     pub(crate) fn spec(&self) -> Option<&ReadSpec> {
@@ -103,7 +113,10 @@ impl ReadPlan {
     /// that read of a delta.
     pub(crate) fn into_subscription(self) -> Result<gnitz_core::Subscription, GnitzSqlError> {
         // The sink ships a cut for a LIMIT only; the slice counts an OFFSET too.
-        let ReadPlan { case, schema, cut } = self;
+        let ReadPlan { case, schema, cut, locks } = self;
+        if locks {
+            return Err(crate::error::unsupported_clause("a subscription", "FOR UPDATE"));
+        }
         match case {
             ReadCase::Rows { read, copied } if cut.is_identity() => {
                 // An index survives where every column it lists does, under the
@@ -155,7 +168,8 @@ impl ReadPlan {
 /// same function.
 pub(crate) fn plan_read(query: &Query, cat: &dyn Catalog) -> Result<ReadPlan, GnitzSqlError> {
     // ORDER BY / LIMIT / OFFSET are the client finish's; any other query clause is refused.
-    reject_unhonored_query_clauses(query, QueryEnvelope::WithAndTail, "direct SELECT")?;
+    reject_unhonored_query_clauses(query, QueryEnvelope::DirectSelect, "direct SELECT")?;
+    let locks = locks_rows(query, cat.schema_name())?;
     let (limit, offset) = extract_limit_offset(query)?;
     let slice = WeightSlots {
         skip: offset.unwrap_or(0) as u64,
@@ -173,9 +187,21 @@ pub(crate) fn plan_read(query: &Query, cat: &dyn Catalog) -> Result<ReadPlan, Gn
                 cut: ResultCut::new(&schema, &[], slice)?,
                 schema,
                 case: ReadCase::Constant { row },
+                locks: false,
             });
         }
     };
+    if locks && desc.class != gnitz_wire::RelClass::Table {
+        let kind = desc.class.noun();
+        return Err(GnitzSqlError::rejected(format!(
+            "cannot lock rows in {kind} \"{name}\""
+        )));
+    }
+    if locks && matches!(shape, AdhocShape::Fold { .. }) {
+        return Err(GnitzSqlError::rejected(
+            "FOR UPDATE is not allowed with aggregate functions",
+        ));
+    }
     let (bound, predicate) = bound_and_predicate(&desc.schema, &conjuncts, &desc.indexes)?;
     // A worker walks every bound but a secondary index's in ascending PK order.
     let in_pk_order = match &bound {
@@ -238,7 +264,89 @@ pub(crate) fn plan_read(query: &Query, cat: &dyn Catalog) -> Result<ReadPlan, Gn
         }
     };
     let cut = ResultCut::new(&schema, &order, slice)?;
-    Ok(ReadPlan { case, schema, cut })
+    Ok(ReadPlan { case, schema, cut, locks })
+}
+
+/// Whether `query`, read in schema `schema`, locks the rows it reads (`FOR
+/// UPDATE`); `false` where it reads no relation. Refused, in PostgreSQL's
+/// words where it has them, where it locks in a way this planner does not: a
+/// shared lock, one that does not wait, or one over anything but one table
+/// named in FROM with no WITH, set operation, DISTINCT, GROUP BY or HAVING.
+fn locks_rows(query: &Query, schema: &str) -> Result<bool, GnitzSqlError> {
+    use crate::ast_util::{group_by_is_present, select_is_distinct, single_part_ident, single_plain_relation};
+    use sqlparser::ast::{LockType, NonBlock, SetExpr};
+    if query.locks.is_empty() {
+        return Ok(false);
+    }
+    for lock in &query.locks {
+        if lock.lock_type == LockType::Share {
+            return Err(GnitzSqlError::rejected(
+                "FOR SHARE is not supported: a row is locked by writing it back at COMMIT, so two \
+                 transactions sharing one would conflict; use FOR UPDATE",
+            ));
+        }
+        if let Some(nonblock) = lock.nonblock {
+            let word = match nonblock {
+                NonBlock::Nowait => "NOWAIT",
+                NonBlock::SkipLocked => "SKIP LOCKED",
+            };
+            return Err(GnitzSqlError::rejected(format!(
+                "FOR UPDATE {word} is not supported: no statement waits for a lock, a conflicting \
+                 commit refuses the COMMIT instead"
+            )));
+        }
+        if let Some(of) = &lock.of
+            && single_part_ident(of).is_none()
+        {
+            return Err(GnitzSqlError::rejected(
+                "FOR UPDATE must specify unqualified relation names",
+            ));
+        }
+    }
+    let not_allowed = |what: &str| GnitzSqlError::rejected(format!("FOR UPDATE is not allowed with {what}"));
+    let select = match query.body.as_ref() {
+        SetExpr::Select(select) => select,
+        SetExpr::SetOperation { .. } => return Err(not_allowed("UNION/INTERSECT/EXCEPT")),
+        _ => {
+            return Err(GnitzSqlError::rejected("FOR UPDATE: only a plain SELECT can lock rows"));
+        }
+    };
+    if select_is_distinct(select) {
+        return Err(not_allowed("DISTINCT clause"));
+    }
+    if group_by_is_present(&select.group_by) {
+        return Err(not_allowed("GROUP BY clause"));
+    }
+    if select.having.is_some() {
+        return Err(not_allowed("HAVING clause"));
+    }
+    if select.from.is_empty() {
+        return Ok(false);
+    }
+    if query.with.is_some() {
+        return Err(GnitzSqlError::rejected(
+            "FOR UPDATE: a WITH query cannot be locked; name the table in FROM",
+        ));
+    }
+    let alias = match single_plain_relation(&select.from) {
+        Some(table) => crate::names::extract_table_ref(table, schema, "FOR UPDATE")?.alias,
+        // A join is the binder's to refuse, as in any direct SELECT.
+        None if select.from.len() > 1 || !select.from[0].joins.is_empty() => return Ok(true),
+        None => {
+            return Err(GnitzSqlError::rejected(
+                "FOR UPDATE: only a table named in FROM can be locked",
+            ));
+        }
+    };
+    if let Some(of) = (query.locks.iter())
+        .filter_map(|l| l.of.as_ref())
+        .find(|of| single_part_ident(of) != Some(alias.as_str()))
+    {
+        return Err(GnitzSqlError::rejected(format!(
+            "relation \"{of}\" in FOR UPDATE clause not found in FROM clause"
+        )));
+    }
+    Ok(true)
 }
 
 // ---------------------------------------------------------------------------
@@ -251,7 +359,7 @@ pub(crate) fn plan_read(query: &Query, cat: &dyn Catalog) -> Result<ReadPlan, Gn
 /// it wrote come back as one more partial, which the fold's finish and the
 /// result cut take with the workers'.
 pub(crate) async fn execute_select(client: &mut GnitzClient, plan: ReadPlan) -> Result<SqlResult, GnitzSqlError> {
-    let ReadPlan { case, schema, cut } = plan;
+    let ReadPlan { case, schema, cut, locks } = plan;
     if cut.keeps_nothing() {
         return Ok(SqlResult::Rows(ScanReply {
             batch: ZSetBatch::new(&schema),
@@ -260,6 +368,14 @@ pub(crate) async fn execute_select(client: &mut GnitzClient, plan: ReadPlan) -> 
     }
     let (batch, lsn) = match case {
         ReadCase::Constant { row } => (row, None),
+        // Outside a transaction a lock would be released at once, as in
+        // PostgreSQL's autocommit, so the read is a plain one. As in
+        // PostgreSQL, the rows an OFFSET skips are locked too.
+        ReadCase::Rows { read, .. } if locks && client.txn_active() => {
+            let lock = |rows: &ZSetBatch| cut.cuts().then(|| cut.through_offset().apply(rows.clone()));
+            let reply = client.txn_read_for_update(&read.desc, read.spec, &schema, lock).await?;
+            (reply.batch, reply.lsn)
+        }
         ReadCase::Rows { read, .. } => {
             let reply = client.txn_scan_spec(&read.desc, read.spec, &schema).await?;
             (reply.batch, reply.lsn)

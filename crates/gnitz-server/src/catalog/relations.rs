@@ -9,13 +9,14 @@
 //! check, read from the registry.
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::collections::hash_map::Entry;
 use std::num::NonZeroU64;
 
 use gnitz_store::relation::Relation;
 use gnitz_wire::{
-    CatalogColumn, FkAction, PkColList, RELTAB_PAY_NAME, RELTAB_PAY_SCHEMA_ID, RelDescriptorBlob, RelIndex, Target,
-    WireFault, WireStatus, payload_str, payload_u64,
+    CatalogColumn, FkAction, FkChild, PkColList, RELTAB_PAY_NAME, RELTAB_PAY_SCHEMA_ID, RelDescriptorBlob, RelIndex,
+    Target, TxnReach, WireFault, WireStatus, payload_str, payload_u64,
 };
 use gnitz_zset::repr::Batch;
 use gnitz_zset::schema::SchemaDescriptor;
@@ -110,6 +111,7 @@ impl CatalogEngine {
                 })
                 .collect(),
             schema: &entry.record,
+            reach: self.txn_reach(tid),
         };
         let desc = desc.encode();
         let token = entry.token.get().unwrap_or_else(|| {
@@ -122,6 +124,42 @@ impl CatalogEngine {
             token
         });
         Some((desc, token.get()))
+    }
+
+    /// What a transaction's writes reach through relation `tid`
+    /// ([`TxnReach`]).
+    fn txn_reach(&self, tid: u64) -> TxnReach {
+        let children = (self.fks_as_parent(tid).iter())
+            .map(|e| {
+                let (schema, name) = self.qualified_name_or_unknown(e.child_tid);
+                FkChild {
+                    child: e.child_tid,
+                    fk_col: e.fk_col as u32,
+                    parent_col: e.parent_col as u32,
+                    on_delete: e.on_delete,
+                    schema,
+                    name,
+                }
+            })
+            .collect();
+        let reads = self.dag.roots_of(tid).to_vec();
+        // The tables a delete from which cascades into `tid`, or into a table
+        // the view reads — a view is no foreign key's child: one of those is
+        // among them only where a cascade comes back round to it.
+        let mut found = BTreeSet::new();
+        let mut next: Vec<u64> = reads.iter().copied().chain([tid]).collect();
+        while let Some(child) = next.pop() {
+            for e in self.fks_as_child(child) {
+                if e.on_delete == FkAction::Cascade && found.insert(e.parent_tid) {
+                    next.push(e.parent_tid);
+                }
+            }
+        }
+        TxnReach {
+            children,
+            reads,
+            cascaded_from: found.into_iter().collect(),
+        }
     }
 
     /// Refuse a request built under `token` once `tid` answers a RESOLVE

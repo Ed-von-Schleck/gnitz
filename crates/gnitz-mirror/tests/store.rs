@@ -61,6 +61,7 @@ fn desc_of(tid: u64, schema: &Schema, indexes: &[&[u32]]) -> RelDescriptor {
                 is_unique: false,
             })
             .collect(),
+        reach: Default::default(),
         token: 1,
     }
 }

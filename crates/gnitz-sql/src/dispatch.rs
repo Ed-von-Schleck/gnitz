@@ -232,14 +232,17 @@ async fn in_session<T>(
 /// Run `script` as PostgreSQL runs a query of several statements. A COMMIT or
 /// ROLLBACK closes a block of the statements since the previous one; the
 /// statements after the last one are a block too. Outside a transaction, a
-/// block of writes a transaction can hold — an INSERT, UPDATE, DELETE or
-/// TRUNCATE, an INSERT into no stream — two or more of them or closed by a
-/// COMMIT or ROLLBACK, is one implicit transaction: a closing ROLLBACK discards
-/// it, and otherwise all of it lands or none; a conflict, at a statement or at
-/// its COMMIT, runs it again whole, as [`planned_kept`] runs a single
-/// autocommit write again. Any other block runs statement by statement. The
-/// first failure ends the script; a transaction begun in it stays open,
-/// aborted by that failure.
+/// block of reads and writes — an INSERT, UPDATE, DELETE, TRUNCATE, SELECT or
+/// EXPLAIN — two or more of them or closed by a COMMIT or ROLLBACK, is one
+/// implicit transaction: a closing ROLLBACK discards it, and otherwise all of
+/// it lands or none; a conflict, at a statement or at its COMMIT, runs it again
+/// whole, as [`planned_kept`] runs a single autocommit write again. A statement
+/// in it that only a transaction refuses
+/// ([`ClientError::RefusedInTransaction`](gnitz_core::ClientError::RefusedInTransaction))
+/// discards it, nothing in it having been written, and the block runs again
+/// from its start statement by statement, as any other block runs: each
+/// statement written as it runs. The first failure ends the script; a
+/// transaction begun in it stays open, aborted by that failure.
 pub(crate) async fn execute_script(
     client: &mut GnitzClient,
     schema_name: &str,
@@ -254,8 +257,11 @@ pub(crate) async fn execute_script(
     };
     let mut results = Vec::with_capacity(stmts.len());
     for block in stmts.split_inclusive(|(stmt, _)| ends_transaction(stmt)) {
-        let ran = match implicit_transaction(client, schema_name, block).await {
-            true => in_implicit_transaction(client, schema_name, block).await?,
+        let ran = match !client.txn_active() && implicit_transaction(block) {
+            true => match in_implicit_transaction(client, schema_name, block).await {
+                Err(e) if e.refused_in_transaction() => each_statement(client, schema_name, block).await?,
+                ran => ran?,
+            },
             false => each_statement(client, schema_name, block).await?,
         };
         results.extend(ran);
@@ -272,7 +278,7 @@ fn ends_transaction(stmt: &Statement) -> bool {
 }
 
 /// Run `block` as one implicit transaction, its closing COMMIT or ROLLBACK, if
-/// any, ending it.
+/// any, ending it. A failure rolls it back, so it leaves no transaction open.
 async fn in_implicit_transaction(
     client: &mut GnitzClient,
     schema_name: &str,
@@ -334,35 +340,24 @@ fn savepoint_name(name: &Ident) -> String {
     }
 }
 
-/// Whether [`execute_script`] runs `block` as one implicit transaction.
-async fn implicit_transaction(
-    client: &mut GnitzClient,
-    schema_name: &str,
-    block: &[(Statement, StatementText<'_>)],
-) -> bool {
-    if block.len() < 2 || client.txn_active() {
-        return false;
-    }
-    let mut inserts = Vec::new();
-    for (stmt, _) in block {
-        match stmt {
-            Statement::Insert(insert) => inserts.push(insert),
-            // Only a block's last statement ends a transaction.
-            Statement::Update(_) | Statement::Delete(_) | Statement::Truncate(_) => {}
-            s if ends_transaction(s) => {}
-            _ => return false,
-        }
-    }
-    if inserts.is_empty() {
-        return true;
-    }
-    // A name no relation holds names no stream: its statement is refused in
-    // the transaction, which then writes nothing. A plan that fails to resolve
-    // a name leaves the block to run statement by statement.
-    let streams = planned(client, schema_name, Descriptors::KEPT, |cat| {
-        Ok(inserts.iter().any(|insert| dml::inserts_into_stream(insert, cat)))
-    });
-    streams.await.0.is_ok_and(|any| !any)
+/// Whether [`execute_script`] runs `block`, outside a transaction, as one
+/// implicit transaction: the statements a transaction may hold, two or more.
+/// DDL, which a transaction refuses, and transaction control run statement by
+/// statement.
+fn implicit_transaction(block: &[(Statement, StatementText<'_>)]) -> bool {
+    // Only a block's last statement ends a transaction.
+    let held = |stmt: &Statement| {
+        matches!(
+            stmt,
+            Statement::Insert(_)
+                | Statement::Update(_)
+                | Statement::Delete(_)
+                | Statement::Truncate(_)
+                | Statement::Query(_)
+                | Statement::Explain { .. }
+        ) || ends_transaction(stmt)
+    };
+    block.len() >= 2 && block.iter().all(|(stmt, _)| held(stmt))
 }
 
 /// Route one statement, each planned from the [`Descriptors`] it admits: an

@@ -80,8 +80,9 @@ pub(crate) fn execute_explain(client: &GnitzClient, plan: &ReadPlan) -> SqlResul
     SqlResult::Rows(ScanReply { batch, lsn: None })
 }
 
-/// The five lines EXPLAIN renders for `plan`: what is read, the access path,
-/// where the predicate runs, the sink's shape, and the ORDER BY / LIMIT tail.
+/// The lines EXPLAIN renders for `plan`: what is read, the access path, where
+/// the predicate runs, the sink's shape, the ORDER BY / LIMIT tail, and for a
+/// FOR UPDATE the rows it locks.
 /// `local`: the read is served off the client's copy, which executes the same
 /// `ReadSpec` the server would.
 pub(crate) fn explain_lines(plan: &ReadPlan, local: bool) -> Vec<String> {
@@ -144,13 +145,17 @@ pub(crate) fn explain_lines(plan: &ReadPlan, local: bool) -> Vec<String> {
         (false, true) => "local",
         (false, false) => "server-side",
     };
-    vec![
+    let mut lines = vec![
         read_line,
         format!("access: {access}"),
         format!("predicate: {predicate}"),
         shape,
         order_limit,
-    ]
+    ];
+    if plan.locks {
+        lines.push("lock: the rows returned, written back at COMMIT (inside a transaction)".to_string());
+    }
+    lines
 }
 
 /// Where the ORDER BY / LIMIT / OFFSET work happens.

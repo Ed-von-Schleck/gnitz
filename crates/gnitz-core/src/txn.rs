@@ -10,25 +10,33 @@
 //! Savepoints ([`GnitzClient::txn_savepoint`]) mark points of the buffer a
 //! [`GnitzClient::txn_rollback_to`] returns it to, which also ends an abort.
 //! The buffer's constraints are checked by COMMIT alone, savepoint or not.
+//!
+//! A DELETE ([`GnitzClient::delete_where`]) inside a transaction applies the
+//! `ON DELETE CASCADE` foreign keys it reaches at once, as PostgreSQL does: the
+//! rows referencing a deleted row, read as the transaction sees them, are
+//! retracted by the same statement, down every cascade chain. COMMIT cascades
+//! again on the server, which deletes the references another client committed
+//! after those reads.
+//!
+//! [`GnitzClient::txn_held_keys`] reads which keys are held as the transaction
+//! sees them, for a caller to refuse an insert before COMMIT would.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use gnitz_expr::{LogicalProgram, OnEvalError, RowFilter, leading_pk};
-use gnitz_wire::Target;
 use gnitz_wire::multi_frame::ReadBasis;
-use gnitz_wire::{
-    CatalogColumn, FkAction, PkBuf, PkKeys, ReadBound, ReadSink, ReadSpec, RelClass, WireConflictMode, WireFault,
-    WireStatus,
-};
+use gnitz_wire::{KeyRange, MAX_RANGE_SPANS, PkColList, SCAN_MULTI_MAX_RELATIONS, Target};
+use gnitz_wire::{PkBuf, PkKeys, ReadBound, ReadSink, ReadSpec, RelClass, WireConflictMode, WireFault, WireStatus};
 use gnitz_zset::algebra::SinkPlan;
 use gnitz_zset::repr::{MemBatch, Pick, gather_rows};
 
-use crate::catalog::{Catalog, CatalogRelation};
 use crate::client::GnitzClient;
 use crate::connection::{RelDescriptor, Request, ScanReply};
 use crate::error::{ClientError, conflict};
+use crate::rel_name::RelName;
 use crate::write_frames::PushFamily;
 use crate::{Schema, ZSetBatch};
 
@@ -48,6 +56,11 @@ impl GnitzClient {
     /// True while a transaction is open, aborted or not.
     pub fn txn_active(&self) -> bool {
         self.txn.is_some()
+    }
+
+    /// True while the open transaction has a savepoint open.
+    pub fn txn_savepoint_open(&self) -> bool {
+        self.txn.as_ref().is_some_and(|t| !t.savepoints.is_empty())
     }
 
     /// True while the open transaction is aborted.
@@ -249,6 +262,92 @@ impl GnitzClient {
         Ok(count)
     }
 
+    /// A read of table `target` that locks rows (SELECT … FOR UPDATE), inside
+    /// the open transaction: `spec`'s rows, replied in `reply`, a layout
+    /// keeping the table's key region. `lock` picks, from those rows, the ones
+    /// whose keys it locks; `None` locks every row. Each row of those keys
+    /// that the server answered is written back unchanged, a read-modify-write
+    /// of that row, so a commit to one of its keys after this read refuses the
+    /// transaction's COMMIT, and the COMMIT refuses another transaction whose
+    /// read of one of them it follows. A row the transaction wrote itself is
+    /// not written again.
+    ///
+    /// The rows are read whole once and `spec`'s sink runs on the client, so
+    /// the rows written back are the ones that read returned. The workers
+    /// apply `spec`'s cut only where it reads the table's own layout; through
+    /// a map, every row the bound and predicate select is shipped. Refused
+    /// outside a transaction, while it is aborted, and where
+    /// [`Self::txn_scan_spec`] refuses the read.
+    pub async fn txn_read_for_update(
+        &mut self,
+        target: &RelDescriptor,
+        spec: ReadSpec,
+        reply: &Arc<Schema>,
+        lock: impl FnOnce(&ZSetBatch) -> Option<ZSetBatch>,
+    ) -> Result<ScanReply, ClientError> {
+        if self.txn.is_none() {
+            return Err(no_transaction());
+        }
+        self.txn_refuse_aborted()?;
+        self.txn_refuse_unseen(target)?;
+        let schema = &target.schema;
+        debug_assert!(
+            reply.layout().same_key_types(schema.layout()),
+            "a locking read keeps its table's key"
+        );
+        let ReadSpec { bound, predicate, sink, .. } = spec;
+        let whole_rows = match sink.map {
+            None => sink.clone(),
+            Some(_) => ReadSink::all_rows(),
+        };
+        let read = ReadSpec {
+            bound,
+            exclude: None,
+            predicate,
+            sink: whole_rows,
+        };
+        // The rows read already satisfy the bound and predicate: only the
+        // sink is left to run over them.
+        let finish = ReadSpec {
+            bound: ReadBound::None,
+            exclude: None,
+            predicate: Vec::new(),
+            sink,
+        };
+        let (ask, own) = self.txn_split_read(target, read, schema)?;
+        let Some(ask) = ask else {
+            // Every row is the transaction's own: there is nothing to lock.
+            return Ok(ScanReply {
+                batch: own_partial(schema, &finish, own, reply)?,
+                lsn: None,
+            });
+        };
+        let ScanReply { batch: served, lsn } = self.scan_served(target, &ask, schema).await?;
+        let lsn = lsn.expect("a server read carries its watermark");
+        let mut held = served.clone();
+        held.extend_from_owned(own);
+        let rows = own_partial(schema, &finish, held, reply)?;
+        let view = served.view();
+        let mut locked: Vec<u32> = match lock(&rows) {
+            None => (0..served.len() as u32).collect(),
+            Some(keys) => {
+                let keys_view = keys.view();
+                let keys: HashSet<&[u8]> = (0..keys.len()).map(|r| keys_view.get_pk_bytes(r)).collect();
+                (0..served.len() as u32)
+                    .filter(|&r| keys.contains(view.get_pk_bytes(r as usize)))
+                    .collect()
+            }
+        };
+        // In key order, the order a worker's unique-key rule cancels a row
+        // written back unchanged in.
+        locked.sort_unstable_by_key(|&r| view.get_pk_bytes(r as usize));
+        let locked = served.gathered(&locked);
+        let basis = Some(ReadBasis { lsn, whole_table: false });
+        let txn = self.txn.as_mut().expect("checked above");
+        txn.push(target, locked, WireConflictMode::Update, basis)?;
+        Ok(ScanReply { batch: rows, lsn: Some(lsn) })
+    }
+
     /// [`Self::scan_spec`] as the open transaction sees it: the server's rows
     /// less every key the transaction wrote, and its own live rows of them
     /// through `spec` appended, one partial more beside the workers'
@@ -262,14 +361,43 @@ impl GnitzClient {
         spec: ReadSpec,
         reply_schema: &Arc<Schema>,
     ) -> Result<ScanReply, ClientError> {
-        self.txn_refuse_unseen(target).await?;
-        let (ask, own) = self.txn_split_read(target, spec, reply_schema)?;
+        self.txn_refuse_unseen(target)?;
+        self.txn_read(target, spec, reply_schema).await
+    }
+
+    /// The keys of `keys` that `target` holds as the open transaction sees it,
+    /// in a batch of its PK columns alone ([`key_reply`]); outside a
+    /// transaction, as committed. The read is no basis of any write: COMMIT
+    /// depends on nothing it returned. A delete's `ON DELETE CASCADE` is not
+    /// in it, as it is not in the keys COMMIT checks an insert against: COMMIT
+    /// applies a cascade after them.
+    pub async fn txn_held_keys(&mut self, target: &RelDescriptor, keys: PkKeys) -> Result<ZSetBatch, ClientError> {
+        let (reply, sink) = key_reply(&target.schema);
+        let spec = ReadSpec {
+            bound: ReadBound::PkSet(keys),
+            exclude: None,
+            predicate: Vec::new(),
+            sink,
+        };
+        Ok(self.txn_read(target, spec, &reply).await?.batch)
+    }
+
+    /// A read of `target` under `spec`, replied in `reply`, as the open
+    /// transaction sees it ([`Self::txn_split_read`]): the server's rows, and
+    /// the transaction's own partial appended.
+    async fn txn_read(
+        &mut self,
+        target: &RelDescriptor,
+        spec: ReadSpec,
+        reply: &Arc<Schema>,
+    ) -> Result<ScanReply, ClientError> {
+        let (ask, own) = self.txn_split_read(target, spec, reply)?;
         let Some(spec) = ask else {
             return Ok(ScanReply { batch: own, lsn: None });
         };
-        let mut reply = self.scan_spec(target, spec, reply_schema).await?;
-        reply.batch.extend_from_owned(own);
-        Ok(reply)
+        let mut read = self.scan_spec(target, spec, reply).await?;
+        read.batch.extend_from_owned(own);
+        Ok(read)
     }
 
     /// A read of `target` under `spec`, replied in `reply`'s layout, split
@@ -291,37 +419,182 @@ impl GnitzClient {
 
     /// Refuses a read of `target` the server cannot answer with the open
     /// transaction's writes in ([`unseen_writes`]): only a view's, or a
-    /// table's while the transaction deletes rows, can be. The catalog that is
-    /// decided over is read once per transaction, and again for a relation it
-    /// does not hold: a relation's sources and foreign keys never change, and
-    /// every relation a read reaches is older than the relation read.
-    async fn txn_refuse_unseen(&mut self, target: &RelDescriptor) -> Result<(), ClientError> {
+    /// table's while the transaction deletes rows by a blind push
+    /// ([`Self::push`]), whose cascade it has not applied, can be. Decided
+    /// over `target`'s descriptor alone.
+    fn txn_refuse_unseen(&mut self, target: &RelDescriptor) -> Result<(), ClientError> {
         let Some(txn) = self.txn.as_mut() else {
             return Ok(());
         };
         let written: Vec<u64> = txn.tids.keys().copied().collect();
-        let deleting: Vec<u64> = written.iter().copied().filter(|&t| txn.deletes_from(t)).collect();
-        let checked = match target.class {
-            RelClass::Table => !deleting.is_empty(),
-            RelClass::View | RelClass::BoundedView | RelClass::FedView => !written.is_empty(),
-            // No transaction writes a stream or a system family.
-            RelClass::Stream | RelClass::Catalog => false,
-        };
-        if !checked {
-            return Ok(());
-        }
-        let id = self.mirror_upstream(target.tid).unwrap_or(target.tid);
-        let held = (self.txn.as_ref().and_then(|t| t.catalog.as_ref())).is_some_and(|c| c.relation(id).is_some());
-        if !held {
-            let cat = self.catalog().await?;
-            self.txn.as_mut().expect("the transaction is open").catalog = Some(cat);
-        }
-        let cat = (self.txn.as_ref().and_then(|t| t.catalog.as_ref())).expect("read above");
-        match unseen_writes(cat, id, &written, &deleting) {
-            Some(why) => Err(ClientError::from(why)),
+        let deleting: Vec<u64> = (target.reach.cascaded_from.iter().copied())
+            .filter(|&t| txn.deletes_blind(t))
+            .collect();
+        // An alias is named by the view it reads, whose refusal it shares.
+        let shown = self.mirror_upstream(target.tid).unwrap_or(target.tid);
+        let name = |tid: u64| self.relation_name(if tid == target.tid { shown } else { tid });
+        match unseen_writes(target, &written, &deleting, name) {
+            Some(why) => Err(ClientError::RefusedInTransaction(why)),
             None => Ok(()),
         }
     }
+
+    /// What a message calls relation `tid`: the name this client resolved it
+    /// under, or mirrors it as.
+    fn relation_name(&self, tid: u64) -> String {
+        (self.kept.iter().find(|(_, d)| d.tid == tid).map(|(name, _)| name))
+            .or_else(|| self.mirrored_name(tid))
+            .map_or_else(|| format!("relation {tid}"), |name| name.key().to_owned())
+    }
+
+    /// DELETE: retract the rows of `target` under `bound` and `predicate`, and
+    /// return how many. Outside a transaction it is a
+    /// [`Self::read_modify_write`] of their keys, and the server applies the
+    /// `ON DELETE CASCADE` foreign keys referencing them.
+    ///
+    /// Inside one the statement applies those cascades itself, as PostgreSQL
+    /// does, so every later statement sees them: each row referencing a
+    /// deleted row through such a key, read as the transaction sees it, is
+    /// retracted too, and so on down the chain, each row once. The keys are
+    /// `target`'s descriptor's, and each child's; every read carries its
+    /// table's descriptor token, so a key created or dropped since refuses
+    /// the statement `StaleCatalog`. Each read is a read-modify-write of its
+    /// table, so a row it retracts that another client commits to after the
+    /// read refuses the COMMIT; a reference committed after the read is the
+    /// COMMIT's own cascade to delete. The statement buffers all of it or
+    /// nothing. The count is `target`'s rows alone.
+    pub async fn delete_where(
+        &mut self,
+        target: &RelDescriptor,
+        bound: ReadBound,
+        predicate: Vec<u8>,
+    ) -> Result<usize, ClientError> {
+        let cascading = self.txn.is_some() && target.reach.cascades().next().is_some();
+        let read = RmwRead {
+            target,
+            bound,
+            predicate,
+            keys: !cascading,
+            whole_table: false,
+        };
+        if !cascading {
+            let retract =
+                |held: ZSetBatch| Ok::<_, ClientError>(ZSetBatch::key_rows(&target.schema, held.view().pk(), -1));
+            return self.read_modify_write(read, retract).await;
+        }
+        let mut pending = Cascades::new();
+        let txn = self.txn.as_mut().expect("the transaction is open");
+        // A statement that fails part-way leaves no write behind, and one run
+        // again after a stale descriptor reads every row afresh.
+        let start = txn.open_savepoint(None)?;
+        let ran = match self
+            .read_modify_write(read, |held| retract(target, held, &mut pending))
+            .await
+        {
+            Ok(count) => self.txn_cascade(pending).await.map(|()| count),
+            Err(e) => Err(e),
+        };
+        let txn = self.txn.as_mut().expect("the transaction is open");
+        if ran.is_err() {
+            txn.rollback_to_savepoint(start)?;
+        }
+        txn.release_savepoint(start)?;
+        ran
+    }
+
+    /// [`Self::delete_where`]'s cascade inside a transaction, from the
+    /// referenced values `pending` its target's rows left behind: a round of
+    /// reads per step down the chains, each reading at most one foreign key
+    /// of each table, under a range of those values — which the key's index
+    /// serves.
+    async fn txn_cascade(&mut self, mut pending: Cascades) -> Result<(), ClientError> {
+        loop {
+            pending.retain(|_, (_, values)| !values.is_empty());
+            if pending.is_empty() {
+                return Ok(());
+            }
+            // One read per table a round, as a read-modify-write names each
+            // table once, and as many tables as one multi-read carries; a
+            // range holds at most `MAX_RANGE_SPANS` values.
+            let mut round: Vec<(Arc<RelDescriptor>, u32, Vec<u128>)> = Vec::new();
+            for (&(child, col), (name, values)) in &mut pending {
+                if round.len() == SCAN_MULTI_MAX_RELATIONS {
+                    break;
+                }
+                if round.iter().any(|(d, ..)| d.tid == child) {
+                    continue;
+                }
+                let desc = self.resolve_child(child, name).await?;
+                let take = std::iter::from_fn(|| values.pop_first()).take(MAX_RANGE_SPANS);
+                round.push((desc, col, take.collect()));
+            }
+            let mut reads = Vec::with_capacity(round.len());
+            for (target, col, values) in &round {
+                let cols = PkColList::from_slice(&[*col]);
+                let range = KeyRange::with_spans(cols, &[], values.iter().map(|&v| (v, v)))?;
+                reads.push(RmwRead {
+                    target,
+                    bound: ReadBound::Range(range),
+                    predicate: Vec::new(),
+                    keys: target.reach.cascades().next().is_none(),
+                    whole_table: false,
+                });
+            }
+            let done = self
+                .read_modify_write_all(reads, |t, held| retract(t, held, &mut pending))
+                .await;
+            if let Err(e) = done {
+                if e.status() == Some(WireStatus::StaleCatalog) {
+                    self.kept.retain(|_, rel| !round.iter().any(|(d, ..)| d.tid == rel.tid));
+                }
+                return Err(e);
+            }
+        }
+    }
+
+    /// The descriptor of table `child`, named `name` by a descriptor's foreign
+    /// key ([`gnitz_wire::FkChild`]): the one this client keeps under that
+    /// name, or a fresh RESOLVE. A name that resolves to another table is
+    /// refused `StaleCatalog`, so the statement is planned again.
+    pub async fn resolve_child(&mut self, child: u64, name: &RelName) -> Result<Arc<RelDescriptor>, ClientError> {
+        let desc = match self.kept_desc(name) {
+            Some(desc) => desc,
+            None => self.resolve_relation(name).await?,
+        };
+        if desc.tid != child {
+            self.kept.remove(name);
+            return Err(ClientError::Refused(WireFault {
+                status: WireStatus::StaleCatalog,
+                text: format!("table '{name}' changed during this transaction"),
+            }));
+        }
+        Ok(desc)
+    }
+}
+
+/// A cascade's reads left to run: per `(child, FK column)`, the child's name
+/// and the referenced values not yet read. A statement retracts each row
+/// once, and a referenced column is a key, so no value comes up twice.
+type Cascades = BTreeMap<(u64, u32), (RelName, BTreeSet<u128>)>;
+
+/// The retraction of `held`, rows of `target`, noting in `pending` the values
+/// they leave behind for each `ON DELETE CASCADE` key referencing `target`.
+fn retract(target: &RelDescriptor, held: ZSetBatch, pending: &mut Cascades) -> Result<ZSetBatch, ClientError> {
+    let view = held.view();
+    for edge in target.reach.cascades() {
+        let referenced = held.schema().layout().locate(edge.parent_col as usize);
+        let (_, values) = match pending.entry((edge.child, edge.fk_col)) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => e.insert((RelName::new(&edge.schema, &edge.name)?, BTreeSet::new())),
+        };
+        // A NULL references nothing.
+        values.extend(
+            (0..held.len())
+                .filter(|&row| !referenced.is_null(&view, row))
+                .map(|row| referenced.opk_image(&view, row)),
+        );
+    }
+    Ok(ZSetBatch::key_rows(&target.schema, view.pk(), -1))
 }
 
 /// `live`, a transaction's live rows of a table in `schema`'s layout, through
@@ -353,74 +626,52 @@ fn own_partial(
     Ok(ZSetBatch::of(reply_schema, sink.finish()))
 }
 
-/// Why a read of relation `id` cannot see the writes of a transaction that has
-/// written the tables `written` and deletes rows of the tables `deleting`;
-/// `None` where nothing stands in its way. Those are a read of a view reaching
-/// a table the transaction writes — by its own rows, or by an `ON DELETE
-/// CASCADE` from a row it deletes — since the server maintains a view from
-/// committed writes alone, and a read of a table such a cascade reaches, since
-/// the server applies a cascade only at COMMIT. A relation `cat` does not hold
-/// is the server's to refuse.
-fn unseen_writes(cat: &Catalog, id: u64, written: &[u64], deleting: &[u64]) -> Option<String> {
-    let rel = cat.relation(id)?;
-    // Each table a cascade reaches, and the table whose delete it starts from.
-    let mut cascaded: HashMap<u64, u64> = HashMap::new();
-    let mut parents: Vec<(u64, u64)> = deleting.iter().map(|&t| (t, t)).collect();
-    while let Some((parent, origin)) = parents.pop() {
-        let cascading = |c: &CatalogColumn| {
-            c.fk.is_some_and(|fk| fk.table_id == parent && fk.on_delete == FkAction::Cascade)
-        };
-        for child in cat.referencing(parent).filter(|r| r.columns.iter().any(cascading)) {
-            if let std::collections::hash_map::Entry::Vacant(e) = cascaded.entry(child.id) {
-                e.insert(origin);
-                parents.push((child.id, origin));
-            }
+/// Why a read of `target` cannot see the writes of a transaction that has
+/// written the tables `written` and deletes rows of the tables `deleting` by a
+/// blind push, whose cascade only COMMIT applies; `None` where nothing stands
+/// in its way. Those are a read of a view reading a table the transaction
+/// writes, since the server maintains a view from committed writes alone, and
+/// a read of a table — or of a view over one — such a cascade reaches. `name`
+/// names a relation by id.
+fn unseen_writes(
+    target: &RelDescriptor,
+    written: &[u64],
+    deleting: &[u64],
+    name: impl Fn(u64) -> String,
+) -> Option<String> {
+    let cascading = || {
+        deleting
+            .iter()
+            .copied()
+            .find(|d| target.reach.cascaded_from.contains(d))
+    };
+    match target.class {
+        RelClass::Table => {
+            let origin = cascading()?;
+            let table = name(target.tid);
+            Some(format!(
+                "cannot read table '{table}' inside this transaction: a delete pushed to '{}' in this \
+                 transaction cascades to '{table}', which COMMIT applies",
+                name(origin)
+            ))
         }
-    }
-    let name = |id: u64| {
-        cat.relation(id)
-            .map_or_else(|| id.to_string(), CatalogRelation::qualified)
-    };
-    let cascade = |table: u64, origin: u64| {
-        format!(
-            "a delete from '{}' in this transaction cascades to '{}', which COMMIT applies",
-            name(origin),
-            name(table)
-        )
-    };
-    if !rel.class().is_view() {
-        let &origin = cascaded.get(&id)?;
-        return Some(format!(
-            "cannot read table '{}' inside this transaction: {}",
-            rel.qualified(),
-            cascade(id, origin)
-        ));
-    }
-    // The view's sources, transitively, nearest first.
-    let mut seen: Vec<u64> = Vec::new();
-    let mut next: Vec<u64> = rel.reads.clone();
-    while !next.is_empty() {
-        for &src in &next {
-            let why = match cascaded.get(&src) {
-                _ if written.contains(&src) => format!("this transaction has written '{}'", name(src)),
-                Some(&origin) => cascade(src, origin),
-                None => continue,
+        class if class.is_view() => {
+            let why = match written.iter().find(|w| target.reach.reads.contains(w)) {
+                Some(&w) => format!("this transaction has written '{}'", name(w)),
+                None => format!(
+                    "a delete pushed to '{}' in this transaction cascades to a table it reads, which COMMIT applies",
+                    name(cascading()?)
+                ),
             };
-            return Some(format!(
-                "cannot read view '{}' inside this transaction, which the server maintains from \
-                 committed writes only: {why}",
-                rel.qualified()
-            ));
+            Some(format!(
+                "cannot read view '{}' inside this transaction, which the server maintains from committed \
+                 writes only: {why}",
+                name(target.tid)
+            ))
         }
-        seen.extend(&next);
-        next = (next.iter().filter_map(|&s| cat.relation(s)))
-            .flat_map(|r| r.reads.iter().copied())
-            .filter(|s| !seen.contains(s))
-            .collect();
-        next.sort_unstable();
-        next.dedup();
+        // A stream or a system family, which no transaction writes.
+        _ => None,
     }
-    None
 }
 
 /// One table a [`GnitzClient::read_modify_write_all`] reads and writes: its rows
@@ -458,8 +709,9 @@ pub(crate) struct TxnBuffer {
     savepoints: Vec<Savepoint>,
     /// The id the next savepoint opened takes.
     next_savepoint: u64,
-    /// The catalog [`GnitzClient::txn_refuse_unseen`] last read.
-    catalog: Option<Catalog>,
+    /// The families a blind push ([`Self::push_blind`]) has retracted rows
+    /// in.
+    blind_deletes: BTreeSet<usize>,
 }
 
 /// A savepoint of a transaction, as [`GnitzClient::txn_savepoint`] opened it:
@@ -491,8 +743,6 @@ struct TidWrites {
     /// batch or pushes a new one. Weight-0 rows are not indexed — they are
     /// inert, exactly as the engine's fold treats them.
     last_op: BTreeMap<PkBuf, (usize, usize)>,
-    /// The keys of `last_op` whose op retracts.
-    deletes: usize,
 }
 
 impl TidWrites {
@@ -501,18 +751,14 @@ impl TidWrites {
     /// costs O(rows buffered) across the transaction however often it is read —
     /// and nothing at all for a transaction that never reads.
     fn index(&mut self, families: &[PushFamily]) -> &BTreeMap<PkBuf, (usize, usize)> {
-        let TidWrites { fams, at, rows, last_op, deletes } = self;
-        let weight = |(p, row): (usize, usize)| families[fams[p]].batch.view().get_weight(row);
+        let TidWrites { fams, at, rows, last_op } = self;
         let from = *at;
         for (p, &fam) in fams.iter().enumerate().skip(from) {
             let batch = families[fam].batch.view();
             let start = if p == from { *rows } else { 0 };
             for row in start..batch.len() {
-                let w = batch.get_weight(row);
-                if w != 0 {
-                    let old = last_op.insert(PkBuf::from_bytes(batch.get_pk_bytes(row)), (p, row));
-                    *deletes -= old.is_some_and(|op| weight(op) < 0) as usize;
-                    *deletes += (w < 0) as usize;
+                if batch.get_weight(row) != 0 {
+                    last_op.insert(PkBuf::from_bytes(batch.get_pk_bytes(row)), (p, row));
                 }
             }
             (*at, *rows) = (p, batch.len());
@@ -569,6 +815,27 @@ impl TxnBuffer {
                 self.tids.entry(tid).or_default().fams.push(self.families.len());
                 self.families.push(PushFamily { target, batch, mode, basis });
             }
+        }
+        Ok(())
+    }
+
+    /// [`Self::push`] of a batch no read was built from, as
+    /// [`GnitzClient::push`] buffers one: a retraction in it is noted, as
+    /// one whose cascade only COMMIT applies.
+    pub(crate) fn push_blind(
+        &mut self,
+        target: impl Into<Target>,
+        batch: impl Into<Arc<ZSetBatch>>,
+        mode: WireConflictMode,
+    ) -> Result<(), ClientError> {
+        let (target, batch) = (target.into(), batch.into());
+        let (tid, view) = (target.tid, batch.view());
+        let retracts = (0..view.len()).any(|row| view.get_weight(row) < 0);
+        self.push(target, batch, mode, None)?;
+        if retracts {
+            let fam = self.tids[&tid].fams.last();
+            self.blind_deletes
+                .insert(*fam.expect("a retraction opens or extends a family"));
         }
         Ok(())
     }
@@ -652,11 +919,12 @@ impl TxnBuffer {
     /// rebuilt from scratch by its next read.
     fn rollback(&mut self, families: usize) {
         self.families.truncate(families);
+        self.blind_deletes.split_off(&families);
         self.tids.retain(|_, t| {
             // A tid's families are in creation order, so those kept are a prefix.
             t.fams.truncate(t.fams.partition_point(|&f| f < families));
             if t.at >= t.fams.len() {
-                (t.at, t.rows, t.deletes) = (0, 0, 0);
+                (t.at, t.rows) = (0, 0);
                 t.last_op.clear();
             }
             !t.fams.is_empty()
@@ -685,13 +953,20 @@ impl TxnBuffer {
     }
 
     /// Whether the last op of this transaction on some key of `tid` is a
-    /// retraction: a row COMMIT deletes, and so cascades from.
-    fn deletes_from(&mut self, tid: u64) -> bool {
+    /// retraction a blind push buffered: a row COMMIT deletes, and so cascades
+    /// from, where no statement has.
+    fn deletes_blind(&mut self, tid: u64) -> bool {
+        let (families, blind) = (&self.families, &self.blind_deletes);
         let Some(t) = self.tids.get_mut(&tid) else {
             return false;
         };
-        t.index(&self.families);
-        t.deletes > 0
+        if !t.fams.iter().any(|f| blind.contains(f)) {
+            return false;
+        }
+        t.index(families);
+        let fams = &t.fams;
+        (t.last_op.values())
+            .any(|&(p, row)| blind.contains(&fams[p]) && families[fams[p]].batch.view().get_weight(row) < 0)
     }
 
     /// This transaction's live rows of `tid` in `schema`'s layout: the last op

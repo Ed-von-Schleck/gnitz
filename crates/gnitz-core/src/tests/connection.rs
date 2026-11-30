@@ -644,6 +644,7 @@ fn a_resolve_reply_that_does_not_decode_ends_the_session() {
             serial: false,
             indexes: vec![],
             schema,
+            reach: Default::default(),
         }
         .encode()
     };

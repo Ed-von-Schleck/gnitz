@@ -227,6 +227,8 @@ impl GnitzClient {
     /// the one zone LSN covering the whole bundle. A batch passed by value moves
     /// into the buffer; a shared one is held as it is until a later push to the
     /// same family extends it, which copies it if the caller still holds it.
+    /// A retraction pushed so inside a transaction cascades at COMMIT alone,
+    /// unlike [`Self::delete_where`]'s.
     pub fn push(
         &mut self,
         target: impl Into<Target>,
@@ -235,7 +237,7 @@ impl GnitzClient {
     ) -> Pending<'_, u64> {
         let (target, batch) = (target.into(), batch.into());
         if let Some(txn) = &mut self.txn {
-            let buffered = txn.push(target, batch, mode, None);
+            let buffered = txn.push_blind(target, batch, mode);
             return self.wait(Sent::ready(buffered.map(|()| 0)));
         }
         self.ack(Request::Push { target, batch, mode })

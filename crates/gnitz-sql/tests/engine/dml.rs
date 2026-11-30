@@ -188,7 +188,7 @@ fn savepoints_roll_back_part_of_a_transaction() {
     assert_eq!(db.scan("t", &["id", "v"]), [[1, 10, 1], [6, 60, 1]]);
 }
 
-/// Inside a transaction, a write that breaks a key, UNIQUE or foreign key is
+/// Inside a transaction, a write that breaks a UNIQUE or foreign key is
 /// buffered, savepoint or not, and COMMIT refuses it, writing nothing: the
 /// constraints behave as PostgreSQL's DEFERRABLE INITIALLY DEFERRED ones. A
 /// ROLLBACK TO a savepoint before such a write discards it, so the COMMIT
@@ -203,7 +203,6 @@ fn a_transactions_constraints_are_checked_at_commit() {
          INSERT INTO parent VALUES (1); INSERT INTO u VALUES (1, 10)",
     );
     for broken in [
-        "INSERT INTO parent VALUES (1)",
         "INSERT INTO child VALUES (1, 99)",
         "INSERT INTO u VALUES (2, 10)",
         "UPDATE u SET k = 10 WHERE id = 1; INSERT INTO u VALUES (3, 10)",
@@ -223,9 +222,74 @@ fn a_transactions_constraints_are_checked_at_commit() {
     }
 }
 
-/// Outside a transaction, a script of writes is one implicit transaction: a
-/// failure anywhere in it writes none of it. A script of anything else runs
-/// one statement at a time, as does one writing a stream.
+/// Under a savepoint a plain INSERT checks its keys at the statement, as the
+/// transaction sees them, and refuses a held one with COMMIT's message: a
+/// committed key, the transaction's own insert, a key the VALUES repeat. The
+/// refusal aborts the transaction and a ROLLBACK TO recovers it; a key the
+/// transaction deleted is free again. Without a savepoint a broken key is
+/// COMMIT's to refuse, in the same words.
+#[test]
+fn an_insert_under_a_savepoint_checks_its_keys_at_the_statement() {
+    let mut db = Db::boot(4);
+    db.exec(
+        "CREATE TABLE t (a BIGINT, b DECIMAL(5, 2), v BIGINT, PRIMARY KEY (a, b));
+         INSERT INTO t VALUES (1, 1.5, 10)",
+    );
+    // The constraint is named for the test's own schema.
+    const DUP: &str = r#"_t_pkey": "#;
+    let held = format!("{DUP}Key (a, b)=(1, 1.50) already exists");
+
+    db.exec("BEGIN; INSERT INTO t VALUES (2, 0, 20); SAVEPOINT s");
+    db.refuses(
+        "INSERT INTO t VALUES (3, 0, 30), (1, 1.5, 11)",
+        IntegrityViolation,
+        &held,
+    );
+    assert!(db.client.txn_aborted(), "a refused INSERT aborts the transaction");
+    db.exec("ROLLBACK TO s");
+    db.refuses(
+        "INSERT INTO t VALUES (2, 0, 21) RETURNING v",
+        IntegrityViolation,
+        &format!("{DUP}Key (a, b)=(2, 0.00) already exists"),
+    );
+    db.exec("ROLLBACK TO s");
+    db.refuses(
+        "INSERT INTO t VALUES (3, 0, 30), (4, 0, 40), (3, 0, 31)",
+        IntegrityViolation,
+        &format!("{DUP}Batch contains multiple rows with key (a, b)=(3, 0.00)"),
+    );
+    db.exec("ROLLBACK TO s; DELETE FROM t WHERE a = 1; INSERT INTO t VALUES (1, 1.5, 12), (3, 0, 30); COMMIT");
+    assert_eq!(db.scan("t", &["a", "v"]), [[1, 12, 1], [2, 20, 1], [3, 30, 1]]);
+
+    db.exec("BEGIN; INSERT INTO t VALUES (1, 1.5, 13)");
+    assert!(!db.client.txn_aborted(), "without a savepoint the key waits for COMMIT");
+    db.refuses("COMMIT", IntegrityViolation, &held);
+    assert_eq!(db.scan("t", &["a", "v"]), [[1, 12, 1], [2, 20, 1], [3, 30, 1]]);
+}
+
+/// The key check of an INSERT under a savepoint is no read its COMMIT depends
+/// on, as an `ON CONFLICT`'s is: another client writing the key and deleting
+/// it again before the COMMIT refuses nothing, and a key another client
+/// commits in between is refused by the COMMIT's own check.
+#[test]
+fn an_inserts_key_check_is_no_read_its_commit_depends_on() {
+    let mut a = Db::boot(4);
+    let mut b = a.peer();
+    a.exec("CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT); BEGIN; SAVEPOINT s; INSERT INTO t VALUES (1, 10)");
+    b.exec("INSERT INTO t VALUES (1, 20)");
+    b.exec("DELETE FROM t WHERE id = 1");
+    a.exec("COMMIT");
+    assert_eq!(a.scan("t", &["id", "v"]), [[1, 10, 1]]);
+
+    a.exec("BEGIN; SAVEPOINT s; INSERT INTO t VALUES (2, 20)");
+    b.exec("INSERT INTO t VALUES (2, 21)");
+    a.refuses("COMMIT", IntegrityViolation, "Key (id)=(2) already exists");
+    assert_eq!(a.scan("t", &["id", "v"]), [[1, 10, 1], [2, 21, 1]]);
+}
+
+/// Outside a transaction, a script of reads and writes is one implicit
+/// transaction: a failure anywhere in it writes none of it. One writing a
+/// stream, which only a transaction refuses, runs one statement at a time.
 #[test]
 fn a_script_of_writes_is_one_transaction() {
     let mut db = Db::boot(1);
@@ -261,7 +325,7 @@ fn a_script_of_writes_is_one_transaction() {
         .expect_err("`nope` does not exist");
     db.try_exec("INSERT INTO s VALUES (1, 1); INSERT INTO t VALUES (4, 40); INSERT INTO nope VALUES (1, 1)")
         .expect_err("`nope` does not exist");
-    assert_eq!(db.scan("t", &["id", "v"]), [[1, 11, 1], [3, 30, 1], [4, 40, 1]]);
+    assert_eq!(db.scan("t", &["id", "v"]), [[1, 11, 1], [4, 40, 1]]);
     assert_eq!(db.scan("sv", &["id", "v"]), [[1, 1, 1]]);
 }
 
@@ -453,6 +517,128 @@ fn update_and_delete_in_a_transaction_match_committed_and_buffered_rows() {
         let sql = format!("SELECT id FROM t WHERE s = '{s}'");
         assert_eq!(db.rows(&sql, &["id"]), [[id, 1]], "{sql}");
     }
+}
+
+/// `p ◄ ch` under ON DELETE CASCADE, `p` rows 1 and 2, `ch` rows (10, 1, 0)
+/// and (20, 2, 0).
+const P_CH: &str = "CREATE TABLE p (id BIGINT PRIMARY KEY, x BIGINT);
+     CREATE TABLE ch (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p(id) ON DELETE CASCADE, v BIGINT);
+     INSERT INTO p VALUES (1, 0), (2, 0); INSERT INTO ch VALUES (10, 1, 0), (20, 2, 0)";
+
+/// As in PostgreSQL, a DELETE inside a transaction applies its cascade itself:
+/// the next statement reads the child without the rows it took, so an UPDATE
+/// of one touches nothing, an upsert or an INSERT of its key inserts, and a
+/// SELECT of the child reads the cascade.
+#[test]
+fn a_delete_in_a_transaction_cascades_before_the_next_statement() {
+    let after = |stmt: &str, count: usize, want: &[[i64; 3]]| {
+        let mut db = Db::boot(4);
+        db.exec(P_CH);
+        db.exec("BEGIN");
+        assert_eq!(db.affected("DELETE FROM p WHERE id = 1"), 1);
+        assert_eq!(db.scan("ch", &["id", "pid", "v"]), [[20, 2, 0, 1]]);
+        assert_eq!(db.affected(stmt), count, "{stmt}");
+        db.exec("COMMIT");
+        let want: Vec<Vec<i64>> = want.iter().map(|r| [&r[..], &[1]].concat()).collect();
+        assert_eq!(db.scan("ch", &["id", "pid", "v"]), want, "{stmt}");
+        assert_eq!(db.scan("p", &["id"]), [[2, 1]]);
+    };
+    after("UPDATE ch SET pid = 2 WHERE id = 10", 0, &[[20, 2, 0]]);
+    after(
+        "INSERT INTO ch VALUES (10, 2, 8) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+        1,
+        &[[10, 2, 8], [20, 2, 0]],
+    );
+    after("INSERT INTO ch VALUES (10, 2, 7)", 1, &[[10, 2, 7], [20, 2, 0]]);
+    after("UPDATE ch SET v = v + 1 WHERE pid = 1", 0, &[[20, 2, 0]]);
+}
+
+/// A DELETE inside a transaction cascades down every level and round a
+/// self-reference, through a non-key referenced column too, each row once —
+/// rows the transaction inserted included, rows it already deleted skipped —
+/// and outside a transaction the server cascades the same rows.
+#[test]
+fn a_cascade_in_a_transaction_reaches_every_level_once() {
+    const DDL: &str = "CREATE TABLE a (id BIGINT PRIMARY KEY, code BIGINT);
+         CREATE UNIQUE INDEX a_code ON a(code);
+         CREATE TABLE b (id BIGINT PRIMARY KEY, a_code BIGINT REFERENCES a(code) ON DELETE CASCADE);
+         CREATE TABLE c (id BIGINT PRIMARY KEY, b_id BIGINT REFERENCES b(id) ON DELETE CASCADE);
+         CREATE TABLE tree (id BIGINT PRIMARY KEY, up BIGINT REFERENCES tree(id) ON DELETE CASCADE,
+                            c_id BIGINT REFERENCES c(id) ON DELETE CASCADE);
+         INSERT INTO a VALUES (1, 100), (2, 200);
+         INSERT INTO b VALUES (10, 100), (11, 100), (20, 200);
+         INSERT INTO c VALUES (100, 10), (110, 11), (200, 20);
+         INSERT INTO tree VALUES (1, NULL, 100), (2, 1, NULL), (3, 2, NULL), (4, 3, NULL),
+                                 (5, 7, NULL), (6, 5, NULL), (7, 6, NULL), (8, NULL, 200)";
+    let want = |db: &mut Db| {
+        assert_eq!(db.scan("a", &["id"]), [[2, 1]]);
+        assert_eq!(db.scan("b", &["id"]), [[20, 1]]);
+        assert_eq!(db.scan("c", &["id"]), [[200, 1]]);
+        assert_eq!(db.scan("tree", &["id"]), [[8, 1]]);
+    };
+    for in_txn in [true, false] {
+        let mut db = Db::boot(4);
+        db.exec(DDL);
+        if in_txn {
+            db.exec("BEGIN; INSERT INTO c VALUES (111, 11); INSERT INTO tree VALUES (9, 4, 111)");
+            db.exec("DELETE FROM c WHERE id = 110");
+            assert_eq!(db.affected("DELETE FROM a WHERE id = 1"), 1);
+            // A ring: 5 ◄ 6 ◄ 7 ◄ 5.
+            assert_eq!(db.affected("DELETE FROM tree WHERE id = 6"), 1);
+            want(&mut db);
+            db.exec("COMMIT");
+        } else {
+            db.exec("DELETE FROM a WHERE id = 1");
+            db.exec("DELETE FROM tree WHERE id = 6");
+        }
+        want(&mut db);
+    }
+}
+
+/// A cascade's reads are a transaction's reads: a row of the child another
+/// client changes after the DELETE read it fails the COMMIT as a conflict, and
+/// a row another client points at the deleted parent after the read is
+/// deleted by the COMMIT.
+#[test]
+fn a_cascade_in_a_transaction_against_a_concurrent_write() {
+    let mut a = Db::boot(4);
+    let mut b = a.peer();
+    a.exec(P_CH);
+    a.exec("BEGIN; DELETE FROM p WHERE id = 1");
+    b.exec("UPDATE ch SET v = 5 WHERE id = 10");
+    a.refuses("COMMIT", WireStatus::TxnConflict, "conflict");
+    assert_eq!(a.scan("ch", &["id", "v"]), [[10, 5, 1], [20, 0, 1]]);
+
+    a.exec("BEGIN; DELETE FROM p WHERE id = 1");
+    b.exec("UPDATE ch SET pid = 1 WHERE id = 20");
+    assert_eq!(
+        a.scan("ch", &["id", "pid"]),
+        [[20, 1, 1]],
+        "the peer's row, which no cascade read"
+    );
+    a.exec("COMMIT");
+    assert_eq!(a.scan("p", &["id"]), [[2, 1]]);
+    assert!(a.scan("ch", &["id"]).is_empty());
+}
+
+/// A cascading child another client creates after this client resolved the
+/// parent changes the parent's descriptor: the DELETE built from the old one
+/// is refused `StaleCatalog`, planned again, and cascades into the new child.
+#[test]
+fn a_cascade_in_a_transaction_follows_a_child_created_since() {
+    let mut a = Db::boot(4);
+    let mut b = a.peer();
+    a.exec("CREATE TABLE p (id BIGINT PRIMARY KEY, x BIGINT); INSERT INTO p VALUES (1, 0), (2, 0)");
+    a.exec("BEGIN");
+    assert_eq!(a.scan("p", &["id"]), [[1, 1], [2, 1]]);
+    b.exec(
+        "CREATE TABLE ch (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p(id) ON DELETE CASCADE);
+         INSERT INTO ch VALUES (10, 1), (20, 2)",
+    );
+    assert_eq!(a.affected("DELETE FROM p WHERE id = 1"), 1);
+    assert_eq!(a.scan("ch", &["id"]), [[20, 1]]);
+    a.exec("COMMIT");
+    assert_eq!(b.scan("ch", &["id"]), [[20, 1]]);
 }
 
 /// An ORDER BY key over a CTE names the CTE's column, whatever the source calls it.

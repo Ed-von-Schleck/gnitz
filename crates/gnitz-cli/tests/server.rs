@@ -136,9 +136,10 @@ fn a_failed_statement_stops_the_script() {
 }
 
 /// With `ON_ERROR_ROLLBACK` on, a failed statement inside a transaction fails
-/// alone: the transaction stays open and unaborted, a
-/// savepoint of the session's own still answers, and COMMIT lands every other
-/// write. `interactive` is off in a script.
+/// alone — a duplicate key among them, committed or the transaction's own: the
+/// transaction stays open and unaborted, a savepoint of the session's own
+/// still answers, and COMMIT lands every other write. `interactive` is off in
+/// a script.
 #[test]
 fn on_error_rollback_fails_a_statement_alone() {
     let server = ServerHandle::start_n(WORKERS);
@@ -151,7 +152,12 @@ fn on_error_rollback_fails_a_statement_alone() {
     sh.run_script("\\set on_error_rollback on").unwrap();
     sh.run_script("BEGIN; INSERT INTO t VALUES (2, 20); SAVEPOINT mine; INSERT INTO t VALUES (3, 30);")
         .unwrap();
-    for failing in ["UPDATE t SET nope = 1;", "INSERT INTO nope VALUES (1);"] {
+    for failing in [
+        "UPDATE t SET nope = 1;",
+        "INSERT INTO nope VALUES (1);",
+        "INSERT INTO t VALUES (1, 11);",
+        "INSERT INTO t VALUES (6, 60), (3, 31);",
+    ] {
         assert!(sh.run_script(failing).is_err(), "{failing}");
     }
     sh.run_script("INSERT INTO t VALUES (4, 40); ROLLBACK TO mine; INSERT INTO t VALUES (5, 50); COMMIT;")

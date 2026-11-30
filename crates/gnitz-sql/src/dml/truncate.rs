@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 /// The tables a TRUNCATE names, each once, in the order first named.
 pub(crate) struct TruncatePlan {
-    targets: Vec<Arc<RelDescriptor>>,
+    targets: Vec<(RelName, Arc<RelDescriptor>)>,
     cascade: bool,
 }
 
@@ -42,15 +42,15 @@ pub(crate) fn plan_truncate(t: &Truncate, cat: &dyn Catalog) -> Result<TruncateP
         CTX,
         "RESTART IDENTITY",
     )?;
-    let mut targets: Vec<Arc<RelDescriptor>> = Vec::with_capacity(table_names.len());
+    let mut targets: Vec<(RelName, Arc<RelDescriptor>)> = Vec::with_capacity(table_names.len());
     // `ONLY` and `*` choose whether inheriting tables are emptied too; no table
     // inherits from another.
     for target in table_names {
         let name = extract_object_name(&target.name, cat.schema_name(), CTX)?;
         let rel = cat.probe_relation(&name)?;
         require_class(&rel, &name, ClassWant::BaseTable, CTX)?;
-        if !targets.iter().any(|t| t.tid == rel.tid) {
-            targets.push(rel);
+        if !targets.iter().any(|(_, t)| t.tid == rel.tid) {
+            targets.push((name, rel));
         }
     }
     Ok(TruncatePlan {
@@ -81,38 +81,37 @@ pub(crate) async fn execute_truncate(client: &mut GnitzClient, plan: TruncatePla
 }
 
 /// `plan`'s tables, and under CASCADE every table whose foreign key references
-/// one of them; without it, a referencing table not named is refused.
+/// one of them, as their descriptors name them; without it, a referencing
+/// table not named is refused. A key created or dropped since a descriptor was
+/// resolved refuses the write `StaleCatalog`, and the statement is planned
+/// again.
 async fn with_referencing(
     client: &mut GnitzClient,
     plan: TruncatePlan,
 ) -> Result<Vec<Arc<RelDescriptor>>, GnitzSqlError> {
     let TruncatePlan { mut targets, cascade } = plan;
-    let catalog = client.catalog().await?;
+    let qualified = |name: &RelName| gnitz_wire::qualified_key(name.schema(), name.name());
     let mut at = 0;
-    while let Some(tid) = targets.get(at).map(|t| t.tid) {
+    while let Some((parent, desc)) = targets.get(at).cloned() {
         at += 1;
-        // A target the catalog lacks was dropped since it resolved: its delete
-        // is refused as stale, and the statement planned again.
-        let Some(parent) = catalog.relation(tid) else {
-            continue;
-        };
-        for child in catalog.referencing(tid) {
-            if targets.iter().any(|t| t.tid == child.id) {
+        for child in &desc.reach.children {
+            if targets.iter().any(|(_, t)| t.tid == child.child) {
                 continue;
             }
+            let name = RelName::new(&child.schema, &child.name).map_err(GnitzSqlError::Internal)?;
             if !cascade {
                 return Err(GnitzSqlError::rejected(format!(
                     "TRUNCATE: cannot truncate a table referenced in a foreign key constraint: \
                      '{}' references '{}'; truncate '{0}' in the same statement, or use CASCADE",
-                    child.qualified(),
-                    parent.qualified(),
+                    qualified(&name),
+                    qualified(&parent),
                 )));
             }
-            let name = RelName::new(&child.schema, &child.name).map_err(GnitzSqlError::Internal)?;
-            targets.push(client.resolve_relation(&name).await?);
+            let child = client.resolve_child(child.child, &name).await?;
+            targets.push((name, child));
         }
     }
-    Ok(targets)
+    Ok(targets.into_iter().map(|(_, desc)| desc).collect())
 }
 
 #[cfg(test)]

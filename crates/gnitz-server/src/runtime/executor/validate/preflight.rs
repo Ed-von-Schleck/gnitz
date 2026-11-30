@@ -29,7 +29,7 @@ use crate::catalog::FkEdge;
 use crate::runtime::executor::family::{FamilyRows, TxnFamily};
 use gnitz_expr::ColumnLocator;
 use gnitz_store::relation::{PkRule, Relation};
-use gnitz_wire::{ColType, FkAction, PkBuf, PkKeys, ValueText, WireConflictMode, decode_opk_u128};
+use gnitz_wire::{ColType, FkAction, KeyClash, PkBuf, PkKeys, WireConflictMode, pk_violation};
 use gnitz_zset::algebra::KeySpec;
 use gnitz_zset::repr::{Batch, MemBatch};
 use gnitz_zset::schema::{SchemaDescriptor, pk_keys, pk_keys_of_images};
@@ -155,7 +155,11 @@ impl<'a> TxnBundle<'a> {
                             // only delete.
                             if inserts && let FoldOp::Inserted(f, _) = e.last {
                                 let one_run = families[f as usize..fi].iter().all(|p| p.tid == tid && p.mode == mode);
-                                let clash = if one_run { Clash::InBatch } else { Clash::Committed };
+                                let clash = if one_run {
+                                    KeyClash::InBatch
+                                } else {
+                                    KeyClash::Committed
+                                };
                                 return Err(pk_violation_err(cat, tid, &schema, pk, clash));
                             }
                             e.last = op;
@@ -169,7 +173,7 @@ impl<'a> TxnBundle<'a> {
                     }
                     // `+w` is the row pushed `w` times: its second copy lands on its first.
                     if inserts && w > 1 {
-                        return Err(pk_violation_err(cat, tid, &schema, pk, Clash::InBatch));
+                        return Err(pk_violation_err(cat, tid, &schema, pk, KeyClash::InBatch));
                     }
                 }
             }
@@ -208,63 +212,32 @@ impl<'a> TxnTable<'a> {
     }
 }
 
-/// What a key collided with.
-#[derive(Clone, Copy)]
-enum Clash {
-    /// Another row of the same write.
-    InBatch,
-    /// A committed row.
-    Committed,
-}
-
-/// A PK rendered from its OPK bytes for an error message: the per-column values
-/// in PK-list order, comma-separated, each as a client prints it. `scales` are
-/// the PK columns' DECIMAL scales, which only the catalog carries: a column
-/// past them renders at scale 0, as the integer it is stored as.
-fn format_pk_bytes(schema: &SchemaDescriptor, pk_bytes: &[u8], scales: &[u8]) -> String {
-    let mut off = 0usize;
-    schema
-        .pk_columns()
-        .enumerate()
-        .map(|(i, col)| {
-            let cell = &pk_bytes[off..off + col.size()];
-            off += cell.len();
-            let ty = ColType {
-                tc: col.type_code,
-                scale: scales.get(i).copied().unwrap_or(0),
-            };
-            ValueText(ty, decode_opk_u128(cell, ty.tc)).to_string()
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
 /// The PG-style PK-uniqueness rejection for the key `pk_bytes` of `schema`.
+/// The PK columns' DECIMAL scales are the catalog's; a column it does not
+/// hold renders at scale 0, as the integer it is stored as.
 fn pk_violation_err(
     cat: &CatalogEngine,
     tid: u64,
     schema: &SchemaDescriptor,
     pk_bytes: &[u8],
-    clash: Clash,
+    clash: KeyClash,
 ) -> WireFault {
-    let key_str = format_pk_bytes(schema, pk_bytes, &cat.column_scales(tid, schema.pk_cols()));
+    let scales = cat.column_scales(tid, schema.pk_cols());
+    let types = (schema.pk_columns().enumerate()).map(|(i, col)| ColType {
+        tc: col.type_code,
+        scale: scales.get(i).copied().unwrap_or(0),
+    });
     let (sn, tn) = cat.qualified_name_or_unknown(tid);
     let cols = cat.column_names(tid, schema.pk_cols());
-    let what = match clash {
-        Clash::InBatch => format!("Batch contains multiple rows with key ({cols})=({key_str})"),
-        Clash::Committed => format!("Key ({cols})=({key_str}) already exists"),
-    };
-    integrity_violation(format!(
-        "duplicate key value violates unique constraint \"{sn}_{tn}_pkey\": {what}"
-    ))
+    pk_violation(&sn, &tn, &cols, types, pk_bytes, clash)
 }
 
 /// The rejection of a write colliding on the unique index over `col_indices`.
-fn unique_violation_err(cat: &CatalogEngine, tid: u64, col_indices: &[u32], clash: Clash) -> WireFault {
+fn unique_violation_err(cat: &CatalogEngine, tid: u64, col_indices: &[u32], clash: KeyClash) -> WireFault {
     let (name, cols) = (cat.qualified_name(tid), cat.column_names(tid, col_indices));
     let text = match clash {
-        Clash::InBatch => format!("Unique index violation on '{name}' column '{cols}': duplicate in batch"),
-        Clash::Committed => format!("Unique index violation on '{name}' column '{cols}'"),
+        KeyClash::InBatch => format!("Unique index violation on '{name}' column '{cols}': duplicate in batch"),
+        KeyClash::Committed => format!("Unique index violation on '{name}' column '{cols}'"),
     };
     integrity_violation(text)
 }
@@ -428,7 +401,7 @@ impl Checks {
                         if unique_violation.is_none()
                             && answered(rows).any(|(_, e)| !fold.contains_key(spec.split_entry(e).1))
                         {
-                            let err = unique_violation_err(&disp.cat(), *tid, cols.as_slice(), Clash::Committed);
+                            let err = unique_violation_err(&disp.cat(), *tid, cols.as_slice(), KeyClash::Committed);
                             unique_violation = Some(err);
                         }
                     }
@@ -567,7 +540,7 @@ fn fold_pk_reply(
             continue;
         };
         if e.needs_probe {
-            return Err(pk_violation_err(&disp.cat(), t.tid, &t.schema, pk, Clash::Committed));
+            return Err(pk_violation_err(&disp.cat(), t.tid, &t.schema, pk, KeyClash::Committed));
         }
         for &(col, loc) in refs {
             if loc.is_null(rows, j) {
@@ -675,7 +648,8 @@ fn plan_unique_checks(
             // Each surviving PK gave one span, so a span the dedup collapsed is
             // two rows of the bundle claiming it.
             if keys.len() * key_size != spans.len() {
-                violation.get_or_insert_with(|| unique_violation_err(cat, tid, col_indices.as_slice(), Clash::InBatch));
+                violation
+                    .get_or_insert_with(|| unique_violation_err(cat, tid, col_indices.as_slice(), KeyClash::InBatch));
                 continue;
             }
             if keys.is_empty() {

@@ -50,6 +50,16 @@ impl ResultCut {
         self.slice.keep == 0
     }
 
+    /// This cut with no OFFSET: every row up to the slice's end, under the same
+    /// order, so it holds every row [`Self::apply`] keeps.
+    pub(crate) fn through_offset(&self) -> ResultCut {
+        let keep = self.slice.end().unwrap_or(u64::MAX);
+        ResultCut {
+            keys: self.keys.clone(),
+            slice: WeightSlots { skip: 0, keep },
+        }
+    }
+
     /// `batch` sorted and cut to the slice, counting logical rows by weight.
     pub(crate) fn apply(&self, batch: ZSetBatch) -> ZSetBatch {
         if self.is_identity() {

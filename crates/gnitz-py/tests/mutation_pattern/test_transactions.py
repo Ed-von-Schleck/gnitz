@@ -8,6 +8,7 @@ per-frame conflict modes only the binding exposes.
 """
 
 import contextlib
+import re
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -82,13 +83,75 @@ def test_transaction_control_out_of_turn_changes_nothing(client):
     assert bag(scanned(client, "t")) == {(1, 10): 1, (3, 30): 1, (4, 40): 1, (5, 50): 1}
 
 
+def test_statements_sent_together_are_one_transaction(client):
+    """Reads and writes sent together outside a transaction are one
+    transaction, as in PostgreSQL: a SELECT among them sees the writes before
+    it, RETURNING hands back what landed, and a failure anywhere writes none of
+    them. A group holding a statement only a transaction refuses — a SELECT of
+    a view over a table it writes, or of a table a delete in it cascades into,
+    an INSERT into a stream — runs one statement at a time, each written as it
+    runs, and so does a group holding DDL."""
+    q = client.execute_sql
+    q("CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL); "
+      "CREATE TABLE s (id SERIAL PRIMARY KEY, name TEXT NOT NULL); "
+      "CREATE VIEW vt AS SELECT pk, val FROM t WHERE val > 0; "
+      "CREATE VIEW vs AS SELECT id, name FROM s; "
+      "CREATE TABLE p (id BIGINT NOT NULL PRIMARY KEY); "
+      "CREATE TABLE c (id BIGINT NOT NULL PRIMARY KEY, p_id BIGINT NOT NULL REFERENCES p(id) ON DELETE CASCADE); "
+      "CREATE TABLE st (id BIGINT PRIMARY KEY, v BIGINT) WITH (stream = true); "
+      "CREATE VIEW vst AS SELECT id, v FROM st")
+    q("INSERT INTO t VALUES (1, 10); INSERT INTO p VALUES (1), (2); INSERT INTO c VALUES (10, 1), (20, 2)")
+
+    with pytest.raises(gnitz.GnitzIntegrityError):
+        q("INSERT INTO t VALUES (2, 20); SELECT * FROM t; INSERT INTO t VALUES (1, 99)")
+    assert bag(scanned(client, "t")) == {(1, 10): 1}
+
+    [ins, sel, upd, sel2] = q("INSERT INTO t VALUES (3, 30); SELECT * FROM t; "
+                              "UPDATE t SET val = 31 WHERE pk = 3; SELECT val FROM t WHERE pk = 3")
+    assert ins["count"] == 1 and upd["count"] == 1
+    assert bag(sel["rows"]) == {(1, 10): 1, (3, 30): 1}
+    assert bag(sel2["rows"]) == {(31,): 1}
+    assert bag(scanned(client, "t")) == {(1, 10): 1, (3, 31): 1}
+
+    [[a], [b]] = [list(r["rows"]) for r in q("INSERT INTO s (name) VALUES ('a') RETURNING id; "
+                                            "INSERT INTO s (name) VALUES ('b') RETURNING id")]
+    with pytest.raises(gnitz.GnitzError, match="no_such"):
+        q("INSERT INTO s (name) VALUES ('x'); SELECT * FROM no_such")
+    assert bag(scanned(client, "s")) == {(a.id, "a"): 1, (b.id, "b"): 1}
+
+    [_, view] = q("INSERT INTO t VALUES (4, 40); SELECT * FROM vt")
+    assert bag(view["rows"]) == {(1, 10): 1, (3, 31): 1, (4, 40): 1}
+    with pytest.raises(gnitz.GnitzIntegrityError):
+        q("INSERT INTO t VALUES (5, 50); SELECT * FROM vt; INSERT INTO t VALUES (1, 99)")
+    assert bag(scanned(client, "t")) == {(1, 10): 1, (3, 31): 1, (4, 40): 1, (5, 50): 1}
+
+    [ins, view] = q("INSERT INTO s (name) VALUES ('c') RETURNING id; SELECT * FROM vs")
+    [c] = list(ins["rows"])
+    assert bag(view["rows"]) == bag(scanned(client, "s")) == {
+        (a.id, "a"): 1, (b.id, "b"): 1, (c.id, "c"): 1}
+
+    [_, child] = q("DELETE FROM p WHERE id = 1; SELECT * FROM c")
+    assert bag(child["rows"]) == {(20, 2): 1}
+
+    q("INSERT INTO st VALUES (1, 1); INSERT INTO st VALUES (1, 1); SELECT * FROM vst")
+    assert bag(rows(client, "SELECT * FROM vst")) == {(1, 1): 2}
+
+    with pytest.raises(gnitz.GnitzIntegrityError):
+        q("INSERT INTO t VALUES (6, 60); CREATE TABLE z (pk BIGINT NOT NULL PRIMARY KEY); "
+          "INSERT INTO t VALUES (1, 99)")
+    assert (6, 60) in bag(scanned(client, "t"))
+    assert rows(client, "SELECT * FROM z") == []
+
+
 def test_a_select_the_transaction_cannot_answer_is_refused(client):
-    """A view is maintained from committed writes, and a cascade is applied at
-    COMMIT: a SELECT of a view reaching a table the transaction has written, or
-    of a table a buffered delete cascades into, is refused, and the refusal
-    aborts the transaction. A view over tables it has not written, a table only
-    a RESTRICT reference reaches, and a child of a table it only inserts into
-    read as committed."""
+    """A view is maintained from committed writes: a SELECT of a view reaching a
+    table the transaction has written, a DELETE's cascade included, is refused,
+    and the refusal aborts the transaction. A DELETE applies its cascade at
+    once, so the tables it reaches read without the rows it took; a delete
+    pushed as rows cascades at COMMIT alone, so a SELECT of a table it reaches
+    is refused. A view over tables it has not written, a table only a RESTRICT
+    reference reaches, and a child of a table it only inserts into read as
+    committed."""
     q = client.execute_sql
     q("CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL); "
       "CREATE TABLE u (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL); "
@@ -121,14 +184,23 @@ def test_a_select_the_transaction_cannot_answer_is_refused(client):
     q("DELETE FROM p WHERE id = 1")
     assert bag(rows(client, "SELECT * FROM p")) == {(2,): 1, (3,): 1, (4,): 1}
     assert bag(rows(client, "SELECT * FROM r")) == {(7, 3): 1}
-    for refused, reached in (("c", "c"), ("gc", "gc"), ("vgc", "gc")):
+    assert bag(rows(client, "SELECT * FROM c")) == {(20, 2): 1}
+    assert bag(rows(client, "SELECT * FROM gc")) == {}
+    with pytest.raises(gnitz.GnitzRefusedError,
+                       match=r"cannot read view '[^']*\.vgc' inside this transaction.*"
+                             r"this transaction has written '[^']*\.gc'"):
+        q("SELECT * FROM vgc")
+    q("ROLLBACK")
+
+    p_tid, p_schema = client.resolve_table("p")
+    for refused, reached in (("c", r"'[^']*\.c'"), ("gc", r"'[^']*\.gc'"), ("vgc", "a table it reads")):
         noun = "view" if refused.startswith("v") else "table"
         with pytest.raises(gnitz.GnitzRefusedError,
                            match=rf"cannot read {noun} '[^']*\.{refused}' inside this transaction.*"
-                                 rf"a delete from '[^']*\.p' in this transaction cascades to '[^']*\.{reached}'"):
-            q(f"SELECT * FROM {refused}")
-        q("ROLLBACK; BEGIN; DELETE FROM p WHERE id = 1")
-    q("ROLLBACK")
+                                 rf"a delete pushed to '[^']*\.p' in this transaction cascades to {reached}"):
+            with client.transaction() as txn:
+                txn.delete(p_tid, p_schema, [1])
+                q(f"SELECT * FROM {refused}")
     assert bag(rows(client, "SELECT * FROM c")) == {(10, 1): 1, (20, 2): 1}
 
 
@@ -291,6 +363,39 @@ def test_a_savepoint_rolls_back_part_of_a_transaction(client):
     q("ROLLBACK TO s; INSERT INTO t VALUES (5, 50)")
     assert q("COMMIT")[0]["type"] == "TransactionCommitted"
     assert bag(scanned(client, "t")) == {(1, 10): 1, (2, 20): 1, (5, 50): 1}
+
+
+def test_an_insert_under_a_savepoint_refuses_a_held_key_at_once(client):
+    """Under a savepoint a duplicate key fails its INSERT at the statement, with
+    COMMIT's message and class — a committed key, the transaction's own insert,
+    a key the VALUES repeat — so ROLLBACK TO, or a nested `transaction()`
+    block, recovers from it; a key the transaction deleted is free again.
+    Without a savepoint the INSERT is buffered and COMMIT refuses it."""
+    q = client.execute_sql
+    q("CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL); INSERT INTO t VALUES (1, 10)")
+    dup = re.escape(f'duplicate key value violates unique constraint "{client.schema}_t_pkey": ')
+    q("BEGIN; INSERT INTO t VALUES (2, 20); SAVEPOINT s")
+    for sql, what in (("INSERT INTO t VALUES (3, 30), (1, 11)", r"Key \(pk\)=\(1\) already exists"),
+                      ("INSERT INTO t VALUES (2, 21) RETURNING pk", r"Key \(pk\)=\(2\) already exists"),
+                      ("INSERT INTO t VALUES (3, 30), (3, 31)",
+                       r"Batch contains multiple rows with key \(pk\)=\(3\)")):
+        with pytest.raises(gnitz.GnitzIntegrityError, match=dup + what):
+            q(sql)
+        with pytest.raises(gnitz.GnitzRefusedError, match="current transaction is aborted"):
+            q("INSERT INTO t VALUES (4, 40)")
+        q("ROLLBACK TO s")
+    q("DELETE FROM t WHERE pk = 1; INSERT INTO t VALUES (1, 12), (3, 30)")
+    with pytest.raises(gnitz.GnitzIntegrityError):
+        with client.transaction():
+            q("INSERT INTO t VALUES (4, 40)")
+            q("INSERT INTO t VALUES (3, 31)")
+    q("INSERT INTO t VALUES (5, 50); COMMIT")
+    assert bag(scanned(client, "t")) == {(1, 12): 1, (2, 20): 1, (3, 30): 1, (5, 50): 1}
+
+    q("BEGIN; INSERT INTO t VALUES (1, 13)")
+    with pytest.raises(gnitz.GnitzIntegrityError, match=dup + r"Key \(pk\)=\(1\) already exists"):
+        q("COMMIT")
+    assert bag(scanned(client, "t")) == {(1, 12): 1, (2, 20): 1, (3, 30): 1, (5, 50): 1}
 
 
 def test_a_transactions_foreign_key_is_checked_at_commit(client):
