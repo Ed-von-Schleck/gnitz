@@ -3,7 +3,7 @@
 //! and committed rows, and reads past one reply frame.
 
 use super::*;
-use gnitz_wire::WireStatus::Error;
+use gnitz_wire::WireStatus::{Error, IntegrityViolation};
 
 /// A write the planner refuses reaches the caller as its rejection and writes
 /// nothing, at each verb; the planner's own tests hold the rules.
@@ -29,32 +29,28 @@ fn a_refused_write_writes_nothing() {
     assert_eq!(db.scan("sr", &["id", "v"]), [[1, 7, 1]]);
 }
 
-/// Transaction control is a client-side state machine: a COMMIT or ROLLBACK
-/// with nothing open and a nested BEGIN are refused, and each isolation,
-/// chaining or savepoint clause names itself; none of these opens, ends or
-/// aborts a transaction. EXPLAIN issues strictly less than a SELECT, so it runs
-/// inside one.
+/// Transaction control is a client-side state machine: each isolation or
+/// chaining clause is refused naming itself, and opens, ends or aborts no
+/// transaction. EXPLAIN issues strictly less than a SELECT, so it runs inside
+/// one.
 #[test]
 fn transaction_control_refuses_what_it_cannot_honour() {
-    const CLAUSES: [(&str, &str); 6] = [
+    const CLAUSES: [(&str, &str); 5] = [
         ("BEGIN READ ONLY", "transaction modes"),
         ("START TRANSACTION ISOLATION LEVEL SERIALIZABLE", "transaction modes"),
         ("BEGIN DEFERRED", "BEGIN modifier"),
         ("COMMIT AND CHAIN", "AND CHAIN"),
         ("ROLLBACK AND CHAIN", "AND CHAIN"),
-        ("ROLLBACK TO SAVEPOINT sp", "TO SAVEPOINT"),
     ];
     let mut db = Db::boot(1);
     db.exec("CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT)");
-    db.refuses("COMMIT", Error, "no transaction open");
-    db.refuses("ROLLBACK", Error, "no transaction open");
     for (sql, needle) in CLAUSES {
         db.refuses(sql, Error, needle);
         assert!(!db.client.txn_active(), "`{sql}` opened a transaction");
     }
 
     db.exec("BEGIN; INSERT INTO t VALUES (1, 10)");
-    for (sql, needle) in CLAUSES.into_iter().chain([("BEGIN", "already open")]) {
+    for (sql, needle) in CLAUSES {
         db.refuses(sql, Error, needle);
         assert!(
             db.client.txn_active() && !db.client.txn_aborted(),
@@ -66,6 +62,45 @@ fn transaction_control_refuses_what_it_cannot_honour() {
     assert!(!plan.is_empty() && db.client.txn_active());
     db.exec("COMMIT");
     assert_eq!(db.scan("t", &["id", "v"]), [[1, 10, 1]]);
+}
+
+/// As in PostgreSQL, a COMMIT or ROLLBACK with no transaction open, and a BEGIN
+/// inside one, succeed and change nothing: the open transaction keeps its
+/// writes. A BEGIN in an aborted transaction is refused as every statement but
+/// COMMIT and ROLLBACK is.
+#[test]
+fn transaction_control_out_of_turn_does_nothing() {
+    let mut db = Db::boot(1);
+    db.exec("CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT)");
+    for sql in ["COMMIT", "END", "ROLLBACK", "ABORT"] {
+        let done = db.exec(sql);
+        assert!(
+            matches!(
+                done,
+                SqlResult::TransactionCommitted { lsn: 0 } | SqlResult::TransactionRolledBack
+            ),
+            "`{sql}`: {done:?}"
+        );
+        assert!(!db.client.txn_active(), "`{sql}` opened a transaction");
+    }
+
+    db.exec("BEGIN; INSERT INTO t VALUES (1, 10)");
+    for sql in ["BEGIN", "START TRANSACTION"] {
+        assert!(matches!(db.exec(sql), SqlResult::TransactionStarted), "`{sql}`");
+    }
+    db.exec("INSERT INTO t VALUES (2, 20)");
+    assert!(db.client.txn_active() && !db.client.txn_aborted());
+    assert!(db.peer().scan("t", &["id", "v"]).is_empty(), "a nested BEGIN committed");
+    assert!(matches!(db.exec("COMMIT"), SqlResult::TransactionCommitted { lsn } if lsn > 0));
+    assert_eq!(db.scan("t", &["id", "v"]), [[1, 10, 1], [2, 20, 1]]);
+
+    db.exec("BEGIN; INSERT INTO t VALUES (3, 30)");
+    db.try_exec("INSERT INTO nope VALUES (1, 1)")
+        .expect_err("`nope` does not exist");
+    db.refuses("BEGIN", Error, "current transaction is aborted");
+    assert!(db.client.txn_aborted());
+    assert!(matches!(db.exec("ROLLBACK"), SqlResult::TransactionRolledBack));
+    assert_eq!(db.scan("t", &["id", "v"]), [[1, 10, 1], [2, 20, 1]]);
 }
 
 /// As in PostgreSQL, any other statement that fails inside a transaction aborts
@@ -111,6 +146,83 @@ fn a_failed_statement_aborts_the_transaction() {
     assert_eq!(db.scan("t", &["id", "v"]), [[1, 10, 1]]);
 }
 
+/// Savepoints, as PostgreSQL has them: ROLLBACK TO discards the writes after
+/// the savepoint and keeps it, RELEASE keeps them, and a name may repeat, the
+/// newest answering. Outside a transaction each is refused, and inside one an
+/// unknown name aborts it.
+#[test]
+fn savepoints_roll_back_part_of_a_transaction() {
+    let mut db = Db::boot(1);
+    db.exec("CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT)");
+    for (sql, what) in [
+        ("SAVEPOINT a", "SAVEPOINT"),
+        ("RELEASE SAVEPOINT a", "RELEASE SAVEPOINT"),
+        ("ROLLBACK TO SAVEPOINT a", "ROLLBACK TO SAVEPOINT"),
+    ] {
+        db.refuses(sql, Error, &format!("{what} can only be used in transaction blocks"));
+    }
+
+    db.exec(
+        "BEGIN; INSERT INTO t VALUES (1, 10); SAVEPOINT a; INSERT INTO t VALUES (2, 20);
+         SAVEPOINT A; UPDATE t SET v = v + 1; INSERT INTO t VALUES (3, 30)",
+    );
+    // The newest `a`: the UPDATE and the third row are gone, the second row stays.
+    assert!(matches!(
+        db.exec("ROLLBACK TO a"),
+        SqlResult::Savepoint { tag: "ROLLBACK" }
+    ));
+    // An UPDATE reads none of the rows the rollback discarded.
+    assert!(matches!(
+        db.exec("UPDATE t SET v = v + 100"),
+        SqlResult::RowsAffected { count: 2, .. }
+    ));
+    db.exec("ROLLBACK TO SAVEPOINT a; RELEASE a; INSERT INTO t VALUES (4, 40)");
+    db.exec(r#"SAVEPOINT "Q"; INSERT INTO t VALUES (5, 50); RELEASE "Q""#);
+    db.refuses("RELEASE SAVEPOINT q", Error, r#"savepoint "q" does not exist"#);
+    assert!(db.client.txn_aborted(), "an unknown savepoint aborts the transaction");
+    db.refuses("SAVEPOINT b", Error, "current transaction is aborted");
+    db.refuses("RELEASE a", Error, "current transaction is aborted");
+    db.refuses("ROLLBACK TO b", Error, r#"savepoint "b" does not exist"#);
+    // The first `a` survives, and returning to it ends the abort.
+    db.exec("ROLLBACK TO a; INSERT INTO t VALUES (6, 60); COMMIT");
+    assert_eq!(db.scan("t", &["id", "v"]), [[1, 10, 1], [6, 60, 1]]);
+}
+
+/// Inside a transaction, a write that breaks a key, UNIQUE or foreign key is
+/// buffered, savepoint or not, and COMMIT refuses it, writing nothing: the
+/// constraints behave as PostgreSQL's DEFERRABLE INITIALLY DEFERRED ones. A
+/// ROLLBACK TO a savepoint before such a write discards it, so the COMMIT
+/// lands the rest.
+#[test]
+fn a_transactions_constraints_are_checked_at_commit() {
+    let mut db = Db::boot(4);
+    db.exec(
+        "CREATE TABLE parent (id BIGINT PRIMARY KEY);
+         CREATE TABLE child (id BIGINT PRIMARY KEY, p BIGINT REFERENCES parent(id));
+         CREATE TABLE u (id BIGINT PRIMARY KEY, k BIGINT UNIQUE);
+         INSERT INTO parent VALUES (1); INSERT INTO u VALUES (1, 10)",
+    );
+    for broken in [
+        "INSERT INTO parent VALUES (1)",
+        "INSERT INTO child VALUES (1, 99)",
+        "INSERT INTO u VALUES (2, 10)",
+        "UPDATE u SET k = 10 WHERE id = 1; INSERT INTO u VALUES (3, 10)",
+        "DELETE FROM parent WHERE id = 1; INSERT INTO child VALUES (2, 1)",
+    ] {
+        db.exec("BEGIN; INSERT INTO parent VALUES (2); SAVEPOINT s");
+        db.exec(broken);
+        assert!(!db.client.txn_aborted(), "`{broken}` was refused at its statement");
+        db.exec("ROLLBACK TO s; RELEASE s; INSERT INTO parent VALUES (3); COMMIT");
+        assert_eq!(db.scan("parent", &["id"]), [[1, 1], [2, 1], [3, 1]], "{broken}");
+        db.exec("DELETE FROM parent WHERE id > 1");
+
+        db.exec(&format!("BEGIN; INSERT INTO parent VALUES (2); SAVEPOINT s; {broken}"));
+        db.refuses("COMMIT", IntegrityViolation, "");
+        assert!(!db.client.txn_active());
+        assert_eq!(db.scan("parent", &["id"]), [[1, 1]], "{broken}");
+    }
+}
+
 /// Outside a transaction, a script of writes is one implicit transaction: a
 /// failure anywhere in it writes none of it. A script of anything else runs
 /// one statement at a time, as does one writing a stream.
@@ -153,6 +265,39 @@ fn a_script_of_writes_is_one_transaction() {
     assert_eq!(db.scan("sv", &["id", "v"]), [[1, 1, 1]]);
 }
 
+/// Outside a transaction, a COMMIT or ROLLBACK closes the implicit transaction
+/// of the writes before it, as in PostgreSQL: a ROLLBACK discards them, and the
+/// writes after it are a script of their own. A closing clause the COMMIT
+/// refuses writes none of the block.
+#[test]
+fn a_commit_or_rollback_closes_a_script_of_writes() {
+    let mut db = Db::boot(1);
+    db.exec("CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT)");
+    let results = db.try_exec("INSERT INTO t VALUES (1, 10); COMMIT").unwrap();
+    assert!(matches!(
+        &results[..],
+        [SqlResult::RowsAffected { count: 1, .. }, SqlResult::TransactionCommitted { lsn }] if *lsn > 0
+    ));
+    for sql in [
+        "INSERT INTO t VALUES (2, 20); ROLLBACK",
+        "INSERT INTO t VALUES (2, 20); UPDATE t SET v = 0; END",
+        "INSERT INTO t VALUES (4, 40); ABORT; INSERT INTO t VALUES (3, 30); UPDATE t SET v = v + 1 WHERE id = 3",
+    ] {
+        db.exec(sql);
+    }
+    assert!(!db.client.txn_active());
+    assert_eq!(db.scan("t", &["id", "v"]), [[1, 0, 1], [2, 0, 1], [3, 31, 1]]);
+
+    for sql in [
+        "INSERT INTO t VALUES (4, 40); INSERT INTO t VALUES (1, 1); COMMIT",
+        "DELETE FROM t; COMMIT AND CHAIN",
+    ] {
+        db.try_exec(sql).expect_err(sql);
+        assert!(!db.client.txn_active(), "`{sql}` left a transaction open");
+    }
+    assert_eq!(db.scan("t", &["id", "v"]), [[1, 0, 1], [2, 0, 1], [3, 31, 1]]);
+}
+
 /// An implicit transaction its COMMIT finds conflicting is run again whole, as
 /// one autocommit write is: here every write was buffered under a descriptor
 /// another client's `ADD COLUMN` made stale.
@@ -165,6 +310,11 @@ fn a_conflicting_script_of_writes_is_run_again() {
     a.exec("INSERT INTO t (id, v) VALUES (2, 20); UPDATE t SET v = v + 1 WHERE id = 1");
     assert!(!a.client.txn_active());
     assert_eq!(a.scan("t", &["id", "v"]), [[1, 11, 1], [2, 20, 1]]);
+    // A closing COMMIT is the implicit transaction's, and is run again with it.
+    b.exec("ALTER TABLE t ADD COLUMN d BIGINT");
+    a.exec("INSERT INTO t (id, v) VALUES (3, 30); COMMIT");
+    assert!(!a.client.txn_active());
+    assert_eq!(a.scan("t", &["id", "v"]), [[1, 11, 1], [2, 20, 1], [3, 30, 1]]);
 }
 
 /// Another client's `ADD COLUMN` inside a transaction fails its COMMIT cleanly,

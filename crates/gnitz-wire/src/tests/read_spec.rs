@@ -23,8 +23,8 @@ fn keys(stride: usize) -> PkKeys {
     PkKeys::from_sorted(stride, ks.concat())
 }
 
-/// Bound, map and sink kind are independent axes of the encoding, so every
-/// combination round-trips, the fold kind over every `AggFunc`.
+/// Bound, exclusion, map and sink kind are independent axes of the encoding, so
+/// every combination round-trips, the fold kind over every `AggFunc`.
 #[test]
 fn roundtrips_every_bound_against_every_sink() {
     let bounds = [
@@ -77,13 +77,16 @@ fn roundtrips_every_bound_against_every_sink() {
             for kind in &kinds {
                 // Rotate the predicate so both the empty and the non-empty section
                 // length are exercised against every bound.
-                let spec = ReadSpec {
-                    bound: bound.clone(),
-                    predicate: if i % 2 == 0 { vec![1, 2, 3, 4] } else { vec![] },
-                    sink: ReadSink { map: map.clone(), kind: kind.clone() },
-                };
-                let bytes = spec.encode();
-                assert_eq!(ReadSpec::decode(&bytes), Ok(spec.clone()), "{spec:?}");
+                for exclude in [None, Some(keys(8)), Some(keys(crate::MAX_PK_BYTES))] {
+                    let spec = ReadSpec {
+                        bound: bound.clone(),
+                        exclude,
+                        predicate: if i % 2 == 0 { vec![1, 2, 3, 4] } else { vec![] },
+                        sink: ReadSink { map: map.clone(), kind: kind.clone() },
+                    };
+                    let bytes = spec.encode();
+                    assert_eq!(ReadSpec::decode(&bytes), Ok(spec.clone()), "{spec:?}");
+                }
             }
         }
     }
@@ -95,6 +98,7 @@ fn roundtrips_every_bound_against_every_sink() {
 fn the_encoded_bytes_are_pinned() {
     let rows = ReadSpec {
         bound: ReadBound::None,
+        exclude: None,
         predicate: vec![1, 2],
         sink: ReadSink {
             map: None,
@@ -106,6 +110,7 @@ fn the_encoded_bytes_are_pinned() {
     #[rustfmt::skip]
     let want = [
         0,                      // bound: none
+        0,                      // no exclusion
         2, 0, 0, 0, 1, 2,       // predicate
         0,                      // no map
         0,                      // sink: rows
@@ -117,6 +122,7 @@ fn the_encoded_bytes_are_pinned() {
 
     let fold = ReadSpec {
         bound: ReadBound::PkSet(PkKeys::from_sorted(1, vec![4, 9])),
+        exclude: Some(PkKeys::from_sorted(1, vec![7])),
         predicate: vec![],
         sink: ReadSink {
             map: Some(ComputeMap {
@@ -132,6 +138,7 @@ fn the_encoded_bytes_are_pinned() {
     #[rustfmt::skip]
     let want = [
         2, 1, 2, 0, 0, 0, 4, 9, // bound: PK set, stride, count, keys
+        1, 1, 1, 0, 0, 0, 7,    // an exclusion: stride, count, keys
         0, 0, 0, 0,             // predicate
         1,                      // a map
         1, 0, 9, 1,             // one output slot: I64, nullable
@@ -185,8 +192,8 @@ fn pk_set_blob(stride: u8, count: u32, keys: &[u8]) -> Vec<u8> {
 /// on the wrong one.
 #[test]
 fn each_decode_guard_rejects_its_own_forgery() {
-    // Layout of the empty Rows spec: bound tag 0 | predicate len 1..5 | map
-    // presence 5 | sink tag 6 | cut k 7..15.
+    // Layout of the empty Rows spec: bound tag 0 | exclusion presence 1 |
+    // predicate len 2..6 | map presence 6 | sink tag 7 | cut k 8..16.
     let poke = |off: usize, val: u8| {
         let mut bytes = empty_spec().encode();
         bytes[off] = val;
@@ -213,6 +220,17 @@ fn each_decode_guard_rejects_its_own_forgery() {
     order_without_cut.extend([1, 0, 3, 0, 0]);
     let mut trailing = empty_spec().encode();
     trailing.push(0);
+    // An exclusion of `count` keys of stride 1, spliced in after the bound.
+    let exclusion = |count: u32, keys: &[u8]| {
+        let mut bytes = empty_spec().encode();
+        let mut list = vec![1, 1];
+        list.extend_from_slice(&count.to_le_bytes());
+        list.extend_from_slice(keys);
+        bytes.splice(1..2, list);
+        bytes
+    };
+    let empty_exclusion = exclusion(0, &[]);
+    let unsorted_exclusion = exclusion(2, &[5, 3]);
 
     let cases: &[(&str, Vec<u8>, &str)] = &[
         (
@@ -222,10 +240,13 @@ fn each_decode_guard_rejects_its_own_forgery() {
         ),
         (
             "sink tag",
-            poke(6, crate::outside(SinkTag::from_wire)),
+            poke(7, crate::outside(SinkTag::from_wire)),
             "unknown SinkTag",
         ),
-        ("map presence", poke(5, 2), "boolean byte 2"),
+        ("map presence", poke(6, 2), "boolean byte 2"),
+        ("exclusion presence", poke(1, 2), "boolean byte 2"),
+        ("empty exclusion", empty_exclusion, "lists no key"),
+        ("unsorted exclusion", unsorted_exclusion, "strictly ascending"),
         ("zero stride", pk_set_blob(0, 0, &[]), "PkSet stride"),
         (
             "over-wide stride",
@@ -252,6 +273,7 @@ fn each_decode_guard_rejects_its_own_forgery() {
     // A spec cut anywhere is refused, and the format labels the error once.
     let rich = ReadSpec {
         bound: ReadBound::PkSet(keys(8)),
+        exclude: Some(keys(8)),
         predicate: vec![1, 2, 3],
         sink: ReadSink {
             map: Some(ComputeMap {
@@ -275,6 +297,7 @@ fn peek_bound_reads_only_the_routing_bounds() {
     let with = |bound: ReadBound| {
         ReadSpec {
             bound,
+            exclude: None,
             predicate: vec![1, 2],
             sink: ReadSink::all_rows(),
         }
@@ -313,6 +336,7 @@ fn a_pk_set_split_by_owner_decodes_to_the_same_spec_per_worker() {
         let set = keys(stride);
         let spec = ReadSpec {
             bound: ReadBound::PkSet(set.clone()),
+            exclude: Some(PkKeys::from_sorted(stride, vec![1; stride])),
             predicate: vec![1, 2, 3],
             sink: ReadSink {
                 map: Some(ComputeMap {

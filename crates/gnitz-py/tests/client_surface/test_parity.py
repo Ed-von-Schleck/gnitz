@@ -83,8 +83,8 @@ async def test_calls_run_in_the_order_they_were_made(aconn):
 
 async def test_a_transaction_on_the_loop(aconn, client):
     """`async with` commits what its block buffered as one transaction, and an
-    exception discards it; the blocking spelling is refused rather than left to
-    return a future nothing awaits."""
+    exception discards it; one nested in it is a savepoint. The blocking
+    spelling is refused rather than left to return a future nothing awaits."""
     tid = await aconn.create_table("t", KV)
     await aconn.push(tid, kv((1, 10)))
 
@@ -102,6 +102,17 @@ async def test_a_transaction_on_the_loop(aconn, client):
             raise RuntimeError("boom")
     assert bag(await aconn.scan(tid, KV)) == {(2, 20): 1}
 
+    # A block inside another is a savepoint of its transaction.
+    async with aconn.transaction():
+        await aconn.push(tid, kv((4, 40)))
+        with pytest.raises(RuntimeError, match="inner"):
+            async with aconn.transaction():
+                await aconn.push(tid, kv((5, 50)))
+                raise RuntimeError("inner")
+        async with aconn.transaction():
+            await aconn.push(tid, kv((6, 60)))
+    assert bag(await aconn.scan(tid, KV)) == {(2, 20): 1, (4, 40): 1, (6, 60): 1}
+
     with pytest.raises(TypeError, match="event loop"):
         with aconn.transaction():
             pass
@@ -112,16 +123,22 @@ async def test_a_transaction_on_the_loop(aconn, client):
 
 def test_the_block_opens_the_clients_own_transaction(client):
     """`transaction()` opens nothing until its block is entered, and the block's
-    transaction is the one SQL's BEGIN, COMMIT and ROLLBACK act on."""
+    transaction is the one SQL's BEGIN, COMMIT and ROLLBACK act on: a BEGIN
+    inside it changes nothing, as in PostgreSQL. The block's own exit stays
+    strict: after SQL ended its transaction, a clean exit has none to commit and
+    raises."""
     tid = client.create_table("a", KV)
 
     client.transaction()
-    with pytest.raises(gnitz.GnitzRefusedError, match="no transaction open"):
-        client.execute_sql("ROLLBACK")
+    assert [r["type"] for r in client.execute_sql("ROLLBACK")] == ["TransactionRolledBack"]
+    assert client.push(tid, kv((9, 9))) > 0, "written at once: no transaction is open"
+    client.delete(tid, KV, [9])
 
     with client.transaction() as txn:
         assert txn is client
         txn.push(tid, kv((1, 1)))
+        assert [r["type"] for r in client.execute_sql("BEGIN")] == ["TransactionStarted"]
+        assert bag(scanned(client, "a")) == {}
     assert bag(scanned(client, "a")) == {(1, 1): 1}
 
     with pytest.raises(RuntimeError, match="boom"):

@@ -109,8 +109,9 @@ pub(crate) enum Request<'a> {
     /// An atomic DDL transaction: system-family batches under one durable SAL
     /// zone.
     DdlTxn(&'a [(SysFamily, &'a ZSetBatch)]),
-    /// An atomic user-table push transaction: the server refuses it if some
-    /// family's relation was written after that family's `basis`.
+    /// An atomic user-table push transaction: the server refuses it if a key
+    /// of some family was written after that family's `basis` read — any row of
+    /// its relation, for a read of the whole table.
     PushTxn(&'a [PushFamily]),
     /// PUSH. Its blob is always the batch's schema's record. Held, not
     /// copied, by a write spanning several frames until its last is encoded.
@@ -473,7 +474,7 @@ impl Session {
                 return sent;
             }
             Request::Push { target, batch, mode } => {
-                let family = PushFamily { target, batch, mode, basis: 0 };
+                let family = PushFamily { target, batch, mode, basis: None };
                 self.enqueue(Slot::Ack { tid: target.tid, to }, |t| {
                     t.write(ClientVerb::Push, smallvec::smallvec![family])
                 });

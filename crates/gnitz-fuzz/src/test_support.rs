@@ -68,6 +68,7 @@ pub(crate) fn cut(order: &[u32]) -> ReadSpec {
     };
     ReadSpec {
         bound: ReadBound::None,
+        exclude: None,
         predicate: predicate(),
         sink: ReadSink {
             map: None,

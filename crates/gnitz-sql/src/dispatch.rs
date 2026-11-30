@@ -11,7 +11,7 @@ use crate::source::StatementText;
 use crate::{ddl, dml};
 use gnitz_core::{GnitzClient, RelDescriptor, RelName};
 use gnitz_wire::WireStatus;
-use sqlparser::ast::{Query, Statement};
+use sqlparser::ast::{Ident, Query, Statement};
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
@@ -133,7 +133,7 @@ const RUN_MAX_ATTEMPTS: usize = 4;
 /// - a `run` refused `StaleCatalog` wrote nothing, and the statement is planned
 ///   and run again, every later plan asking the server;
 /// - a `run` refused `TxnConflict` — an autocommit read-modify-write whose
-///   table was written after its read — wrote nothing, and the statement is
+///   keys were written again after its read — wrote nothing, and the statement is
 ///   planned from the same descriptors and run again, reading afresh;
 /// - a plan that fails, or one `checked` denies sends such a request, stands
 ///   only when no kept descriptor went into it; otherwise the statement is
@@ -187,34 +187,59 @@ async fn execute_select(
     .await
 }
 
+/// How [`in_session`] runs a statement while the open transaction is aborted,
+/// and whether its failure aborts it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Turn {
+    /// Refused while aborted; its failure aborts.
+    Statement,
+    /// BEGIN, COMMIT and ROLLBACK: run while aborted, BEGIN refusing one
+    /// itself; their failure leaves the transaction as it was.
+    Control,
+    /// ROLLBACK TO SAVEPOINT: run while aborted, which it ends; its failure
+    /// aborts.
+    RollbackTo,
+}
+
+impl Turn {
+    fn of(stmt: &Statement) -> Turn {
+        match stmt {
+            Statement::Rollback { savepoint: Some(_), .. } => Turn::RollbackTo,
+            Statement::StartTransaction { .. } | Statement::Commit { .. } | Statement::Rollback { .. } => Turn::Control,
+            _ => Turn::Statement,
+        }
+    }
+}
+
 /// Run `run`, one statement, in the client's session, as PostgreSQL does: while
 /// the open transaction is aborted it is refused, and its failure aborts the
-/// transaction. BEGIN, COMMIT and ROLLBACK are `txn_control`: an aborted
-/// transaction runs them, BEGIN refused by `txn_begin` itself, and their
-/// failure leaves the transaction as it was.
+/// transaction, but as `turn` says otherwise.
 async fn in_session<T>(
     client: &mut GnitzClient,
-    txn_control: bool,
+    turn: Turn,
     run: impl AsyncFnOnce(&mut GnitzClient) -> Result<T, GnitzSqlError>,
 ) -> Result<T, GnitzSqlError> {
-    if !txn_control {
+    if turn == Turn::Statement {
         client.txn_refuse_aborted()?;
     }
     let ran = run(client).await;
-    if ran.is_err() && !txn_control {
+    if ran.is_err() && turn != Turn::Control {
         client.txn_abort();
     }
     ran
 }
 
-/// Run `script` as PostgreSQL runs a query of several statements. Outside a
-/// transaction, a script of two or more writes a transaction can hold — an
-/// INSERT, UPDATE, DELETE or TRUNCATE, an INSERT into no stream — is one
-/// implicit transaction: all of it lands or none, and a conflict, at a
-/// statement or at its COMMIT, runs it again whole, as [`planned_kept`] runs a
-/// single autocommit write again. Any other script runs statement by
-/// statement, the first failure ending it; a transaction begun in it stays
-/// open, aborted by that failure.
+/// Run `script` as PostgreSQL runs a query of several statements. A COMMIT or
+/// ROLLBACK closes a block of the statements since the previous one; the
+/// statements after the last one are a block too. Outside a transaction, a
+/// block of writes a transaction can hold — an INSERT, UPDATE, DELETE or
+/// TRUNCATE, an INSERT into no stream — two or more of them or closed by a
+/// COMMIT or ROLLBACK, is one implicit transaction: a closing ROLLBACK discards
+/// it, and otherwise all of it lands or none; a conflict, at a statement or at
+/// its COMMIT, runs it again whole, as [`planned_kept`] runs a single
+/// autocommit write again. Any other block runs statement by statement. The
+/// first failure ends the script; a transaction begun in it stays open,
+/// aborted by that failure.
 pub(crate) async fn execute_script(
     client: &mut GnitzClient,
     schema_name: &str,
@@ -223,21 +248,49 @@ pub(crate) async fn execute_script(
     let stmts = match script {
         Script::Select(select) => {
             let run = async |c: &mut GnitzClient| execute_select(c, schema_name, |cat| select.plan(cat)).await;
-            return Ok(vec![in_session(client, false, run).await?]);
+            return Ok(vec![in_session(client, Turn::Statement, run).await?]);
         }
         Script::Statements(stmts) => stmts,
     };
-    if !implicit_transaction(client, schema_name, &stmts).await {
-        return each_statement(client, schema_name, &stmts).await;
+    let mut results = Vec::with_capacity(stmts.len());
+    for block in stmts.split_inclusive(|(stmt, _)| ends_transaction(stmt)) {
+        let ran = match implicit_transaction(client, schema_name, block).await {
+            true => in_implicit_transaction(client, schema_name, block).await?,
+            false => each_statement(client, schema_name, block).await?,
+        };
+        results.extend(ran);
     }
+    Ok(results)
+}
+
+/// A COMMIT or a ROLLBACK of the whole transaction, in any spelling.
+fn ends_transaction(stmt: &Statement) -> bool {
+    matches!(
+        stmt,
+        Statement::Commit { .. } | Statement::Rollback { savepoint: None, .. }
+    )
+}
+
+/// Run `block` as one implicit transaction, its closing COMMIT or ROLLBACK, if
+/// any, ending it.
+async fn in_implicit_transaction(
+    client: &mut GnitzClient,
+    schema_name: &str,
+    block: &[(Statement, StatementText<'_>)],
+) -> Result<Vec<SqlResult>, GnitzSqlError> {
     let mut attempt = 0;
     loop {
         attempt += 1;
         client.txn_begin()?;
-        let ran = match each_statement(client, schema_name, &stmts).await {
+        let ran = match each_statement(client, schema_name, block).await {
+            // The block's closing COMMIT or ROLLBACK has ended the transaction.
+            Ok(results) if !client.txn_active() => Ok(results),
             Ok(results) => client.txn_commit().await.map(|_| results).map_err(GnitzSqlError::from),
             Err(e) => {
-                client.txn_rollback()?;
+                // A failed COMMIT has closed the transaction already.
+                if client.txn_active() {
+                    client.txn_rollback()?;
+                }
                 Err(e)
             }
         };
@@ -256,30 +309,47 @@ async fn each_statement(
 ) -> Result<Vec<SqlResult>, GnitzSqlError> {
     let mut results = Vec::with_capacity(stmts.len());
     for (stmt, text) in stmts {
-        let txn_control = matches!(
-            stmt,
-            Statement::StartTransaction { .. } | Statement::Commit { .. } | Statement::Rollback { .. }
-        );
         let run = async |c: &mut GnitzClient| execute_statement(c, schema_name, stmt, *text).await;
-        results.push(in_session(client, txn_control, run).await?);
+        results.push(in_session(client, Turn::of(stmt), run).await?);
     }
     Ok(results)
 }
 
-/// Whether [`execute_script`] runs `stmts` as one implicit transaction.
+/// Refuses `what` outside a transaction, in PostgreSQL's words.
+fn in_transaction_block(client: &GnitzClient, what: &str) -> Result<(), GnitzSqlError> {
+    match client.txn_active() {
+        true => Ok(()),
+        false => Err(GnitzSqlError::rejected(format!(
+            "{what} can only be used in transaction blocks"
+        ))),
+    }
+}
+
+/// A savepoint's name as PostgreSQL keeps it: an unquoted one folded to
+/// lowercase, a quoted one as written.
+fn savepoint_name(name: &Ident) -> String {
+    match name.quote_style {
+        None => name.value.to_ascii_lowercase(),
+        Some(_) => name.value.clone(),
+    }
+}
+
+/// Whether [`execute_script`] runs `block` as one implicit transaction.
 async fn implicit_transaction(
     client: &mut GnitzClient,
     schema_name: &str,
-    stmts: &[(Statement, StatementText<'_>)],
+    block: &[(Statement, StatementText<'_>)],
 ) -> bool {
-    if stmts.len() < 2 || client.txn_active() {
+    if block.len() < 2 || client.txn_active() {
         return false;
     }
     let mut inserts = Vec::new();
-    for (stmt, _) in stmts {
+    for (stmt, _) in block {
         match stmt {
             Statement::Insert(insert) => inserts.push(insert),
+            // Only a block's last statement ends a transaction.
             Statement::Update(_) | Statement::Delete(_) | Statement::Truncate(_) => {}
+            s if ends_transaction(s) => {}
             _ => return false,
         }
     }
@@ -288,7 +358,7 @@ async fn implicit_transaction(
     }
     // A name no relation holds names no stream: its statement is refused in
     // the transaction, which then writes nothing. A plan that fails to resolve
-    // a name leaves the script to run statement by statement.
+    // a name leaves the block to run statement by statement.
     let streams = planned(client, schema_name, Descriptors::KEPT, |cat| {
         Ok(inserts.iter().any(|insert| dml::inserts_into_stream(insert, cat)))
     });
@@ -317,9 +387,10 @@ async fn execute_statement(
         }
         Statement::Query(query) => execute_select(client, schema_name, |cat| dml::plan_read(query, cat)).await,
         // Transaction control is a pure client-state-machine transition, so the
-        // arm is the whole consumer: `transaction already open` and `no
-        // transaction open` come from the `client.txn_*` calls below.
-        // `transaction`, `begin` and `has_end_keyword` are inert phrasing.
+        // arm is the whole consumer. As in PostgreSQL, a BEGIN inside a
+        // transaction and a COMMIT or ROLLBACK outside one succeed doing
+        // nothing. `transaction`, `begin` and `has_end_keyword` are inert
+        // phrasing.
         Statement::StartTransaction {
             modes,
             begin: _,
@@ -339,7 +410,11 @@ async fn execute_statement(
             reject_if(modifier.is_some(), CTX, "a BEGIN modifier (DEFERRED / TRY / CATCH)")?;
             reject_if(!statements.is_empty(), CTX, "a BEGIN ... END block")?;
             reject_if(exception.is_some(), CTX, "an EXCEPTION clause")?;
-            client.txn_begin()?;
+            match client.txn_active() {
+                // An aborted transaction refuses its BEGIN.
+                true => client.txn_refuse_aborted()?,
+                false => client.txn_begin()?,
+            }
             Ok(SqlResult::TransactionStarted)
         }
         // `end` is inert (`END` is a `COMMIT` spelling).
@@ -348,6 +423,9 @@ async fn execute_statement(
             // AND CHAIN would open an immediate successor transaction.
             reject_if(*chain, CTX, "AND CHAIN")?;
             reject_if(modifier.is_some(), CTX, "a COMMIT modifier (TRY / CATCH)")?;
+            if !client.txn_active() {
+                return Ok(SqlResult::TransactionCommitted { lsn: 0 });
+            }
             // An aborted transaction is rolled back, as PostgreSQL's COMMIT
             // of one reports; `txn_commit` refuses one instead.
             if client.txn_aborted() {
@@ -361,9 +439,25 @@ async fn execute_statement(
         Statement::Rollback { chain, savepoint } => {
             const CTX: &str = "ROLLBACK";
             reject_if(*chain, CTX, "AND CHAIN")?;
-            reject_if(savepoint.is_some(), CTX, "TO SAVEPOINT")?;
-            client.txn_rollback()?;
+            if let Some(name) = savepoint {
+                in_transaction_block(client, "ROLLBACK TO SAVEPOINT")?;
+                client.txn_rollback_to(client.txn_savepoint_named(&savepoint_name(name))?)?;
+                return Ok(SqlResult::Savepoint { tag: "ROLLBACK" });
+            }
+            if client.txn_active() {
+                client.txn_rollback()?;
+            }
             Ok(SqlResult::TransactionRolledBack)
+        }
+        Statement::Savepoint { name } => {
+            in_transaction_block(client, "SAVEPOINT")?;
+            client.txn_savepoint(Some(&savepoint_name(name)))?;
+            Ok(SqlResult::Savepoint { tag: "SAVEPOINT" })
+        }
+        Statement::ReleaseSavepoint { name } => {
+            in_transaction_block(client, "RELEASE SAVEPOINT")?;
+            client.txn_release(client.txn_savepoint_named(&savepoint_name(name))?)?;
+            Ok(SqlResult::Savepoint { tag: "RELEASE" })
         }
         // A write's rows are checked wherever they land: sent, by its own
         // request; buffered in a transaction, by the COMMIT that ships it.

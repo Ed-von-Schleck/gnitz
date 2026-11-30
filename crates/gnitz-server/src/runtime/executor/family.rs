@@ -5,6 +5,7 @@ use std::rc::Rc;
 use crate::runtime::reactor::RecvBuf;
 use gnitz_store::relation::PkRule;
 use gnitz_wire::WireConflictMode;
+use gnitz_wire::multi_frame::ReadBasis;
 use gnitz_zset::repr::{Batch, CertifiedBlock, MemBatch};
 use gnitz_zset::schema::SchemaDescriptor;
 
@@ -20,6 +21,9 @@ pub(super) struct TxnFamily {
     /// [`PkRule::Enforce`] until the write's validation proves the family
     /// fresh: see [`Checks::validate_txn`](super::validate::Checks::validate_txn).
     pub(super) pk_rule: PkRule,
+    /// The read a `PUSH_TXN` family was built from, which its OCC check
+    /// reads; `None` for a blind one, which nothing checks.
+    pub(super) read: Option<ReadBasis>,
 }
 
 impl TxnFamily {
@@ -30,6 +34,7 @@ impl TxnFamily {
             mode,
             rows,
             pk_rule: PkRule::Enforce,
+            read: None,
         }
     }
 }

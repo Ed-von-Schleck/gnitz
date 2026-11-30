@@ -188,6 +188,7 @@ fn a_fold_counts_the_survivors_of_every_chunk() {
     for map in [None, map_of(LogicalProgram::copy_cols(&[1]), &schema)] {
         let spec = ReadSpec {
             bound: ReadBound::None,
+            exclude: None,
             predicate: between(1, 0, 2),
             sink: ReadSink { map, kind: SinkKind::Fold(agg.clone()) },
         };
@@ -296,6 +297,62 @@ fn keyed_reads_return_each_named_keys_whole_group() {
             let got = run(&r, spec).unwrap();
             assert_eq!(batch_rows(&got), want, "{bound:?}");
         }
+    }
+}
+
+/// An exclusion drops each listed key's whole group before the predicate and the
+/// sink, under every bound, chunked or not, through a cut and a fold; a key
+/// list at another stride is refused.
+#[test]
+fn an_exclusion_drops_its_keys_whole_groups() {
+    let mut rows: Vec<_> = (0..10).map(|id| (id, 1, id as i64 * 10)).collect();
+    rows.extend([(7, 1, 71), (7, 1, 72), (3, 2, 31)]);
+    let excluded = [0u64, 3, 7, 42];
+    let keys = pk_keys_of_images(8, excluded.iter().map(|&id| id as u128));
+    for chunk_rows in [2, usize::MAX] {
+        let r = view(&rows, chunk_rows);
+        let reads = [
+            (ReadBound::None, (0..10).collect::<Vec<u64>>()),
+            (pk_set(&[2, 3, 5, 7]), vec![2, 3, 5, 7]),
+            (col_range(0, 2, 8), (2..=8).collect()),
+        ];
+        for (bound, ids) in reads {
+            let want: Vec<_> = (rows.iter().copied())
+                .filter(|&(id, _, val)| ids.contains(&id) && !excluded.contains(&id) && val < 80)
+                .collect();
+            let mut want_sorted = want.clone();
+            want_sorted.sort_unstable();
+            let excluding = |sink| ReadSpec {
+                bound: bound.clone(),
+                exclude: Some(keys.clone()),
+                predicate: between(1, i64::MIN, 80),
+                sink,
+            };
+            let got = run(&r, excluding(ReadSink::all_rows())).unwrap();
+            assert_eq!(batch_rows(&got), want_sorted, "{bound:?}, chunk {chunk_rows}");
+
+            // The cut's first row by id is past every excluded key.
+            let first = run(&r, excluding(rows_spec(None, cut(1, vec![])).sink)).unwrap();
+            assert_eq!(batch_rows(&first), want_sorted[..1], "{bound:?}, chunk {chunk_rows}");
+
+            let count = ReadSink {
+                map: None,
+                kind: SinkKind::Fold(GroupAggs {
+                    group_cols: vec![],
+                    aggs: vec![AggDescriptor::COUNT_STAR],
+                }),
+            };
+            let folded = run(&r, excluding(count)).unwrap();
+            let total: i64 = want.iter().map(|&(_, w, _)| w).sum();
+            assert_eq!(folded.len(), 1, "{bound:?}");
+            let counted = crate::test_support::payload0_i64(&*folded, 0);
+            assert_eq!(counted, total, "{bound:?}, chunk {chunk_rows}");
+        }
+        let narrow = ReadSpec {
+            exclude: Some(pk_keys_of_images(4, [1u128])),
+            ..ReadSpec::all_rows(ReadBound::None)
+        };
+        assert!(run(&r, narrow).is_err_and(|e| e.contains("key stride 4")));
     }
 }
 

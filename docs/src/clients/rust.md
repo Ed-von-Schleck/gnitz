@@ -62,6 +62,7 @@ in the schema it is given, and returns a `SqlResult` per statement:
 | `RowsAffected { tag, count }` | An `INSERT`, `UPDATE` or `DELETE`. |
 | `Ddl { tag }` | A `CREATE`, `DROP`, `ALTER` or `TRUNCATE`. |
 | `TransactionStarted`, `TransactionCommitted { lsn }`, `TransactionRolledBack` | `BEGIN`, `COMMIT`, `ROLLBACK`. |
+| `Savepoint { tag }` | `SAVEPOINT`, `RELEASE` or `ROLLBACK TO SAVEPOINT`. |
 
 ## Reading rows
 
@@ -308,12 +309,21 @@ let lsn = client.txn_commit().await?;
 
 Between `txn_begin` and `txn_commit` the client sends no write; the commit
 sends them all, written together or not at all. `txn_rollback` discards them.
-SQL's `BEGIN`, `COMMIT` and `ROLLBACK` open and end the same transaction. A
+SQL's `BEGIN`, `COMMIT` and `ROLLBACK` open and end the same transaction, and
+a SQL `SELECT` inside it sees its writes; `scan_spec` reads committed rows
+only. Called out of turn, `txn_begin` with a transaction open or `txn_commit`
+and `txn_rollback` with none, each is refused, where the SQL statement succeeds
+and changes nothing. A
 statement that fails inside it aborts it, as in
 [SQL](../sql/writes.md#transactions): `txn_aborted` says so, later statements
 and pushes are refused, and `txn_commit` refuses it with nothing written. A
 commit that conflicts with another client's write fails with a `TxnConflict`
 refusal and writes nothing; run the transaction again.
+
+`txn_savepoint`, `txn_rollback_to` and `txn_release` are SQL's
+[savepoints](../sql/writes.md#savepoints), on the same stack. `txn_savepoint`
+answers a `SavepointId` the other two take; a savepoint opened with a name is
+found by it with `txn_savepoint_named`, as SQL finds one.
 
 ## Mirrors
 

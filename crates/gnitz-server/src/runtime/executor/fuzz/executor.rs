@@ -233,7 +233,7 @@ impl Session {
     /// stream's rows as they come, and each table's rows across the write as
     /// one INSERT.
     fn write(&mut self, verb: ClientVerb, frames: WriteFrames) {
-        let Ok((families, _)) = admit_write(&self.cat, verb, frames) else {
+        let Ok(families) = admit_write(&self.cat, verb, frames) else {
             return;
         };
         let mut tables: Vec<(u64, Vec<MemBatch<'_>>)> = Vec::new();

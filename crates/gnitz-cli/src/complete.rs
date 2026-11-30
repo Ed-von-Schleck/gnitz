@@ -14,7 +14,7 @@ use gnitz_core::{Catalog, CatalogRelation};
 
 use crate::lex::{Lexeme, lex_prefix, vocabulary, word_at};
 use crate::meta::{self, ArgKind, MetaLine};
-use crate::settings::{Setting, choose, variants};
+use crate::settings::{Setting, Variable, choose, variants};
 
 /// What completion reads: the catalog snapshot and the current schema. The
 /// REPL builds one at each prompt.
@@ -154,6 +154,8 @@ fn meta_candidates(ctx: &Context, line: &str, pos: usize, meta: MetaLine) -> (Ve
         (ArgKind::Setting, []) => value_candidates(variants::<Setting>()),
         (ArgKind::Setting, [n]) => choose::<Setting>(n).map_or_else(|_| Vec::new(), |s| value_candidates(s.values())),
         (ArgKind::Value(s), []) => value_candidates(s.values()),
+        (ArgKind::Variable, []) => value_candidates(variants::<Variable>()),
+        (ArgKind::Variable, [n]) => choose::<Variable>(n).map_or_else(|_| Vec::new(), |v| value_candidates(v.values())),
         (ArgKind::Relation(keep), []) => relation_candidates(ctx, word, keep),
         (ArgKind::Index, []) => index_candidates(ctx),
         (ArgKind::Schema, []) => schema_candidates(ctx),

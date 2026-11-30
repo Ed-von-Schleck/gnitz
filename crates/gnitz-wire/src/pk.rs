@@ -273,6 +273,21 @@ impl PkKeys {
         bytes.truncate(kept);
     }
 
+    /// Whether `key` is one of the keys, by binary search.
+    pub fn contains(&self, key: &[u8]) -> bool {
+        let stride = self.stride();
+        let (mut lo, mut hi) = (0, self.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match self.bytes[mid * stride..(mid + 1) * stride].cmp(key) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return true,
+            }
+        }
+        false
+    }
+
     /// The first and last key, or `None` for an empty list.
     pub fn bounds(&self) -> Option<(&[u8], &[u8])> {
         let first = self.iter().next()?;

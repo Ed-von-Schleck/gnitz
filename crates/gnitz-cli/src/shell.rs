@@ -15,8 +15,9 @@ use nu_ansi_term::{Color, Style};
 
 use crate::lex::{self, Piece, Splitter};
 use crate::render::{Target, Weights, paint, render};
-use crate::settings::{Format, Settings};
+use crate::settings::{Format, OnErrorRollback, Settings};
 use crate::value::Rows;
+use gnitz_core::SavepointId;
 
 /// Whether the shell goes on after a piece of input.
 #[derive(Debug, PartialEq, Eq)]
@@ -48,6 +49,9 @@ pub struct Options {
     pub interactive: bool,
     /// Whether a failed statement ends a script.
     pub stop_on_error: bool,
+    /// Whether a failed statement inside a transaction is rolled back alone,
+    /// as `\set ON_ERROR_ROLLBACK` sets it.
+    pub on_error_rollback: OnErrorRollback,
     /// Readable to cancel the wait in progress, which reads it empty; `None`
     /// where nothing cancels one.
     pub interrupt: Option<UnixStream>,
@@ -182,7 +186,13 @@ impl Shell {
     fn run_statement(&mut self, stmt: &str) -> Result<(), Failed> {
         self.last_statement = format!("{stmt};");
         let started = Instant::now();
+        let guard = (self.rolls_back_on_error())
+            .then(|| self.client.txn_savepoint(None).ok())
+            .flatten();
         let result = block_on(gnitz_sql::execute(&mut self.client, &self.options.schema, stmt));
+        if let Some(at) = guard {
+            self.end_statement_savepoint(at, &result);
+        }
         let elapsed = started.elapsed();
         let outcome = match result {
             Ok(results) => {
@@ -205,6 +215,35 @@ impl Shell {
         outcome
     }
 
+    /// Whether the next statement runs under a savepoint of its own, which its
+    /// failure rolls back to: `ON_ERROR_ROLLBACK` is on here. The savepoint
+    /// opens only inside a transaction that is not aborted.
+    fn rolls_back_on_error(&self) -> bool {
+        match self.options.on_error_rollback {
+            OnErrorRollback::Off => false,
+            OnErrorRollback::On => true,
+            OnErrorRollback::Interactive => self.options.interactive,
+        }
+    }
+
+    /// End savepoint `at`, which a statement ran under, as psql does: a
+    /// failure rolls back to it, and a success releases it, unless the
+    /// statement opened a savepoint of its own, which a release would drop
+    /// with it. Each fails harmlessly once the transaction, or a statement
+    /// moving the savepoints, has ended `at`.
+    fn end_statement_savepoint(&mut self, at: SavepointId, result: &Result<Vec<SqlResult>, GnitzSqlError>) {
+        match result {
+            Err(_) => {
+                let _ = self.client.txn_rollback_to(at);
+                let _ = self.client.txn_release(at);
+            }
+            Ok(results) if results.iter().any(|r| matches!(r, SqlResult::Savepoint { .. })) => {}
+            Ok(_) => {
+                let _ = self.client.txn_release(at);
+            }
+        }
+    }
+
     fn show(&mut self, result: SqlResult) {
         match result {
             SqlResult::Rows(reply) => self.print_rows(&Rows::decode(&reply)),
@@ -213,6 +252,7 @@ impl Shell {
             SqlResult::TransactionStarted => self.status("BEGIN"),
             SqlResult::TransactionCommitted { .. } => self.status("COMMIT"),
             SqlResult::TransactionRolledBack => self.status("ROLLBACK"),
+            SqlResult::Savepoint { tag } => self.status(tag),
         }
     }
 

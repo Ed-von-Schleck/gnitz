@@ -10,7 +10,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use gnitz_wire::Target;
-use gnitz_wire::multi_frame::{BLIND, DeltaCursor, SubId};
+use gnitz_wire::multi_frame::{DeltaCursor, SubId};
 use gnitz_wire::{ReadSpec, WireConflictMode};
 
 use crate::connection::{RelDescriptor, Request, ScanReply, Session};
@@ -235,7 +235,7 @@ impl GnitzClient {
     ) -> Pending<'_, u64> {
         let (target, batch) = (target.into(), batch.into());
         if let Some(txn) = &mut self.txn {
-            let buffered = txn.push(target, batch, mode, BLIND);
+            let buffered = txn.push(target, batch, mode, None);
             return self.wait(Sent::ready(buffered.map(|()| 0)));
         }
         self.ack(Request::Push { target, batch, mode })

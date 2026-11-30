@@ -1,6 +1,7 @@
 use super::*;
 use crate::test_support::{decode_wal_block, kv_rows, kv_schema};
 use crate::{Schema, ZSetBatch};
+use gnitz_wire::multi_frame::ReadBasis;
 use gnitz_wire::multi_frame::decode_items;
 use gnitz_wire::{ColumnDef, DecodedControl, TypeCode, WireConflictMode, peek_control_block};
 use std::sync::Arc;
@@ -34,7 +35,7 @@ fn family(tid: u64, mode: WireConflictMode, basis: u64, batch: &ZSetBatch) -> Pu
         target: Target { tid, token: tid + 100 },
         batch: Arc::new(batch.clone()),
         mode,
-        basis,
+        basis: Some(ReadBasis { lsn: basis, whole_table: false }),
     }
 }
 

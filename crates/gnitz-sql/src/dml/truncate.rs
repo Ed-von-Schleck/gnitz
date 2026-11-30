@@ -60,7 +60,9 @@ pub(crate) fn plan_truncate(t: &Truncate, cat: &dyn Catalog) -> Result<TruncateP
 }
 
 /// Run a planned TRUNCATE: one read of every table's keys and one write
-/// retracting them, buffered inside an open transaction.
+/// retracting them, buffered inside an open transaction. As PostgreSQL's
+/// TRUNCATE locks its tables, a row another client commits to one of them
+/// after the read refuses the write, whatever its key.
 pub(crate) async fn execute_truncate(client: &mut GnitzClient, plan: TruncatePlan) -> Result<SqlResult, GnitzSqlError> {
     let targets = with_referencing(client, plan).await?;
     let reads = targets.iter().map(|target| RmwRead {
@@ -68,6 +70,7 @@ pub(crate) async fn execute_truncate(client: &mut GnitzClient, plan: TruncatePla
         bound: ReadBound::None,
         predicate: Vec::new(),
         keys: true,
+        whole_table: true,
     });
     client
         .read_modify_write_all(reads, |t, held| {

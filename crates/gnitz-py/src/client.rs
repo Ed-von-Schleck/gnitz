@@ -14,7 +14,7 @@ use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyList};
 
-use gnitz_core::{BoxFut, ClientError, GnitzClient, MirrorReads, RelName, Sent, TableDef, ZSetBatch};
+use gnitz_core::{BoxFut, ClientError, GnitzClient, MirrorReads, RelName, SavepointId, Sent, TableDef, ZSetBatch};
 use gnitz_mirror::{Mirror, MirrorConfig};
 use gnitz_sql::GnitzSqlError;
 use gnitz_wire::multi_frame::{DeltaCursor, SubId};
@@ -264,9 +264,16 @@ impl PyClient {
     ///     txn.delete(carts_tid, cart_schema, [pk])
     /// ```
     ///
+    /// Entered while a transaction is open, it is a savepoint of that one
+    /// instead: a clean exit releases it, keeping its writes, and an exception
+    /// rolls the transaction back to it and releases it.
+    ///
     /// On an `AsyncGnitzClient` it is entered with `async with`.
     fn transaction(slf: &Bound<'_, Self>) -> PyTxn {
-        PyTxn { client: slf.clone().unbind() }
+        PyTxn {
+            client: slf.clone().unbind(),
+            savepoint: Arc::default(),
+        }
     }
 
     // ----- Reads -----
@@ -599,24 +606,29 @@ pub(crate) fn resolve_target(target: Option<String>) -> PyResult<String> {
 // ---------------------------------------------------------------------------
 
 /// The context manager `transaction()` returns: entering it opens the client's
-/// transaction and hands back the client.
+/// transaction, or a savepoint in the one already open, and hands back the
+/// client.
 #[pyclass(name = "Txn", frozen, generic, module = "gnitz._native")]
 pub struct PyTxn {
     client: Py<PyClient>,
+    /// The savepoint the block is entered as, if it is one.
+    savepoint: Arc<Mutex<Option<SavepointId>>>,
 }
 
 #[pymethods]
 impl PyTxn {
     fn __enter__(&self, py: Python<'_>) -> PyResult<Py<PyClient>> {
-        self.client.get().blocking(|c| c.txn_begin().map_err(client_err))?;
+        let savepoint = self.client.get().blocking(|c| begin_txn(c).map_err(client_err))?;
+        *lock(&self.savepoint) = savepoint;
         Ok(self.client.clone_ref(py))
     }
 
-    /// Ends the transaction and lets the block's exception through.
+    /// Ends the transaction or savepoint and lets the block's exception through.
     fn __exit__(&self, py: Python<'_>, exc_type: Py<PyAny>, _exc_val: Py<PyAny>, _exc_tb: Py<PyAny>) -> PyResult<bool> {
         let clean = exc_type.is_none(py);
+        let savepoint = lock(&self.savepoint).take();
         match self.client.get().blocking_slot()?.as_deref_mut() {
-            Some(client) => blocking::call(client, py, async |c| end_txn(c, clean).await)?,
+            Some(client) => blocking::call(client, py, async |c| end_txn(c, savepoint, clean).await)?,
             // The block's own exception outranks a client it closed, whose
             // transaction closed with it.
             None if !clean => {}
@@ -627,10 +639,14 @@ impl PyTxn {
 
     fn __aenter__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let entered = self.client.clone_ref(py);
+        let cell = Arc::clone(&self.savepoint);
         self.client
             .get()
             .on_loop()?
-            .submit(py, whole!(|c| c.txn_begin()?), move |_, ()| Ok(entered))
+            .submit(py, whole!(|c| begin_txn(c)?), move |_, savepoint| {
+                *lock(&cell) = savepoint;
+                Ok(entered)
+            })
     }
 
     /// As `__exit__`, awaited.
@@ -648,17 +664,36 @@ impl PyTxn {
         if !clean && core.closing() {
             return core.settled(py, false);
         }
-        core.submit(py, whole!(|c| end_txn(c, clean).await?), |_, ()| Ok(false))
+        let savepoint = lock(&self.savepoint).take();
+        core.submit(py, whole!(|c| end_txn(c, savepoint, clean).await?), |_, ()| Ok(false))
     }
 }
 
-/// How a transaction block ends: a clean exit commits, and an exception
-/// discards whatever transaction is still open.
-async fn end_txn(c: &mut GnitzClient, clean: bool) -> Result<(), ClientError> {
-    if clean {
-        c.txn_commit().await?;
-    } else if c.txn_active() {
-        c.txn_rollback()?;
+/// How a transaction block begins: it opens the transaction, or a savepoint
+/// in the one already open, which it answers.
+fn begin_txn(c: &mut GnitzClient) -> Result<Option<SavepointId>, ClientError> {
+    if c.txn_active() {
+        return c.txn_savepoint(None).map(Some);
+    }
+    c.txn_begin()?;
+    Ok(None)
+}
+
+/// How a transaction block ends. A clean exit commits the transaction, or
+/// releases the block's savepoint. An exception discards whatever transaction
+/// is still open, or rolls it back to the savepoint, which it then releases.
+async fn end_txn(c: &mut GnitzClient, savepoint: Option<SavepointId>, clean: bool) -> Result<(), ClientError> {
+    match savepoint {
+        None if clean => {
+            c.txn_commit().await?;
+        }
+        None if c.txn_active() => c.txn_rollback()?,
+        Some(at) if clean => c.txn_release(at)?,
+        Some(at) if c.txn_active() => {
+            c.txn_rollback_to(at)?;
+            c.txn_release(at)?;
+        }
+        _ => {}
     }
     Ok(())
 }

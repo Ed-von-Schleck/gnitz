@@ -5,6 +5,7 @@
 //! frames as one write, and reads the consecutive chunks of one family as
 //! that family.
 
+use gnitz_wire::multi_frame::ReadBasis;
 use gnitz_wire::{
     CTRL_HEADER_SIZE, ClientVerb, ControlHeader, MAX_FRAME_PAYLOAD, Target, WireConflictMode, append_frame,
     encode_frame_head,
@@ -27,10 +28,10 @@ pub(crate) struct PushFamily {
     /// written in place.
     pub(crate) batch: Arc<ZSetBatch>,
     pub(crate) mode: WireConflictMode,
-    /// A `PUSH_TXN` fails if `target` was written after `basis`, the oldest
-    /// watermark among the reads this family's writes were built from; `BLIND`
-    /// when none was. A `PUSH` carries `0`.
-    pub(crate) basis: u64,
+    /// The reads this family's writes were built from ([`ReadBasis::merge`]),
+    /// which a `PUSH_TXN`'s OCC check reads; `None` when none was, and on a
+    /// `PUSH`.
+    pub(crate) basis: Option<ReadBasis>,
 }
 
 /// One family's rows within a frame: a chunk of them, or `None` for a family
@@ -148,8 +149,11 @@ impl SpanningWrite {
         for chunk in &self.chunks[first..end] {
             let f = &self.families[chunk.family];
             let (blob, view) = (f.batch.schema().shape_record(), f.batch.view());
-            let mut hdr = ControlHeader::item(self.verb, f.target, f.basis, f.mode);
-            hdr.flags.continuation = more && !txn;
+            let mut hdr = ControlHeader::item(self.verb, f.target, 0, f.mode);
+            match txn {
+                true => ReadBasis::stamp(f.basis, &mut hdr),
+                false => hdr.flags.continuation = more,
+            }
             let Some(rows) = chunk.rows.map(|cut| view.wire_cut(cut)) else {
                 append_frame(out, &hdr, blob, txn.then(|| view.regions()).as_deref());
                 continue;

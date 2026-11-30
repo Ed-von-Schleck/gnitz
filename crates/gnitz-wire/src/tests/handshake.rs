@@ -83,6 +83,7 @@ fn wire_layout_samples() -> Vec<u8> {
             continuation: true,
             scan_last: true,
             lane: WireLane::SyncAnswer,
+            whole_read: true,
         },
         arg0: 0x5555_6666_7777_8888,
         arg1: 0x9999_AAAA_BBBB_CCCC,
@@ -122,6 +123,7 @@ fn wire_layout_samples() -> Vec<u8> {
     let cols = PkColList::from_slice(&[2, 0]);
     let rows = ReadSpec {
         bound: ReadBound::Range(KeyRange::new(cols, &[1], 2, 3)),
+        exclude: Some(PkKeys::from_sorted(2, vec![0, 1, 0, 2])),
         predicate: vec![1, 2],
         sink: ReadSink {
             map: None,
@@ -135,6 +137,7 @@ fn wire_layout_samples() -> Vec<u8> {
     };
     let fold = ReadSpec {
         bound: ReadBound::PkSet(PkKeys::from_sorted(1, vec![4, 9])),
+        exclude: None,
         predicate: vec![],
         sink: ReadSink {
             map: Some(ComputeMap {
@@ -205,7 +208,7 @@ fn wire_layout_samples() -> Vec<u8> {
 fn the_wire_layouts_are_pinned_to_the_epoch() {
     assert_eq!(
         (WIRE_EPOCH, crate::checksum(&wire_layout_samples())),
-        (42, 0xc283_a799_cc30_cb09),
+        (43, 0x8c92_18a2_25c5_8215),
         "a client↔engine layout moved: bump WIRE_EPOCH and this digest together"
     );
 }

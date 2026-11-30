@@ -23,7 +23,12 @@ fn read_keys(client: &mut GnitzClient, tid: u64, schema: &Schema, predicate: Vec
         "the reply is nothing but the key"
     );
     assert_eq!(reply_schema.layout().pk_stride(), schema.layout().pk_stride());
-    let spec = ReadSpec { bound: ReadBound::None, predicate, sink };
+    let spec = ReadSpec {
+        bound: ReadBound::None,
+        exclude: None,
+        predicate,
+        sink,
+    };
     let reply = block_on(client.scan_served(tid, &spec, &reply_schema))
         .expect("a PK-only reply must not be rejected")
         .batch;

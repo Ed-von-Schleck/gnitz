@@ -86,7 +86,7 @@ async fn step(shared: &Shared, now: i64) -> Result<(), String> {
     b.put_int(now as u64 as u128);
     b.end_row();
     let family = TxnFamily::new(CLOCK.id, WireConflictMode::Update, FamilyRows::Built(b.finish()));
-    commit_write(shared, vec![family], Vec::new(), false)
+    commit_write(shared, vec![family], false)
         .await
         .map(drop)
         .map_err(|e| e.text)

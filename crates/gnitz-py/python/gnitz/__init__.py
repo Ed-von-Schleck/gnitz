@@ -13,7 +13,7 @@ from gnitz._types import (
     TypeCode, SqlResult,
     DdlResult, RowsAffectedResult, RowsResult,
     TransactionStartedResult, TransactionCommittedResult,
-    TransactionRolledBackResult,
+    TransactionRolledBackResult, SavepointResult,
 )
 
 # A type checker takes a typed package's imports as private unless they are
@@ -31,7 +31,7 @@ __all__ = [
     "TypeCode", "SqlResult",
     "DdlResult", "RowsAffectedResult", "RowsResult",
     "TransactionStartedResult", "TransactionCommittedResult",
-    "TransactionRolledBackResult",
+    "TransactionRolledBackResult", "SavepointResult",
     "connect", "LocalServer", "find_server", "local_server",
 ]
 

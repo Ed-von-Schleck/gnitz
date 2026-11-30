@@ -17,8 +17,8 @@ from _schemas import KV, kv
 
 def test_a_transaction_stages_its_writes_until_commit(client):
     """Every write inside BEGIN … COMMIT, and every SERIAL id RETURNING hands
-    back, is staged: a read and a scan see only committed state, and COMMIT
-    lands it. A refused statement aborts the transaction, as in PostgreSQL:
+    back, is staged: a SELECT inside the transaction sees it, a scan sees only
+    committed state, and COMMIT lands it. A refused statement aborts the transaction, as in PostgreSQL:
     every later statement is refused, and its COMMIT rolls it back. A ROLLBACK
     leaves no residue — the same key commits after it — but the ids it drew
     stay drawn."""
@@ -33,7 +33,9 @@ def test_a_transaction_stages_its_writes_until_commit(client):
     assert bag(rows(client, "INSERT INTO t VALUES (7, 70) RETURNING pk")) == {(7,): 1}
     [a] = rows(client, "INSERT INTO s (name) VALUES ('a') RETURNING id")
     assert q("UPDATE t SET val = 99 WHERE pk = 1")[0]["count"] == 1
-    assert bag(rows(client, "SELECT * FROM t")) == bag(scanned(client, "t")) == {(1, 10): 1}
+    assert bag(rows(client, "SELECT * FROM t")) == {(1, 99): 1, (7, 70): 1}
+    assert bag(rows(client, "SELECT * FROM s")) == {(a.id, "a"): 1}
+    assert bag(scanned(client, "t")) == {(1, 10): 1}
     assert bag(scanned(client, "s")) == {}
     assert q("COMMIT")[0]["lsn"] > 0
     assert bag(scanned(client, "t")) == {(1, 99): 1, (7, 70): 1}
@@ -56,6 +58,78 @@ def test_a_transaction_stages_its_writes_until_commit(client):
     assert a.id < rolled.id < c.id
     assert bag(scanned(client, "t")) == {(1, 99): 1, (7, 70): 1, (8, 81): 1}
     assert bag(scanned(client, "s")) == {(a.id, "a"): 1, (c.id, "c"): 1}
+
+
+def test_transaction_control_out_of_turn_changes_nothing(client):
+    """As in PostgreSQL, a COMMIT or ROLLBACK with no transaction open, and a
+    BEGIN inside one, succeed and change nothing. Sent with writes outside a
+    transaction, a COMMIT or ROLLBACK closes them: COMMIT lands them, ROLLBACK
+    discards them, and the statements after it are a script of their own."""
+    q = client.execute_sql
+    q("CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL)")
+    assert [(r["type"], r.get("lsn")) for r in q("COMMIT; END; ROLLBACK; ABORT")] == [
+        ("TransactionCommitted", 0), ("TransactionCommitted", 0),
+        ("TransactionRolledBack", None), ("TransactionRolledBack", None)]
+
+    [inserted, committed] = q("INSERT INTO t VALUES (1, 10); COMMIT")
+    assert inserted["count"] == 1 and committed["lsn"] > 0
+    q("INSERT INTO t VALUES (2, 20); ROLLBACK; INSERT INTO t VALUES (3, 30)")
+    assert bag(scanned(client, "t")) == {(1, 10): 1, (3, 30): 1}
+
+    q("BEGIN; INSERT INTO t VALUES (4, 40); BEGIN; INSERT INTO t VALUES (5, 50)")
+    assert bag(scanned(client, "t")) == {(1, 10): 1, (3, 30): 1}
+    q("COMMIT")
+    assert bag(scanned(client, "t")) == {(1, 10): 1, (3, 30): 1, (4, 40): 1, (5, 50): 1}
+
+
+def test_a_select_the_transaction_cannot_answer_is_refused(client):
+    """A view is maintained from committed writes, and a cascade is applied at
+    COMMIT: a SELECT of a view reaching a table the transaction has written, or
+    of a table a buffered delete cascades into, is refused, and the refusal
+    aborts the transaction. A view over tables it has not written, a table only
+    a RESTRICT reference reaches, and a child of a table it only inserts into
+    read as committed."""
+    q = client.execute_sql
+    q("CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL); "
+      "CREATE TABLE u (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL); "
+      "CREATE VIEW vt AS SELECT val, COUNT(*) AS n FROM t GROUP BY val; "
+      "CREATE VIEW vvt AS SELECT val FROM vt; "
+      "CREATE VIEW vu AS SELECT pk, val FROM u WHERE val > 0; "
+      "CREATE TABLE p (id BIGINT NOT NULL PRIMARY KEY); "
+      "CREATE TABLE c (id BIGINT NOT NULL PRIMARY KEY, p_id BIGINT NOT NULL REFERENCES p(id) ON DELETE CASCADE); "
+      "CREATE TABLE gc (id BIGINT NOT NULL PRIMARY KEY, c_id BIGINT NOT NULL REFERENCES c(id) ON DELETE CASCADE); "
+      "CREATE TABLE r (id BIGINT NOT NULL PRIMARY KEY, p_id BIGINT NOT NULL REFERENCES p(id)); "
+      "CREATE VIEW vgc AS SELECT id, c_id FROM gc")
+    q("INSERT INTO t VALUES (1, 10); INSERT INTO u VALUES (1, 1); "
+      "INSERT INTO p VALUES (1), (2), (3); INSERT INTO c VALUES (10, 1), (20, 2); "
+      "INSERT INTO gc VALUES (100, 10); INSERT INTO r VALUES (7, 3)")
+
+    for view in ("vt", "vvt"):
+        q("BEGIN; INSERT INTO t VALUES (2, 20)")
+        assert bag(rows(client, "SELECT * FROM vu")) == {(1, 1): 1}
+        with pytest.raises(gnitz.GnitzRefusedError,
+                           match=rf"cannot read view '[^']*\.{view}' inside this transaction.*"
+                                 r"this transaction has written '[^']*\.t'"):
+            q(f"SELECT * FROM {view}")
+        with pytest.raises(gnitz.GnitzRefusedError, match="current transaction is aborted"):
+            q("SELECT * FROM t")
+        assert [r["type"] for r in q("COMMIT")] == ["TransactionRolledBack"]
+    assert bag(rows(client, "SELECT * FROM t")) == {(1, 10): 1}
+
+    q("BEGIN; INSERT INTO p VALUES (4)")
+    assert bag(rows(client, "SELECT * FROM c")) == {(10, 1): 1, (20, 2): 1}
+    q("DELETE FROM p WHERE id = 1")
+    assert bag(rows(client, "SELECT * FROM p")) == {(2,): 1, (3,): 1, (4,): 1}
+    assert bag(rows(client, "SELECT * FROM r")) == {(7, 3): 1}
+    for refused, reached in (("c", "c"), ("gc", "gc"), ("vgc", "gc")):
+        noun = "view" if refused.startswith("v") else "table"
+        with pytest.raises(gnitz.GnitzRefusedError,
+                           match=rf"cannot read {noun} '[^']*\.{refused}' inside this transaction.*"
+                                 rf"a delete from '[^']*\.p' in this transaction cascades to '[^']*\.{reached}'"):
+            q(f"SELECT * FROM {refused}")
+        q("ROLLBACK; BEGIN; DELETE FROM p WHERE id = 1")
+    q("ROLLBACK")
+    assert bag(rows(client, "SELECT * FROM c")) == {(10, 1): 1, (20, 2): 1}
 
 
 def test_a_refused_commit_commits_nothing_and_closes_the_transaction(client):
@@ -186,3 +260,80 @@ def test_pushes_that_each_fit_the_sal_all_commit(own_server, concurrent):
             push(n)
     with gnitz.connect(target) as client:
         assert bag(scanned(client, "t")) == {(i, pad): 1 for i in range(pushes * per_push)}
+
+
+def test_a_savepoint_rolls_back_part_of_a_transaction(client):
+    """SAVEPOINT, ROLLBACK TO and RELEASE as PostgreSQL has them: a statement
+    that fails after a savepoint aborts the transaction, ROLLBACK TO discards
+    the writes since the savepoint and ends the abort, and COMMIT lands the
+    rest. Outside a transaction each is refused, and inside one an unknown name
+    aborts it."""
+    q = client.execute_sql
+    q("CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL); INSERT INTO t VALUES (1, 10)")
+    for sql, what in (("SAVEPOINT s", "SAVEPOINT"), ("RELEASE s", "RELEASE SAVEPOINT"),
+                      ("ROLLBACK TO s", "ROLLBACK TO SAVEPOINT")):
+        with pytest.raises(gnitz.GnitzRefusedError, match=f"{what} can only be used in transaction blocks"):
+            q(sql)
+
+    assert [r["type"] for r in q("BEGIN; INSERT INTO t VALUES (2, 20); SAVEPOINT s")] == [
+        "TransactionStarted", "RowsAffected", "Savepoint"]
+    q("INSERT INTO t VALUES (6, 60)")
+    with pytest.raises(gnitz.GnitzRefusedError, match="nope"):
+        q("UPDATE t SET nope = 1 WHERE pk = 1")
+    with pytest.raises(gnitz.GnitzRefusedError, match="current transaction is aborted"):
+        q("INSERT INTO t VALUES (3, 30)")
+    q("ROLLBACK TO SAVEPOINT s; INSERT INTO t VALUES (3, 30); UPDATE t SET val = val + 1 WHERE pk = 1")
+    q("SAVEPOINT s2; INSERT INTO t VALUES (4, 40); RELEASE SAVEPOINT s2")
+    with pytest.raises(gnitz.GnitzRefusedError, match='savepoint "s2" does not exist'):
+        q("ROLLBACK TO s2")
+    with pytest.raises(gnitz.GnitzRefusedError, match="current transaction is aborted"):
+        q("RELEASE s")
+    q("ROLLBACK TO s; INSERT INTO t VALUES (5, 50)")
+    assert q("COMMIT")[0]["type"] == "TransactionCommitted"
+    assert bag(scanned(client, "t")) == {(1, 10): 1, (2, 20): 1, (5, 50): 1}
+
+
+def test_a_transactions_foreign_key_is_checked_at_commit(client):
+    """Inside a transaction an orphan child row is buffered, savepoint or not,
+    and COMMIT refuses it, writing nothing; a ROLLBACK TO a savepoint before
+    it discards it, and the COMMIT lands the rest."""
+    q = client.execute_sql
+    q("CREATE TABLE parent (id BIGINT NOT NULL PRIMARY KEY); "
+      "CREATE TABLE child (id BIGINT NOT NULL PRIMARY KEY, p BIGINT REFERENCES parent(id)); "
+      "INSERT INTO parent VALUES (1), (2); INSERT INTO child VALUES (1, 1)")
+    q("BEGIN; SAVEPOINT s")
+    for orphaning in ("INSERT INTO child VALUES (2, 9)", "DELETE FROM parent WHERE id = 1"):
+        q(orphaning)
+        q("ROLLBACK TO s")
+    q("INSERT INTO child VALUES (2, 2); COMMIT")
+    assert bag(scanned(client, "child")) == {(1, 1): 1, (2, 2): 1}
+
+    q("BEGIN; SAVEPOINT s; INSERT INTO child VALUES (3, 9); RELEASE s")
+    with pytest.raises(gnitz.GnitzIntegrityError):
+        q("COMMIT")
+    assert bag(scanned(client, "child")) == {(1, 1): 1, (2, 2): 1}
+
+
+def test_a_nested_block_is_a_savepoint(client):
+    """A `transaction()` block inside another is a savepoint of the open
+    transaction: a clean exit keeps its writes for the outer commit, and an
+    exception, a refused statement among them, discards only its own writes and
+    leaves the transaction open, no longer aborted."""
+    tid = client.create_table("t", KV)
+    client.push(tid, kv((1, 10)))
+    with client.transaction():
+        client.push(tid, kv((2, 20)))
+        with client.transaction():
+            client.push(tid, kv((3, 30)))
+        with pytest.raises(gnitz.GnitzRefusedError, match="nope"):
+            with client.transaction():
+                client.push(tid, kv((4, 40)))
+                client.execute_sql("UPDATE t SET nope = 1 WHERE pk = 1")
+        with pytest.raises(RuntimeError, match="boom"):
+            with client.transaction():
+                client.execute_sql("INSERT INTO t VALUES (5, 50)")
+                with client.transaction():
+                    client.push(tid, kv((6, 60)))
+                raise RuntimeError("boom")
+        assert bag(scanned(client, "t")) == {(1, 10): 1}, "a read sees no buffered write"
+    assert bag(scanned(client, "t")) == {(1, 10): 1, (2, 20): 1, (3, 30): 1}

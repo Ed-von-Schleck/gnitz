@@ -1,11 +1,13 @@
 """Optimistic concurrency on read-modify-write SQL — the lost-update guard.
 
 Every SQL mutation that reads before it writes (UPDATE / DELETE with a resolving
-WHERE, INSERT ... ON CONFLICT) commits only if its table has not been written
+WHERE, INSERT ... ON CONFLICT) commits only if no key it writes has been written
 since the read it was built from: the basis is that read's watermark. A racing
-write is refused with a retryable conflict; the grain is the table. Autocommit
-statements retry internally on a real conflict, re-reading each time;
-BEGIN/COMMIT surfaces the conflict.
+write to one of those keys is refused with a retryable conflict; one to other
+keys of the table is not, and a TRUNCATE, whose read is the whole table,
+conflicts with a write to any of its rows. Autocommit statements retry
+internally on a real conflict, re-reading each time; BEGIN/COMMIT surfaces the
+conflict.
 
 The writes that take no basis — a duplicate-key INSERT's pre-flight, and an FK
 check — hold their table guard instead, and their refusals must be exactly as
@@ -19,7 +21,7 @@ import pytest
 import gnitz
 from _read import bag, scanned
 from _schemas import KV, kv
-from _serverproc import join_or_fail, spawn
+from _serverproc import MULTI, join_or_fail, spawn
 
 # A conflict absorbed at the app level is expected; one that never clears is a
 # stuck watermark, and the bound fails the test instead of hanging the run.
@@ -53,7 +55,7 @@ def test_racing_read_modify_writes_lose_no_update(client, ledger, peer):
     """Connections race increments: an UPDATE and an upsert on one row, and an
     UPDATE on the other. Two racers that read the same `val` both write `val + 1`
     unless the loser's commit is refused, so every increment landing is the
-    guard; the table-grain conflicts between the rows are absorbed by the retry.
+    guard.
 
     A third row races an UPDATE against its DELETE: an UPDATE built on a read
     from before the DELETE committed would bring the row back."""
@@ -151,6 +153,86 @@ def test_a_transaction_commits_only_if_no_table_it_modified_was_written(ledger, 
         a.execute_sql("COMMIT")
         assert bag(scanned(a, "u")) == {(1, 1): 1}
         assert bag(scanned(a, "ledger")) == {(1, 101): 1, (2, 0): 1}
+
+
+@pytest.mark.parametrize("a_sql, b_sql, want", [
+    (_BUMP_1.format("ledger"), "INSERT INTO ledger VALUES (5, 0)",
+     {(1, 1): 1, (2, 0): 1, (5, 0): 1}),
+    (_BUMP_1.format("ledger"), "UPDATE ledger SET val = val + 100 WHERE pk = 2",
+     {(1, 1): 1, (2, 100): 1}),
+    ("INSERT INTO ledger VALUES (1, 0) ON CONFLICT (pk) DO UPDATE SET val = val + 1",
+     "DELETE FROM ledger WHERE pk = 2", {(1, 1): 1}),
+    ("DELETE FROM ledger", "INSERT INTO ledger VALUES (5, 0)", {(5, 0): 1}),
+], ids=["update-vs-insert", "update-vs-update", "upsert-vs-delete", "delete-all-vs-insert"])
+def test_a_commit_to_other_keys_is_no_conflict(ledger, peer, a_sql, b_sql, want):
+    """B commits to keys of `ledger` that A's statement did not write, after A's
+    read: A commits, as under PostgreSQL's READ COMMITTED, and B's write
+    survives. An unqualified DELETE writes the keys its read found, so a row B
+    inserts after that read is not among them."""
+    a, b = peer(), peer()
+    a.execute_sql("BEGIN")
+    a.execute_sql(a_sql)
+    b.execute_sql(b_sql)
+    a.execute_sql("COMMIT")
+    assert bag(scanned(a, "ledger")) == want
+
+
+@pytest.mark.parametrize("b_sql", [
+    "INSERT INTO ledger VALUES (5, 0)",
+    "UPDATE ledger SET val = val + 100 WHERE pk = 2",
+], ids=["insert", "update"])
+def test_a_truncate_conflicts_with_a_commit_to_any_row(ledger, peer, b_sql):
+    """A TRUNCATE reads the whole table, so a commit by B to any row of it
+    between that read and A's COMMIT refuses A, and B's write survives; a rerun
+    empties the table."""
+    a, b = peer(), peer()
+    a.execute_sql("BEGIN")
+    a.execute_sql("TRUNCATE ledger")
+    b.execute_sql(b_sql)
+    with pytest.raises(gnitz.GnitzConflictError, match="written after the read"):
+        a.execute_sql("COMMIT")
+    assert len(bag(scanned(a, "ledger"))) == (3 if b_sql.startswith("INSERT") else 2)
+    a.execute_sql("BEGIN")
+    a.execute_sql("TRUNCATE ledger")
+    a.execute_sql("COMMIT")
+    assert bag(scanned(a, "ledger")) == {}
+
+
+def test_a_truncate_merged_into_an_update_keeps_its_whole_table_read(ledger, peer):
+    """A's UPDATE of one key and its TRUNCATE of the same table are one family
+    of writes; B's insert of another key after both reads still refuses A."""
+    a, b = peer(), peer()
+    a.execute_sql("BEGIN")
+    a.execute_sql(_BUMP_1.format("ledger"))
+    a.execute_sql("TRUNCATE ledger")
+    b.execute_sql("INSERT INTO ledger VALUES (5, 0)")
+    with pytest.raises(gnitz.GnitzConflictError, match="written after the read"):
+        a.execute_sql("COMMIT")
+    assert bag(scanned(a, "ledger")) == {(1, 0): 1, (2, 0): 1, (5, 0): 1}
+
+
+def test_a_basis_older_than_the_kept_commits_conflicts_with_any(own_server):
+    """The server keeps the keys of each table's recent commits only up to
+    `GNITZ_OCC_LOG_KEYS`. While B's commits after A's read fit, a commit to
+    another key leaves A's commit standing; once they no longer do, any commit
+    to the table after A's read refuses it."""
+    own_server.start(workers=MULTI, extra_env={"GNITZ_OCC_LOG_KEYS": "2"})
+    with gnitz.connect(own_server.target) as a, gnitz.connect(own_server.target) as b:
+        a.execute_sql(
+            "CREATE TABLE ledger (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL); "
+            "INSERT INTO ledger VALUES (1, 0), (2, 0)")
+        a.execute_sql("BEGIN")
+        a.execute_sql(_BUMP_1.format("ledger"))
+        b.execute_sql("INSERT INTO ledger VALUES (5, 0)")
+        a.execute_sql("COMMIT")
+        assert bag(scanned(a, "ledger")) == {(1, 1): 1, (2, 0): 1, (5, 0): 1}
+
+        a.execute_sql("BEGIN")
+        a.execute_sql(_BUMP_1.format("ledger"))
+        b.execute_sql("INSERT INTO ledger VALUES (6, 0), (7, 0), (8, 0)")
+        with pytest.raises(gnitz.GnitzConflictError, match="written after the read"):
+            a.execute_sql("COMMIT")
+        assert bag(scanned(a, "ledger")) == {(1, 1): 1, (2, 0): 1, (5, 0): 1, (6, 0): 1, (7, 0): 1, (8, 0): 1}
 
 
 # ── Refusals no concurrent writer may dilute ─────────────────────────────────

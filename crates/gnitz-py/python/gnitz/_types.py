@@ -65,6 +65,10 @@ class TransactionRolledBackResult(TypedDict):
     type: Literal["TransactionRolledBack"]
 
 
+class SavepointResult(TypedDict):
+    type: Literal["Savepoint"]
+
+
 SqlResult = (
     DdlResult
     | RowsAffectedResult
@@ -72,4 +76,5 @@ SqlResult = (
     | TransactionStartedResult
     | TransactionCommittedResult
     | TransactionRolledBackResult
+    | SavepointResult
 )

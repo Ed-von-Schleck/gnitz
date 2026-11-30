@@ -1,8 +1,10 @@
-//! The output options `\pset` shows and sets, and how each is spelled: the
-//! spellings of an enumerated option are its clap value names, the ones `-F`
-//! takes on the command line.
+//! The output options `\pset` shows and sets, the variables `\set` does, and
+//! how each is spelled: the spellings of an enumerated option are its clap
+//! value names, the ones `-F` takes on the command line.
 
 use clap::ValueEnum;
+
+use crate::shell::Options;
 use gnitz_sql::sqlparser::tokenizer::Token;
 
 use crate::lex::Lexeme;
@@ -124,16 +126,56 @@ impl Setting {
                 s.expanded = match value {
                     None if s.expanded == Expanded::Off => Expanded::On,
                     None => Expanded::Off,
-                    Some(v) => match gnitz_sql::parse_bool(v) {
-                        Some(true) => Expanded::On,
-                        Some(false) => Expanded::Off,
-                        None => choose(v)?,
-                    },
+                    Some(v) => choose_tristate(v, Expanded::On, Expanded::Off)?,
                 }
             }
         }
         Ok(())
     }
+}
+
+/// A variable `\set` shows and sets, spelled as psql spells it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Variable {
+    #[value(name = "ON_ERROR_ROLLBACK")]
+    OnErrorRollback,
+}
+
+impl Variable {
+    /// The values completion offers.
+    pub fn values(self) -> Vec<String> {
+        match self {
+            Variable::OnErrorRollback => variants::<OnErrorRollback>(),
+        }
+    }
+
+    pub fn show(self, o: &Options) -> String {
+        match self {
+            Variable::OnErrorRollback => name_of(&o.on_error_rollback),
+        }
+    }
+
+    /// Apply `value`.
+    pub fn set(self, o: &mut Options, value: &str) -> Result<(), String> {
+        match self {
+            Variable::OnErrorRollback => {
+                o.on_error_rollback = choose_tristate(value, OnErrorRollback::On, OnErrorRollback::Off)?
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether a failed statement inside a transaction is rolled back alone,
+/// leaving the transaction open and unaborted, as psql's `ON_ERROR_ROLLBACK`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum OnErrorRollback {
+    /// The failure aborts the transaction.
+    #[default]
+    Off,
+    On,
+    /// On only in an interactive session.
+    Interactive,
 }
 
 /// How a variant is spelled.
@@ -147,6 +189,16 @@ pub fn name_of(v: &impl ValueEnum) -> String {
 /// Every variant's spelling.
 pub fn variants<E: ValueEnum>() -> Vec<String> {
     E::value_variants().iter().map(name_of).collect()
+}
+
+/// The variant `v` spells, as [`choose`] reads it, or `on` or `off` for a
+/// boolean spelling, as psql reads a three-valued option.
+pub fn choose_tristate<E: ValueEnum>(v: &str, on: E, off: E) -> Result<E, String> {
+    match gnitz_sql::parse_bool(v) {
+        Some(true) => Ok(on),
+        Some(false) => Ok(off),
+        None => choose(v),
+    }
 }
 
 /// The variant `v` spells, in any case; the error lists [`variants`].

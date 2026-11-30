@@ -72,15 +72,22 @@ pub enum SqlResult {
         count: usize,
     },
     Rows(ScanReply),
-    /// `BEGIN` / `START TRANSACTION`: a client-side transaction buffer opened.
+    /// `BEGIN` / `START TRANSACTION`: a client-side transaction buffer opened,
+    /// or was open already.
     TransactionStarted,
-    /// `COMMIT`: the buffer shipped as one atomic frame. `lsn` is the zone LSN
-    /// (0 for an empty commit).
+    /// `COMMIT`: the buffer shipped as one atomic frame. `lsn` is the zone LSN,
+    /// 0 for an empty commit or a COMMIT with no transaction open.
     TransactionCommitted {
         lsn: u64,
     },
-    /// `ROLLBACK`: the buffer discarded, nothing sent.
+    /// `ROLLBACK`: the buffer discarded, if one was open; nothing sent.
     TransactionRolledBack,
+    /// `SAVEPOINT`, `RELEASE` or `ROLLBACK TO SAVEPOINT` moved the open
+    /// transaction's savepoints; `tag` is the command tag: `SAVEPOINT`,
+    /// `RELEASE` or `ROLLBACK`.
+    Savepoint {
+        tag: &'static str,
+    },
 }
 
 /// Parse `sql` and run each statement, one `SqlResult` per statement. A `SELECT`
@@ -89,9 +96,10 @@ pub enum SqlResult {
 ///
 /// The statements run as PostgreSQL runs them: a failure inside an open
 /// transaction, a script that does not parse included, aborts it, and outside
-/// one a script of two or more writes to tables is one implicit transaction. A
-/// script of any other statements runs one statement at a time, each committed
-/// as it runs.
+/// one two or more writes to tables, or writes a COMMIT or ROLLBACK closes,
+/// are one implicit transaction. Any other statements run one at a time, each
+/// committed as it runs. A BEGIN inside a transaction, and a COMMIT or ROLLBACK
+/// outside one, succeeds and does nothing.
 ///
 /// A script of one `SELECT` run again on its thread is parsed no more. A rows
 /// read also keeps its plan, made again only when the session's schema name

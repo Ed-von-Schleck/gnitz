@@ -101,6 +101,7 @@ fn delta_read_bench() {
             );
             let keyed = |n: u128, predicate| ReadSpec {
                 bound: ReadBound::PkSet(pk_keys_of_images(8, 0..n)),
+                exclude: None,
                 predicate,
                 sink: ReadSink::all_rows(),
             };

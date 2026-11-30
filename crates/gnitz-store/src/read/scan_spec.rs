@@ -1,12 +1,13 @@
 //! The worker half of an ad-hoc `ReadSpec` read, over this worker's slice: open
-//! the bound, filter, map, then forward rows or fold them. A capacity-bounded
-//! view's rows hydrate chunk by chunk as the sink drains them.
+//! the bound, drop the excluded keys, filter, map, then forward rows or fold
+//! them. A capacity-bounded view's rows hydrate chunk by chunk as the sink
+//! drains them.
 use gnitz_wire::{PkKeys, ReadSink, ReadSpec, SinkKind, WireFault};
 
 use std::borrow::Cow;
 use std::rc::Rc;
 
-use super::check_layout;
+use super::{check_layout, check_stride};
 use crate::relation::RelationRegistry;
 use gnitz_expr::{LogicalProgram, OnEvalError, RowFilter};
 use gnitz_zset::algebra::SinkPlan;
@@ -37,7 +38,15 @@ impl RelationRegistry {
         let table = entry.table_or_err()?;
         let src_schema = entry.schema();
         let whole = spec.is_whole();
-        let ReadSpec { bound, predicate, sink: wire_sink } = spec;
+        let ReadSpec {
+            bound,
+            exclude,
+            predicate,
+            sink: wire_sink,
+        } = spec;
+        if let Some(keys) = &exclude {
+            check_stride("scan_spec: exclusion", target_id, keys.stride(), src_schema.pk_stride())?;
+        }
         // A bad sink, predicate or walk is a corrupt request: the client
         // pre-compiled the identical program at plan time.
         let mut sink = SinkPlan::from_wire(&src_schema, &wire_sink, self.config.adhoc_group_cap, on_error)
@@ -51,7 +60,8 @@ impl RelationRegistry {
         }
         let (mut source, walk) = entry.open_read(bound, payload_read(&src_schema, &predicate, &wire_sink))?;
         let mut filter = RowFilter::for_read(&predicate, walk.as_ref(), &src_schema, on_error)
-            .map_err(|e| format!("scan_spec: {e}"))?;
+            .map_err(|e| format!("scan_spec: {e}"))?
+            .excluding(exclude);
         // Chunks bound a read's peak memory only where the sink drops, cuts or
         // maps the rows, or where they hydrate; a read that keeps every row as it
         // is drains its source once.

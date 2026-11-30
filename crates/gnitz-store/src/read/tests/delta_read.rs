@@ -152,7 +152,7 @@ fn cases() -> Vec<Case> {
         let sink = ReadSink { map, kind: SinkKind::Rows { cut: None } };
         Case {
             name,
-            spec: ReadSpec { bound, predicate, sink },
+            spec: ReadSpec { bound, exclude: None, predicate, sink },
             keep,
         }
     };
@@ -402,7 +402,7 @@ fn a_delta_read_answers_the_rounds_past_its_cursor() {
 
 /// A delta read is refused for another layout at every cursor — before the floor is
 /// consulted — for a view with no feed, for a cut, which a delta read cannot forward,
-/// and for a key list of another width.
+/// for a key list of another width, and for an exclusion, which no feed reader sends.
 #[test]
 fn a_delta_read_refuses_what_it_cannot_answer() {
     let fed = relation_fixture(fed_view(1 << 30), view_schema(), &[], []);
@@ -411,6 +411,10 @@ fn a_delta_read_refuses_what_it_cannot_answer() {
     let whole = || ReadSpec::all_rows(ReadBound::None);
     let first = || rows_spec(None, cut(1, vec![]));
     let short = ReadSpec::all_rows(ReadBound::PkSet(pk_keys_of_images(8, [0])));
+    let excluding = || ReadSpec {
+        exclude: Some(pk_keys_of_images(16, [0])),
+        ..whole()
+    };
     let cases = [
         (&fed, 0, whole(), own ^ 1, "reply schema does not match"),
         (&fed, 3, whole(), own ^ 1, "reply schema does not match"),
@@ -418,6 +422,8 @@ fn a_delta_read_refuses_what_it_cannot_answer() {
         (&fed, 0, first(), own, "uncut"),
         (&fed, 1, first(), own, "uncut"),
         (&fed, 1, short, own, "stride"),
+        (&fed, 0, excluding(), own, "excludes no keys"),
+        (&fed, 1, excluding(), own, "excludes no keys"),
     ];
     for (r, after_tick, spec, layout, why) in cases {
         let Err(err) = r.delta_read(TID, after_tick, spec.clone(), layout) else {

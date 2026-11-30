@@ -63,3 +63,31 @@ fn only_a_refusal_that_wrote_nothing_is_run_again() {
         assert_eq!(runs, want_runs, "{what}");
     }
 }
+
+/// Which statements an aborted transaction runs, and whose failure aborts it:
+/// ROLLBACK TO runs as BEGIN, COMMIT and ROLLBACK do, but fails as any other
+/// statement does. A savepoint's name folds as an identifier does unless it is
+/// quoted.
+#[test]
+fn each_statement_takes_its_turn_in_a_session() {
+    use sqlparser::parser::Parser;
+    let parse = |sql: &str| Parser::parse_sql(&crate::GnitzDialect, sql).unwrap().remove(0);
+    for (sql, turn) in [
+        ("BEGIN", Turn::Control),
+        ("COMMIT", Turn::Control),
+        ("ROLLBACK", Turn::Control),
+        ("ROLLBACK TO s", Turn::RollbackTo),
+        ("ROLLBACK WORK TO SAVEPOINT s", Turn::RollbackTo),
+        ("SAVEPOINT s", Turn::Statement),
+        ("RELEASE s", Turn::Statement),
+        ("INSERT INTO t VALUES (1)", Turn::Statement),
+    ] {
+        assert_eq!(Turn::of(&parse(sql)), turn, "{sql}");
+    }
+    for (sql, name) in [("SAVEPOINT Mixed", "mixed"), ("SAVEPOINT \"Mixed\"", "Mixed")] {
+        let Statement::Savepoint { name: ident } = parse(sql) else {
+            panic!("{sql}")
+        };
+        assert_eq!(savepoint_name(&ident), name);
+    }
+}

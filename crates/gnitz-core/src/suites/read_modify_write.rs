@@ -32,8 +32,13 @@ fn commit(client: &mut GnitzClient, target: &RelDescriptor, pk: u128, val: i64) 
     block_on(client.push(target.tid, batch, WireConflictMode::Update)).unwrap();
 }
 
-/// `a`'s read of pk 1 and its `val + 1` build, which calls `side` first.
-fn run_increment(f: &mut Fixture, side: impl FnOnce(&mut GnitzClient, &RelDescriptor)) -> Result<usize, ClientError> {
+/// `a`'s read of pk 1 and its `val + 1` build, which calls `side` first; the
+/// read is marked as covering the whole table when `whole_table`.
+fn run_increment(
+    f: &mut Fixture,
+    whole_table: bool,
+    side: impl FnOnce(&mut GnitzClient, &RelDescriptor),
+) -> Result<usize, ClientError> {
     let s = Arc::clone(&f.target.schema);
     let Fixture { a, b, target, .. } = f;
     let read = RmwRead {
@@ -41,6 +46,7 @@ fn run_increment(f: &mut Fixture, side: impl FnOnce(&mut GnitzClient, &RelDescri
         bound: ReadBound::PkSet(s.pk_keys([[1]])),
         predicate: Vec::new(),
         keys: false,
+        whole_table,
     };
     block_on(a.read_modify_write(read, |mut rows| {
         side(&mut *b, target);
@@ -65,17 +71,33 @@ fn row_1(client: &mut GnitzClient, target: &RelDescriptor) -> Vec<(i64, i64)> {
         .collect()
 }
 
-/// A write landing between the read and the push refuses the push, naming the
-/// table, after one read and one push; the increment does not land.
+/// A write of the read's key landing between the read and the push refuses the
+/// push, naming the table, after one read and one push; the increment does not
+/// land. So does a write of another key after a read marked as covering the
+/// whole table.
 #[test]
 fn a_write_after_the_read_is_refused_naming_the_table() {
+    for (whole_table, pk, val) in [(false, 1, 100), (true, 2, 0)] {
+        let mut f = boot();
+        let before = f.a.requests_sent();
+        let err = run_increment(&mut f, whole_table, |b, t| commit(b, t, pk, val)).expect_err("the push conflicts");
+        assert_eq!(err.status(), Some(WireStatus::TxnConflict), "{err:?}");
+        assert!(err.to_string().contains(&format!("'{}.t'", f.schema_name)), "{err}");
+        assert_eq!(f.a.requests_sent() - before, 2, "SCAN_MULTI and PUSH_TXN");
+        assert_eq!(row_1(&mut f.a, &f.target), [(val, 1)]);
+    }
+}
+
+/// A write of another key landing between the read and the push leaves the
+/// push standing, in one read and one push.
+#[test]
+fn a_write_of_another_key_after_the_read_is_no_conflict() {
     let mut f = boot();
     let before = f.a.requests_sent();
-    let err = run_increment(&mut f, |b, t| commit(b, t, 2, 0)).expect_err("the push conflicts");
-    assert_eq!(err.status(), Some(WireStatus::TxnConflict), "{err:?}");
-    assert!(err.to_string().contains(&format!("'{}.t'", f.schema_name)), "{err}");
+    let result = run_increment(&mut f, false, |b, t| commit(b, t, 2, 0));
+    assert_eq!(result.unwrap(), 1);
     assert_eq!(f.a.requests_sent() - before, 2, "SCAN_MULTI and PUSH_TXN");
-    assert_eq!(row_1(&mut f.a, &f.target), [(0, 1)]);
+    assert_eq!(row_1(&mut f.a, &f.target), [(1, 1)]);
 }
 
 /// A write committed before the statement's read is inside its watermark: the
@@ -86,7 +108,7 @@ fn a_write_the_read_saw_is_no_conflict() {
     let target = Arc::clone(&f.target);
     commit(&mut f.b, &target, 1, 100);
     let before = f.a.requests_sent();
-    let result = run_increment(&mut f, |_, _| {});
+    let result = run_increment(&mut f, false, |_, _| {});
     assert_eq!(result.unwrap(), 1);
     assert_eq!(f.a.requests_sent() - before, 2, "SCAN_MULTI and PUSH_TXN");
     assert_eq!(row_1(&mut f.a, &target), [(101, 1)]);

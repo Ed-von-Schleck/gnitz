@@ -3,26 +3,26 @@
 //! committer; and the frames of a write spanning several, held until its last
 //! arrives ([`OpenWrite`]).
 
-use std::cell::RefCell;
+use std::cell::{RefCell, RefMut};
 use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use super::family::{FamilyRows, TxnFamily};
+use super::occ::CommitLog;
 use super::validate::Checks;
 use super::{Access, Shared, decode_fault, target_kind};
 use crate::catalog::CatalogEngine;
 use crate::runtime::reactor::{Budget, Charge, RecvBuf};
 use crate::runtime::sync::{AsyncRwLock, ReadGuard, WriteGuard};
 use gnitz_store::relation::RelationKind;
-use gnitz_wire::multi_frame::BLIND;
+use gnitz_wire::multi_frame::ReadBasis;
 use gnitz_wire::{ClientVerb, DecodedControl, WireConflictMode, WireFault, WireStatus};
 use gnitz_zset::repr::{CertifiedBlock, MemBatch};
 
 /// One table's write-serialization state, from the first write that locks it
 /// this boot until a durable DROP forgets it.
-#[derive(Default)]
 struct TableWrites {
     /// Write serialization. A write with an OCC check, or whose validation
     /// reads committed state (`push_reads_committed_state`), takes the write
@@ -31,19 +31,19 @@ struct TableWrites {
     /// guard of every table it writes, so such writes reach the committer
     /// concurrently and share one fsync.
     lock: AsyncRwLock,
-    /// The zone LSN the table's last accepted write this boot rode, raised by
-    /// [`Writes::committed`]; 0 until then, and for a stream, whose writes ride
-    /// no zone. OCC reads it floored at `boot_seed`.
-    commit_lsn: u64,
+    /// The keys of the table's commits this boot, raised by
+    /// [`Writes::committed`], which OCC checks a family against.
+    log: CommitLog,
 }
 
-/// The write state: each written table's lock and commit LSN, and the
+/// The write state: each written table's lock and commit log, and the
 /// validation caches.
 pub(super) struct Writes {
     tables: RefCell<FxHashMap<u64, TableWrites>>,
-    /// The SAL watermark when the executor started: every read watermark this
-    /// boot is at or above it, and every commit's zone above it.
-    boot_seed: u64,
+    /// The commit log a table starts with: none of its commits, answering for
+    /// a basis back to the boot's SAL watermark, which every read watermark
+    /// this boot is at or above, and every commit's zone above.
+    empty_log: CommitLog,
     /// The caches write validation probes less through.
     pub(super) checks: Checks,
 }
@@ -73,24 +73,42 @@ impl HeldTables {
 }
 
 impl Writes {
-    /// No table locked or written yet this boot, which started at `boot_seed`.
-    pub(super) fn new(boot_seed: u64) -> Writes {
+    /// No table locked or written yet this boot, which started at `boot_seed`;
+    /// each table's commit log holds at most `log_keys` keys.
+    pub(super) fn new(boot_seed: u64, log_keys: usize) -> Writes {
         Writes {
             tables: RefCell::default(),
-            boot_seed,
+            empty_log: CommitLog::new(boot_seed, log_keys),
             checks: Checks::new(),
         }
     }
 
+    /// `tid`'s write state, made on its first use.
+    fn table(&self, tid: u64) -> RefMut<'_, TableWrites> {
+        RefMut::map(self.tables.borrow_mut(), |tables| {
+            tables.entry(tid).or_insert_with(|| TableWrites {
+                lock: AsyncRwLock::default(),
+                log: self.empty_log.clone(),
+            })
+        })
+    }
+
     /// Record a committed write of `batch` to `tid` at commit LSN `lsn`: its
-    /// FK presence cache, then `tid`'s commit LSN, raised to `lsn`. The
-    /// committer calls it before it drops the writer's table locks, so an OCC
-    /// check of a later write to `tid` sees the raise.
+    /// FK presence cache, then its keys in `tid`'s commit log. The committer
+    /// calls it before it drops the writer's table locks, so an OCC check of a
+    /// later write to `tid` sees both.
     pub(super) fn committed(&self, tid: u64, batch: MemBatch<'_>, lsn: u64) {
         self.checks.committed(tid, batch);
-        let mut tables = self.tables.borrow_mut();
-        let t = tables.entry(tid).or_default();
-        t.commit_lsn = t.commit_lsn.max(lsn);
+        self.table(tid).log.record(batch, lsn);
+    }
+
+    /// Whether a commit after the read `family` was built from refuses it
+    /// ([`CommitLog::refuses`]); never for a blind family. The caller holds
+    /// the table's lock, so its record exists.
+    fn conflicts(&self, family: &TxnFamily) -> bool {
+        family
+            .read
+            .is_some_and(|read| self.tables.borrow()[&family.tid].log.refuses(read, family.rows.view()))
     }
 
     /// Drop relation `id`'s write state and validation caches. The caller
@@ -218,26 +236,25 @@ pub(super) async fn handle_write(
     followed: bool,
 ) -> Result<u64, WireFault> {
     let _catalog = shared.catalog_rwlock.read().await;
-    let (families, occ) = admit_write(&shared.cat(), verb, frames)?;
+    let families = admit_write(&shared.cat(), verb, frames)?;
     if verb == ClientVerb::Push && families.is_empty() {
         return Ok(0);
     }
-    commit_write(shared, families, occ, followed).await
+    commit_write(shared, families, followed).await
 }
 
 /// Commit admitted `families`, under the catalog read guard the caller holds:
-/// the table locks, the OCC checks `occ`, the validation of a write that reads
-/// committed state, and the commit.
+/// the table locks, the families' OCC checks, the validation of a write that
+/// reads committed state, and the commit.
 pub(super) async fn commit_write(
     shared: &Shared,
     mut families: Vec<TxnFamily>,
-    occ: Vec<(u64, u64)>,
     followed: bool,
 ) -> Result<u64, WireFault> {
     let (tids, exclusive, reads_committed) = {
         let cat = shared.cat();
         let reads_committed = families.iter().any(|f| cat.push_reads_committed_state(f.tid, f.mode));
-        let exclusive = reads_committed || !occ.is_empty();
+        let exclusive = reads_committed || families.iter().any(|f| f.read.is_some());
         // A shared write's table has no FK edge, so its set is the table alone.
         let tids =
             cat.write_lock_set((families.iter()).map(|f| (f.tid, exclusive && !f.rows.view().all_weights_positive())));
@@ -247,7 +264,7 @@ pub(super) async fn commit_write(
     // sets deadlock (a child INSERT and a parent DELETE among them), and each
     // once, since re-guarding a lock this task holds would hang forever.
     let writes = &shared.writes;
-    let lock = |tid| writes.tables.borrow_mut().entry(tid).or_default().lock.clone();
+    let lock = |tid| writes.table(tid).lock.clone();
     let held = if exclusive {
         let mut guards = SmallVec::with_capacity(tids.len());
         for &tid in &tids {
@@ -261,19 +278,12 @@ pub(super) async fn commit_write(
         }
         HeldTables::Shared(guards)
     };
-    // OCC: refused when a table of `occ` committed a write after its basis
-    // read. The write guard on it keeps any other commit to it from landing
-    // before this one. A table not written this boot reads as written at
-    // `boot_seed`: no basis read this boot is below it. Every table of `occ` is
-    // in `tids`, so the locking made its record, and the catalog read guard
-    // keeps it.
-    let conflict = {
-        let tables = writes.tables.borrow();
-        occ.iter()
-            .find(|&&(tid, basis)| tables[&tid].commit_lsn.max(writes.boot_seed) > basis)
-            .map(|&(tid, _)| tid)
-    };
-    if let Some(tid) = conflict {
+    // OCC: refused when a commit after a family's basis read touched what
+    // the family was built from ([`Writes::conflicts`]). The write guard on
+    // its table keeps any other commit to it from landing before this one.
+    // Every family's table is in `tids`, so the locking made its record, and
+    // the catalog read guard keeps it.
+    if let Some(tid) = families.iter().find(|f| writes.conflicts(f)).map(|f| f.tid) {
         return Err(WireFault {
             status: WireStatus::TxnConflict,
             text: format!(
@@ -297,20 +307,16 @@ pub(super) async fn commit_write(
     shared.committer.write(families, held, followed).await
 }
 
-/// A write's families in frame order, and its OCC checks: each a table and
-/// the read basis its family was built from.
-type AdmittedWrite = (Vec<TxnFamily>, Vec<(u64, u64)>);
-
-/// The families of a `verb` write of `frames`, in frame order; and the OCC
-/// checks of a `PUSH_TXN`'s. Each `PUSH_TXN` item is judged as a transactional
-/// write. The frames of a `PUSH` name one relation, token and conflict mode,
+/// The families of a `verb` write of `frames`, in frame order, a `PUSH_TXN`
+/// item's carrying the read it was built from. Each `PUSH_TXN` item is judged
+/// as a transactional write. The frames of a `PUSH` name one relation, token and conflict mode,
 /// and its stream rule names a row by its index in the whole write.
 pub(super) fn admit_write(
     cat: &CatalogEngine,
     verb: ClientVerb,
     frames: WriteFrames,
-) -> Result<AdmittedWrite, WireFault> {
-    let (mut families, mut occ) = (Vec::new(), Vec::new());
+) -> Result<Vec<TxnFamily>, WireFault> {
+    let mut families = Vec::new();
     let first = frames[0].1.hdr;
     let mut rows = 0;
     for (buf, ctrl) in frames {
@@ -320,14 +326,11 @@ pub(super) fn admit_write(
             let items = gnitz_wire::multi_frame::decode_items(frame.as_slice(), ctrl.body, ClientVerb::PushTxn)
                 .map_err(decode_fault)?;
             for item in items {
-                let (basis, tid) = (item.hdr.arg0, item.hdr.target_id);
-                let family = admit_push(cat, &frame, item, None)
+                let (read, tid) = (ReadBasis::of_item(&item.hdr), item.hdr.target_id);
+                let mut family = admit_push(cat, &frame, item, None)
                     .map_err(|e| e.in_context(format_args!("a transaction's write to relation {tid}")))?
                     .expect("a PUSH_TXN item carries a data block");
-                // A blind family's basis is one no commit exceeds: there is nothing to check.
-                if basis != BLIND {
-                    occ.push((family.tid, basis));
-                }
+                family.read = read;
                 families.push(family);
             }
             continue;
@@ -343,7 +346,7 @@ pub(super) fn admit_write(
             families.push(family);
         }
     }
-    Ok((families, occ))
+    Ok(families)
 }
 
 /// Refuse a push a stream cannot accept; `batch` is `None` for an empty delta,

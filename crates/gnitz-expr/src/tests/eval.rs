@@ -602,6 +602,67 @@ fn row_filter_keeps_the_intersection_of_its_predicate_and_its_bound() {
     }
 }
 
+/// An exclusion drops exactly the rows of its keys, on top of the predicate and
+/// the walk, and an excluded row whose verdict errs refuses nothing.
+#[test]
+fn row_filter_drops_the_rows_of_its_excluded_keys() {
+    use gnitz_wire::{KeyRange, PkColList, PkKeys};
+    let schema = schema_pk_ints(1, true);
+    let mb = fill(&schema, 100, |row, _| row as i64, |_, _| false);
+    let (pk, stride) = crate::BatchView::pk_region(&mb);
+    let key = |row: usize| &pk[row * stride..(row + 1) * stride];
+    let excluded = [0usize, 7, 8, 63, 64, 99];
+    let keys = || Some(PkKeys::from_sorted(stride, excluded.map(key).concat()));
+    let walk = KeyRange::new(PkColList::from_slice(&[0]), &[], 3, 80);
+    // 120 / v > 1: v = 0, at row 0, divides by zero.
+    let pred = result_prog(
+        vec![
+            LogicalInstr::LoadConst { val: 120, unsigned: false },
+            LogicalInstr::LoadCol { col: 1 },
+            LogicalInstr::IntArith {
+                op: IntArithOp::Div,
+                a: Reg(0),
+                b: Reg(1),
+            },
+            LogicalInstr::LoadConst { val: 1, unsigned: false },
+            LogicalInstr::Cmp { op: CmpOp::Gt, a: Reg(2), b: Reg(3) },
+        ],
+        vec![],
+    )
+    .to_blob_bytes();
+    let out = |row: &usize| !excluded.contains(row);
+    type Keep<'a> = &'a dyn Fn(usize) -> bool;
+    let cases: [(&str, &[u8], Option<&KeyRange>, Keep<'_>); 3] = [
+        ("exclusion alone", &[], None, &|row| out(&row)),
+        ("and a walk", &[], Some(&walk), &|row| {
+            out(&row) && (2..80).contains(&row)
+        }),
+        ("and a predicate", &pred, None, &|row| {
+            out(&row) && row > 0 && 120 / row > 1
+        }),
+    ];
+    for (label, pred, walk, keeps) in cases {
+        let mut f = crate::RowFilter::for_read(pred, walk, &schema, crate::OnEvalError::Refuse)
+            .unwrap()
+            .excluding(keys());
+        assert!(!f.keeps_all(), "{label}");
+        assert_eq!(
+            passing_rows(&mut f, &mb),
+            (0..100).map(keeps).collect::<Vec<_>>(),
+            "{label}"
+        );
+        assert_eq!(f.failure(), None, "{label}: the erring row is excluded");
+    }
+    // Without the exclusion, the same predicate refuses row 0.
+    let mut f = crate::RowFilter::for_read(&pred, None, &schema, crate::OnEvalError::Refuse).unwrap();
+    f.ranges(&mb);
+    assert_eq!(f.failure(), Some(EvalError::DivisionByZero));
+    assert!(
+        crate::RowFilter::default().excluding(None).keeps_all(),
+        "no exclusion drops nothing"
+    );
+}
+
 /// `ranges` rewrites the runs it returned last time, whatever their count and
 /// whatever a caller did to them: each call on one long-lived filter answers
 /// as a fresh filter does, with and without a predicate.

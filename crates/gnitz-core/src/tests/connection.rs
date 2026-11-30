@@ -1115,11 +1115,11 @@ fn push_txn_families_carry_their_own_schema_and_batch() {
         mode,
         basis,
     };
-    let blind = gnitz_wire::multi_frame::BLIND;
+    let read = Some(gnitz_wire::multi_frame::ReadBasis { lsn: 42, whole_table: true });
     let families = [
-        family(16, b0, WireConflictMode::Update, 42),
-        family(17, b1, WireConflictMode::Error, blind),
-        family(16, b2, WireConflictMode::Update, blind),
+        family(16, b0, WireConflictMode::Update, read),
+        family(17, b1, WireConflictMode::Error, None),
+        family(16, b2, WireConflictMode::Update, None),
     ];
     let payload = one_frame(Request::PushTxn(&families));
 
@@ -1127,7 +1127,11 @@ fn push_txn_families_carry_their_own_schema_and_batch() {
     let decoded = gnitz_wire::multi_frame::decode_items(&payload, ctrl.body, ClientVerb::PushTxn).unwrap();
     assert_eq!(decoded.len(), families.len());
     for (fam, want) in decoded.iter().zip(&families) {
-        let got = (fam.hdr.target_id, fam.hdr.flags.conflict_mode, fam.hdr.arg0);
+        let got = (
+            fam.hdr.target_id,
+            fam.hdr.flags.conflict_mode,
+            gnitz_wire::multi_frame::ReadBasis::of_item(&fam.hdr),
+        );
         assert_eq!(got, (want.target.tid, want.mode, want.basis));
         assert_eq!(&payload[fam.blob.clone()], schema.shape_record());
         assert_eq!(frame_data(&payload, fam, &schema).as_ref(), Some(&*want.batch));
@@ -1245,7 +1249,7 @@ fn a_write_within_the_ceiling_is_the_wire_encoders_frame() {
         target: 3.into(),
         batch: Arc::new(batch),
         mode: WireConflictMode::Update,
-        basis: 0,
+        basis: None,
     };
     let families = [
         family(batch_b(&[1, 2])),
@@ -1267,7 +1271,7 @@ fn a_write_within_the_ceiling_is_the_wire_encoders_frame() {
         .map(|f| gnitz_wire::multi_frame::FrameItem {
             target: f.target,
             conflict_mode: f.mode,
-            basis: f.basis,
+            basis: gnitz_wire::multi_frame::BLIND,
             blob: f.batch.schema().shape_record(),
             data: f.batch.regions(),
         })

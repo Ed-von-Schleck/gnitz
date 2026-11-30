@@ -139,6 +139,7 @@ pub(crate) fn sql_results(py: Python<'_>, results: Vec<SqlResult>) -> PyResult<V
             SqlResult::TransactionStarted => ("TransactionStarted", None),
             SqlResult::TransactionCommitted { lsn } => ("TransactionCommitted", Some(("lsn", lsn.into_py_any(py)?))),
             SqlResult::TransactionRolledBack => ("TransactionRolledBack", None),
+            SqlResult::Savepoint { .. } => ("Savepoint", None),
         };
         let d = PyDict::new(py);
         d.set_item(pyo3::intern!(py, "type"), PyString::intern(py, kind))?;

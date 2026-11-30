@@ -126,6 +126,13 @@ fn a_pset_value_completes_from_the_option_it_follows() {
 }
 
 #[test]
+fn a_set_value_completes_from_the_variable_it_follows() {
+    assert_eq!(values("\\set ON_"), vec!["ON_ERROR_ROLLBACK"]);
+    assert_eq!(values("\\set ON_ERROR_ROLLBACK "), vec!["interactive", "off", "on"]);
+    assert!(values("\\set NOPE ").is_empty());
+}
+
+#[test]
 fn di_completes_index_names() {
     assert_eq!(values("\\di ord"), vec!["orders_customer"]);
 }

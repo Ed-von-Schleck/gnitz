@@ -11,7 +11,7 @@
 //! | Verb         | Item header                                              | Sections                  |
 //! |--------------|----------------------------------------------------------|---------------------------|
 //! | `DDL_TXN`    | `target_id` = system family                              | data block                |
-//! | `PUSH_TXN`   | `target_id`; `flags.conflict_mode`; `arg0` = basis; `arg1` = descriptor token | blob = shape record; data block |
+//! | `PUSH_TXN`   | `target_id`; `flags.conflict_mode`, `flags.whole_read`; `arg0` = basis; `arg1` = descriptor token | blob = shape record; data block |
 //! | `SCAN_MULTI` | `target_id`; `arg0` = reply layout digest; `arg1` = descriptor token | blob = `ReadSpec` |
 //! | `DELTA_POLL` | `target_id` = view (≠ 0); `arg0` = reply layout digest; `arg1` = descriptor token | blob = cursor tag, after_tick, `ReadSpec` |
 //!
@@ -36,9 +36,49 @@ use std::fmt;
 use std::num::NonZeroU64;
 use std::ops::Range;
 
-/// The basis of a `PUSH_TXN` family built from no read. No read reports it, and
+/// The `arg0` of a `PUSH_TXN` item built from no read. No read reports it, and
 /// no commit exceeds it.
 pub const BLIND: u64 = u64::MAX;
+
+/// The read a `PUSH_TXN` family was built from, which COMMIT's OCC check
+/// reads; a family built from no read carries none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadBasis {
+    /// The read's watermark.
+    pub lsn: u64,
+    /// The read covered the whole table, so a commit to any row of it after
+    /// `lsn` refuses the family, not only one to a key the family writes.
+    pub whole_table: bool,
+}
+
+impl ReadBasis {
+    /// The basis of a family holding writes built from `a` and from `b`: the
+    /// older read, whole where either was.
+    pub fn merge(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+        match (a, b) {
+            (Some(a), Some(b)) => Some(ReadBasis {
+                lsn: a.lsn.min(b.lsn),
+                whole_table: a.whole_table || b.whole_table,
+            }),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Carry `basis` in a `PUSH_TXN` item's header: `arg0` is its watermark,
+    /// or [`BLIND`], and `flags.whole_read` its `whole_table`.
+    pub fn stamp(basis: Option<Self>, hdr: &mut ControlHeader) {
+        hdr.arg0 = basis.map_or(BLIND, |b| b.lsn);
+        hdr.flags.whole_read = basis.is_some_and(|b| b.whole_table);
+    }
+
+    /// The basis a `PUSH_TXN` item's header carries ([`Self::stamp`]).
+    pub fn of_item(hdr: &ControlHeader) -> Option<Self> {
+        (hdr.arg0 != BLIND).then_some(ReadBasis {
+            lsn: hdr.arg0,
+            whole_table: hdr.flags.whole_read,
+        })
+    }
+}
 
 /// One family of a `PUSH_TXN` or `DDL_TXN`: the relation it writes, a
 /// `PUSH_TXN` family's conflict mode, basis and shape record, and its rows.

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{CommandFactory, FromArgMatches, Parser};
-use gnitz_cli::{Expanded, Flow, Format, Options, Settings, Shell};
+use gnitz_cli::{Expanded, Flow, Format, OnErrorRollback, Options, Settings, Shell};
 
 mod local;
 
@@ -137,6 +137,7 @@ fn main() -> ExitCode {
         color,
         interactive,
         stop_on_error: !cli.continue_on_error,
+        on_error_rollback: OnErrorRollback::Off,
         interrupt,
     };
     let mut shell = match Shell::connect(options) {

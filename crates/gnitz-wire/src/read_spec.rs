@@ -1,6 +1,6 @@
-//! ReadSpec — an ad-hoc bounded read: a bound, a predicate, then a sink (rows or a
-//! fold). The master routes a request blob by `peek_bound`; the worker's `decode`
-//! is the trust boundary.
+//! ReadSpec — an ad-hoc bounded read: a bound, the keys it excludes, a
+//! predicate, then a sink (rows or a fold). The master routes a request blob by
+//! `peek_bound`; the worker's `decode` is the trust boundary.
 
 use std::num::NonZeroU64;
 use std::ops::Range;
@@ -89,11 +89,17 @@ pub enum ReadBound {
     PkSet(PkKeys),
 }
 
-/// A parameterized bounded scan: bound → predicate → sink (row forwarding or
-/// aggregate fold), executed on the workers over one merged partition cursor.
+/// A parameterized bounded scan: bound → excluded keys → predicate → sink (row
+/// forwarding or aggregate fold), executed on the workers over one merged
+/// partition cursor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadSpec {
     pub bound: ReadBound,
+    /// OPK keys at the source's `pk_stride` whose rows the read drops before
+    /// the predicate sees them: the keys a client transaction has written,
+    /// whose rows it supplies itself. `None` excludes nothing; a list is never
+    /// empty.
+    pub exclude: Option<PkKeys>,
     /// Compiled predicate over the SOURCE schema ("EXPR" blob). Empty = the
     /// bound is exact and no residual filter runs.
     pub predicate: Vec<u8>,
@@ -105,15 +111,17 @@ impl ReadSpec {
     pub fn all_rows(bound: ReadBound) -> Self {
         ReadSpec {
             bound,
+            exclude: None,
             predicate: Vec::new(),
             sink: ReadSink::all_rows(),
         }
     }
 
-    /// Whether this is the relation whole: nothing bounded, filtered, mapped,
-    /// cut or folded.
+    /// Whether this is the relation whole: nothing bounded, excluded, filtered,
+    /// mapped, cut or folded.
     pub fn is_whole(&self) -> bool {
         matches!(self.bound, ReadBound::None)
+            && self.exclude.is_none()
             && self.predicate.is_empty()
             && matches!(
                 self.sink,
@@ -132,9 +140,13 @@ impl ReadSpec {
             ReadBound::Range(r) => 32 * r.spans().len(),
             ReadBound::None => 0,
         };
-        let mut w = Writer::with_capacity(64 + self.predicate.len() + keys + map);
+        let excluded = self.exclude.as_ref().map_or(0, |k| k.as_bytes().len());
+        let mut w = Writer::with_capacity(64 + self.predicate.len() + keys + excluded + map);
 
-        w.put(&self.bound).bytes32(&self.predicate).put(&self.sink.map);
+        w.put(&self.bound)
+            .put(&self.exclude)
+            .bytes32(&self.predicate)
+            .put(&self.sink.map);
 
         match &self.sink.kind {
             // `k`, or `0` for no cut; only a cut carries an order list.
@@ -149,6 +161,11 @@ impl ReadSpec {
     pub fn decode(buf: &[u8]) -> Result<ReadSpec, String> {
         decode_all(buf, "read_spec", |r| {
             let bound = r.get()?;
+
+            let exclude: Option<PkKeys> = r.get()?;
+            if exclude.as_ref().is_some_and(PkKeys::is_empty) {
+                return Err("an exclusion lists no key".to_string());
+            }
 
             let predicate = r.bytes32()?.to_vec();
 
@@ -167,6 +184,7 @@ impl ReadSpec {
 
             Ok(ReadSpec {
                 bound,
+                exclude,
                 predicate,
                 sink: ReadSink { map, kind },
             })

@@ -226,6 +226,7 @@ pub(crate) fn cut(k: u64, order: Vec<OrderKey>) -> Option<RowsCut> {
 pub(crate) fn rows_spec(map: Option<ComputeMap>, cut: Option<RowsCut>) -> ReadSpec {
     ReadSpec {
         bound: ReadBound::None,
+        exclude: None,
         predicate: Vec::new(),
         sink: ReadSink { map, kind: SinkKind::Rows { cut } },
     }

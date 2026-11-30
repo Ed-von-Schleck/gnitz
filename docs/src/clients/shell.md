@@ -48,6 +48,7 @@ in `=*>` inside a transaction, and in `=!>` inside an aborted one.
 | `\x [on\|off\|auto]` | Expanded output. |
 | `\a` | Toggle aligned and unaligned output. |
 | `\pset [OPTION [VALUE]]` | Show or set output options. |
+| `\set [NAME [VALUE]]` | Show the variables, or show or set one; see [below](#on_error_rollback). |
 | `\timing [on\|off]` | Time each statement. |
 | `\o [FILE]` | Send results to `FILE`, or back to the terminal. |
 | `\i FILE` | Run the commands in `FILE`. |
@@ -56,6 +57,16 @@ in `=*>` inside a transaction, and in `=!>` inside an aborted one.
 | `\! [COMMAND]` | Run a shell command. |
 | `\dump DIR`, `\restore DIR` | Dump the database into `DIR`, or restore a dump; see [Backup and upgrades](../ops/backup.md#dumps). |
 | `\backup NAME` | Have the server make a [backup](../ops/backup.md#backups) named `NAME`. |
+
+## `ON_ERROR_ROLLBACK`
+
+`\set ON_ERROR_ROLLBACK on` makes a failed statement inside a transaction
+fail alone, as in `psql`: each statement in a transaction runs under a
+[savepoint](../sql/writes.md#savepoints) of its own, which a failure rolls back
+to, so the transaction stays open and unaborted. `interactive` does so only in
+an interactive session, not in a script; `off`, the default, lets a failure
+abort the transaction. A broken key, `UNIQUE` or foreign key is still
+reported by the `COMMIT`.
 
 ## Watching a view
 

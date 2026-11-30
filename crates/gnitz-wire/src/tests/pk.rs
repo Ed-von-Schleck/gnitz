@@ -182,6 +182,18 @@ fn pk_keys_decode_inline_and_heap() {
     assert!(PkKeys::checked(8, &u64_keys([1, 1])).is_err());
 }
 
+/// `contains` finds every listed key and nothing between, before or after them,
+/// in a list of any length.
+#[test]
+fn pk_keys_contain_exactly_their_keys() {
+    for n in [0u64, 1, 2, 3, 64] {
+        let k = PkKeys::from_sorted(8, u64_keys((0..n).map(|i| 2 * i + 1)));
+        for v in 0..2 * n + 2 {
+            assert_eq!(k.contains(&u64_keys([v])), v % 2 == 1 && v < 2 * n, "n {n}, key {v}");
+        }
+    }
+}
+
 /// An inline list shrinks in place, down to empty.
 #[test]
 fn pk_keys_retain_inline_to_empty() {

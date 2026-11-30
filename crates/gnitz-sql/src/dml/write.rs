@@ -112,6 +112,7 @@ pub(crate) async fn execute_write(client: &mut GnitzClient, plan: WritePlan) -> 
                 bound: ReadBound::PkSet(rows.pk_keys()),
                 predicate: Vec::new(),
                 keys: set.is_none(),
+                whole_table: false,
             };
             let count = client
                 .read_modify_write(read, |held| resolve_conflicts(rows, held, set.as_deref_mut()))
@@ -124,6 +125,7 @@ pub(crate) async fn execute_write(client: &mut GnitzClient, plan: WritePlan) -> 
                 bound,
                 predicate,
                 keys: false,
+                whole_table: false,
             };
             let count = client
                 .read_modify_write(read, |held| apply_set(&mut set, held, None))
@@ -136,6 +138,7 @@ pub(crate) async fn execute_write(client: &mut GnitzClient, plan: WritePlan) -> 
                 bound,
                 predicate,
                 keys: true,
+                whole_table: false,
             };
             let count = client
                 .read_modify_write(read, |held| {

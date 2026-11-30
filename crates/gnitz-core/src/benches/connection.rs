@@ -22,7 +22,7 @@ fn push_encode_bench() {
                     target,
                     batch: Arc::clone(&batch),
                     mode: WireConflictMode::Update,
-                    basis: 0,
+                    basis: None,
                 };
                 out.clear();
                 e += counter

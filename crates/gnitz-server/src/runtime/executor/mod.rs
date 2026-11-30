@@ -20,6 +20,7 @@ mod committer;
 mod ddl;
 mod delta;
 mod family;
+mod occ;
 mod read;
 mod snapshot;
 mod tick;
@@ -107,7 +108,7 @@ impl Shared {
             dispatcher,
             committer,
             catalog_rwlock: AsyncRwLock::default(),
-            writes: Writes::new(boot_seed),
+            writes: Writes::new(boot_seed, occ::log_keys()),
             feeds,
             hello_timeout,
             last_snapshot: Cell::new(0),

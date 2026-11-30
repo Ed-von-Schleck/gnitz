@@ -14,7 +14,7 @@ use gnitz_wire::{FkAction, RelClass, TypeCode, qualified_key};
 
 use crate::editor::{KEY_HELP, editor, editor_command};
 use crate::render::{Weights, render};
-use crate::settings::{Expanded, Format, Setting, Settings, choose, name_of};
+use crate::settings::{Expanded, Format, Setting, Settings, Variable, choose, name_of};
 use crate::shell::{Failed, Flow, Shell, command_from_env};
 use crate::value::Rows;
 
@@ -34,6 +34,8 @@ pub enum ArgKind {
     Setting,
     /// A value of that setting.
     Value(Setting),
+    /// A [`Variable`]'s name, then that variable's value.
+    Variable,
     Path,
 }
 
@@ -225,6 +227,13 @@ pub const COMMANDS: &[MetaCommand] = &[
         help: "show the output options, or show or set one",
         arg: ArgKind::Setting,
         run: |sh, c| sh.pset(c.rest),
+    },
+    MetaCommand {
+        names: &["\\set"],
+        args: "[NAME [VALUE]]",
+        help: "show the variables, or show or set one",
+        arg: ArgKind::Variable,
+        run: |sh, c| sh.set_variable(c.rest),
     },
     MetaCommand {
         names: &["\\timing"],
@@ -440,6 +449,26 @@ impl Shell {
         };
         let setting = choose::<Setting>(option).or_else(|e| self.fail(format!("\\pset: {e}")))?;
         self.set_option(setting, rest[option.len()..].trim())
+    }
+
+    /// `\set`: every variable, or the one `rest` names, set to the rest of the
+    /// line when there is one.
+    fn set_variable(&mut self, rest: &str) -> Result<Flow, Failed> {
+        let Some(name) = rest.split_whitespace().next() else {
+            let rows = Variable::value_variants()
+                .iter()
+                .map(|v| [name_of(v), v.show(&self.options)]);
+            let rows = Rows::of(&[("Name", TypeCode::String), ("Value", TypeCode::String)], rows);
+            self.print_rows(&rows);
+            return Ok(Flow::Continue);
+        };
+        let variable = choose::<Variable>(name).or_else(|e| self.fail(format!("\\set: {e}")))?;
+        let value = rest[name.len()..].trim();
+        if !value.is_empty() {
+            (variable.set(&mut self.options, value)).or_else(|e| self.fail(format!("{}: {e}", name_of(&variable))))?;
+        }
+        self.status(&format!("{} is {}.", name_of(&variable), variable.show(&self.options)));
+        Ok(Flow::Continue)
     }
 
     fn list(&mut self, pattern: &str, keep: fn(RelClass) -> bool) -> Result<Flow, Failed> {

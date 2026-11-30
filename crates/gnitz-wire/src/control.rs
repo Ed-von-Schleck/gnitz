@@ -209,6 +209,7 @@ impl DecodedControl {
                     || self.data.is_some()
                     || hdr.target_id != 0
                     || hdr.flags.conflict_mode != WireConflictMode::default()
+                    || hdr.flags.whole_read
                 {
                     return Err("a multi-item frame carries nothing but its items");
                 }
@@ -461,14 +462,19 @@ pub(crate) struct Sections {
     /// Whether `flags.conflict_mode` is read: the frame pushes rows to a user
     /// relation.
     pub(crate) conflict_mode: bool,
+    /// Whether `flags.whole_read` is read: the frame carries a read basis.
+    pub(crate) whole_read: bool,
 }
 
 impl Sections {
-    /// Refuse a frame carrying a section or a conflict mode its verb never
-    /// reads, or lacking a section its verb requires.
+    /// Refuse a frame carrying a section or a flag its verb never reads, or
+    /// lacking a section its verb requires.
     pub(crate) fn check(self, ctrl: &DecodedControl) -> Result<(), &'static str> {
         if !self.conflict_mode && ctrl.hdr.flags.conflict_mode != WireConflictMode::default() {
             return Err("a conflict mode on a request that pushes nothing");
+        }
+        if !self.whole_read && ctrl.hdr.flags.whole_read {
+            return Err("a whole-relation read on a request that carries no read basis");
         }
         let blob = !ctrl.blob.is_empty();
         if !self.blob.admits(blob) {
@@ -540,7 +546,13 @@ impl VerbShape {
             ClientVerb::DeltaPoll => (Must, Never, false, items(usize::MAX, true)),
         };
         VerbShape {
-            sections: Sections { blob, data, conflict_mode },
+            // Only a `PUSH_TXN` item carries a read basis.
+            sections: Sections {
+                blob,
+                data,
+                conflict_mode,
+                whole_read: matches!(verb, ClientVerb::PushTxn),
+            },
             items,
             spans: matches!(verb, ClientVerb::Push | ClientVerb::PushTxn),
         }
@@ -557,8 +569,9 @@ impl VerbShape {
 /// Bit 16 says a data block follows the blob; the frame codec sets and reads it,
 /// so `pack` leaves it clear and `unpack` ignores it.
 ///
-/// A request sets `verb`, on a push `conflict_mode`, and on a write spanning
-/// several frames `continuation`; the other fields are a reply's, and
+/// A request sets `verb`, on a push `conflict_mode`, on a `PUSH_TXN` item
+/// `whole_read`, and on a write spanning several frames `continuation`; the
+/// other fields are a reply's, and
 /// [`DecodedControl::client_verb`] refuses a request setting one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WireFlags {
@@ -574,17 +587,22 @@ pub struct WireFlags {
     pub scan_last: bool,
     /// Bits 19-20.
     pub lane: WireLane,
+    /// Bit 21: on a `PUSH_TXN` item, the read its basis comes from covered
+    /// the whole relation, so a commit to any row of the relation after the
+    /// basis refuses the item, not only one to a key the item writes.
+    pub whole_read: bool,
 }
 
 const CONFLICT_MODE_SHIFT: u32 = 8;
 const CONTINUATION_SHIFT: u32 = 17;
 const SCAN_LAST_SHIFT: u32 = 18;
 const LANE_SHIFT: u32 = 19;
+const WHOLE_READ_SHIFT: u32 = 21;
 
 /// The bits a field occupies, contiguous from bit 0: `verb` and
 /// `conflict_mode` (0-15), the data block bit (16), `continuation` (17),
-/// `scan_last` (18) and the two `lane` bits (19-20).
-const DEFINED_BITS: u64 = crate::low_bits_mask(21);
+/// `scan_last` (18), the two `lane` bits (19-20) and `whole_read` (21).
+const DEFINED_BITS: u64 = crate::low_bits_mask(22);
 /// Every bit no field occupies.
 const RESERVED_BITS: u64 = !DEFINED_BITS;
 
@@ -599,6 +617,7 @@ impl WireFlags {
             | (self.continuation as u64) << CONTINUATION_SHIFT
             | (self.scan_last as u64) << SCAN_LAST_SHIFT
             | (self.lane as u64) << LANE_SHIFT
+            | (self.whole_read as u64) << WHOLE_READ_SHIFT
     }
 
     /// Rejects a word naming a verb or mode this build does not define, or setting a
@@ -618,6 +637,7 @@ impl WireFlags {
             continuation: bit(CONTINUATION_SHIFT),
             scan_last: bit(SCAN_LAST_SHIFT),
             lane: WireLane::from_wire(((w >> LANE_SHIFT) & 3) as u8).ok_or("flags: unknown lane")?,
+            whole_read: bit(WHOLE_READ_SHIFT),
         })
     }
 }

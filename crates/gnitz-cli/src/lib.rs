@@ -19,5 +19,5 @@ mod value;
 mod watch;
 
 pub use editor::run as repl;
-pub use settings::{Expanded, Format, Settings};
+pub use settings::{Expanded, Format, OnErrorRollback, Settings};
 pub use shell::{Failed, Flow, Options, Shell};

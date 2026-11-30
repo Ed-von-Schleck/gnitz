@@ -8,7 +8,7 @@ use super::*;
 use crate::ClientTransport;
 use crate::transport::poll_fd;
 use crate::write_frames::PushFamily;
-use gnitz_wire::multi_frame::BLIND;
+use gnitz_wire::multi_frame::ReadBasis;
 use gnitz_wire::{ClientVerb, ControlHeader, Target, WireStatus, append_frame, peek_control_block};
 
 /// The session's writes cut into frames of this many bytes: a few hundred
@@ -93,7 +93,7 @@ fn a_push_txn_over_several_frames_commits_every_family() {
         target: tid.into(),
         batch: Arc::new(batch),
         mode: WireConflictMode::Error,
-        basis: BLIND,
+        basis: None,
     };
     let families = [family(t1, rows(&schema, 0..3_000)), family(t2, rows(&schema, 0..4_000))];
     answer(&mut s, Request::PushTxn(&families)).unwrap();
@@ -120,10 +120,11 @@ fn an_occ_conflict_in_the_last_frame_refuses_the_whole_txn() {
         mode: WireConflictMode::Update,
         basis,
     };
-    // Read before the push above: basis 1 is past by every commit.
+    // Read before the push above, which wrote the family's key: basis 1 is
+    // past by every commit.
     let families = [
-        family(t1, rows(&schema, 0..3_000), BLIND),
-        family(t2, rows(&schema, [1]), 1),
+        family(t1, rows(&schema, 0..3_000), None),
+        family(t2, rows(&schema, [0]), Some(ReadBasis { lsn: 1, whole_table: false })),
     ];
     let e = answer(&mut s, Request::PushTxn(&families)).expect_err("a stale basis");
     assert!(

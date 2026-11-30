@@ -42,6 +42,7 @@ a dict told apart by its `"type"`:
 | `"RowsAffected"` | `count` |
 | `"Ddl"` | — |
 | `"TransactionStarted"`, `"TransactionCommitted"`, `"TransactionRolledBack"` | `lsn` for a commit: its position in the server's log |
+| `"Savepoint"` | — |
 
 ```python
 conn.execute_sql("""
@@ -126,12 +127,37 @@ with conn.transaction() as txn:
     txn.execute_sql("UPDATE orders SET amount = 0 WHERE id = 1")
 ```
 
-A clean exit commits, an exception rolls back. A statement that fails inside
+A clean exit commits, an exception rolls back. A `SELECT` inside the block
+sees its writes, as in [SQL](../sql/writes.md#transactions); a `scan` reads
+committed rows only. SQL's `COMMIT` or `ROLLBACK` inside the block ends its
+transaction, and a clean exit then raises `GnitzRefusedError`: it has no
+transaction to commit, and a write after the SQL statement was written at
+once. A statement that fails inside
 the block aborts the transaction, as in [SQL](../sql/writes.md#transactions):
 later statements and pushes are refused, and the clean exit raises with
 nothing written.
 A commit that conflicts with another client's write raises
 `gnitz.GnitzConflictError` with nothing written; run the transaction again.
+
+A `transaction()` block entered inside another is a
+[savepoint](../sql/writes.md#savepoints) of the open transaction: a clean exit
+keeps its writes for the outer block to commit, and an exception discards only
+its own writes and leaves the transaction open.
+
+```python
+with conn.transaction():
+    conn.execute_sql("INSERT INTO orders VALUES (2, 'bob', 10)")
+    try:
+        with conn.transaction():
+            conn.execute_sql("INSERT INTO orders VALUES (3, 'eve', 20)")
+            check_credit("eve")  # raises CreditError
+    except CreditError:
+        pass  # order 3 is discarded; order 2 commits
+```
+
+A broken key, `UNIQUE` or foreign key raises at the outermost block's commit,
+not inside the block that made it, as in
+[SQL](../sql/writes.md#transactions).
 
 ## Errors
 

@@ -185,7 +185,7 @@ pub(crate) fn plan_read(query: &Query, cat: &dyn Catalog) -> Result<ReadPlan, Gn
     let read = |sink| SpecRead {
         name,
         desc: Arc::clone(&desc),
-        spec: ReadSpec { bound, predicate, sink },
+        spec: ReadSpec { bound, exclude: None, predicate, sink },
     };
     let (case, schema, order) = match shape {
         AdhocShape::Fold { pieces, is_distinct } => {
@@ -246,7 +246,10 @@ pub(crate) fn plan_read(query: &Query, cat: &dyn Catalog) -> Result<ReadPlan, Gn
 // ---------------------------------------------------------------------------
 
 /// Run one planned `SELECT`, reading local-first: a relation the client's copy
-/// holds is answered off it, and every other one over the wire.
+/// holds is answered off it, and every other one over the wire. Inside a
+/// transaction the read sees the transaction's own writes: its rows of a table
+/// it wrote come back as one more partial, which the fold's finish and the
+/// result cut take with the workers'.
 pub(crate) async fn execute_select(client: &mut GnitzClient, plan: ReadPlan) -> Result<SqlResult, GnitzSqlError> {
     let ReadPlan { case, schema, cut } = plan;
     if cut.keeps_nothing() {
@@ -258,14 +261,14 @@ pub(crate) async fn execute_select(client: &mut GnitzClient, plan: ReadPlan) -> 
     let (batch, lsn) = match case {
         ReadCase::Constant { row } => (row, None),
         ReadCase::Rows { read, .. } => {
-            let reply = client.scan_spec(&*read.desc, read.spec, &schema).await?;
+            let reply = client.txn_scan_spec(&read.desc, read.spec, &schema).await?;
             (reply.batch, reply.lsn)
         }
         ReadCase::Fold { read, mut finish, .. } => {
             // A wire error (the per-worker group cap included) is hard: the fold is
             // mid-flight on the workers and cannot fall back.
             let partial = client
-                .scan_spec(&*read.desc, read.spec, finish.partial_schema())
+                .txn_scan_spec(&read.desc, read.spec, finish.partial_schema())
                 .await?;
             (finish.finish(partial.batch)?, partial.lsn)
         }

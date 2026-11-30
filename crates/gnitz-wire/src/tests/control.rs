@@ -11,6 +11,7 @@ fn probe_header() -> ControlHeader {
             continuation: true,
             scan_last: true,
             lane: WireLane::SyncAnswer,
+            whole_read: true,
         },
         arg0: 0xDDDD_EEEE_FFFF_0011,
         arg1: 0xAA_BB_CC_DD_EE_FF_00_11,
@@ -126,7 +127,8 @@ fn client_verb_refuses_sections_the_verb_does_not_carry() {
 /// A client frame carries no status and no reply flag but `continuation` on a
 /// write's frame, and sets a conflict mode only where its verb's shape reads
 /// one, never on a multi-item prologue; a multi-item prologue sets no argument
-/// but a `DELTA_POLL`'s `arg0`.
+/// but a `DELTA_POLL`'s `arg0`. No frame sets `whole_read`, which only a
+/// `PUSH_TXN` item carries.
 #[test]
 fn client_verb_refuses_a_header_word_the_verb_does_not_carry() {
     let verdict = |hdr: ControlHeader| {
@@ -174,6 +176,8 @@ fn client_verb_refuses_a_header_word_the_verb_does_not_carry() {
             !multi && VerbShape::of(verb).sections.conflict_mode,
             "{verb:?} conflict mode"
         );
+        let flags = WireFlags { whole_read: true, ..hdr.flags };
+        assert!(verdict(ControlHeader { flags, ..hdr }).is_err(), "{verb:?} whole_read");
         assert_eq!(
             verdict(ControlHeader { arg1: 1, ..hdr }).is_ok(),
             !multi,
@@ -213,13 +217,14 @@ fn peek_rejects_an_unreadable_header_word() {
 fn wire_flags_roundtrip_every_combination() {
     for verb in ClientVerb::ALL.iter().copied().map(Some).chain([None]) {
         for &conflict_mode in WireConflictMode::ALL {
-            for (bits, &lane) in (0..4u8).flat_map(|bits| WireLane::ALL.iter().map(move |l| (bits, l))) {
+            for (bits, &lane) in (0..8u8).flat_map(|bits| WireLane::ALL.iter().map(move |l| (bits, l))) {
                 let f = WireFlags {
                     verb,
                     conflict_mode,
                     continuation: bits & 1 != 0,
                     scan_last: bits & 2 != 0,
                     lane,
+                    whole_read: bits & 4 != 0,
                 };
                 assert_eq!(WireFlags::unpack(f.pack()), Ok(f), "{f:?}");
             }
@@ -239,7 +244,7 @@ fn wire_flags_reject_unknown() {
         ..Default::default()
     }
     .pack();
-    for bit in 21..64 {
+    for bit in 22..64 {
         assert_eq!(
             WireFlags::unpack(verb | 1 << bit),
             Err("flags: reserved bits set"),

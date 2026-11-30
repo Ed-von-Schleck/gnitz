@@ -98,3 +98,41 @@ fn an_open_write_past_the_shared_limit_releases_every_frame() {
     let why = w.finish().err().expect("refused");
     assert!(why.text.contains("decode error"), "{}", why.text);
 }
+
+/// An `Update` family of table 7 holding the keys `pks`.
+fn family_of(pks: &[u64]) -> TxnFamily {
+    let rows: Vec<(u64, i64, i64)> = pks.iter().map(|&pk| (pk, 1, 0)).collect();
+    let batch = make_batch(&make_schema_u64_i64(), &rows);
+    TxnFamily::new(7, Update, FamilyRows::Built(batch))
+}
+
+/// A family conflicts with a commit after its basis that wrote one of its keys,
+/// and with none that wrote only other keys; after a read of the whole table,
+/// with any commit to it. A basis below the boot seed, or below a commit the
+/// table's log dropped, conflicts with any commit to the table after it.
+#[test]
+fn a_family_conflicts_with_a_later_commit_of_its_keys() {
+    let writes = Writes::new(100, 2);
+    writes.table(7);
+    let conflicts = |pks: &[u64], lsn, whole_table| {
+        let mut family = family_of(pks);
+        family.read = Some(ReadBasis { lsn, whole_table });
+        writes.conflicts(&family)
+    };
+    assert!(!conflicts(&[1], 100, false), "no commit this boot");
+    assert!(!conflicts(&[1], 100, true), "no commit this boot");
+    assert!(conflicts(&[1], 99, false), "a basis from before the boot");
+
+    writes.committed(7, family_of(&[1]).rows.view(), 110);
+    assert!(conflicts(&[1], 105, false), "the same key");
+    assert!(conflicts(&[3, 1], 105, false), "one of its keys");
+    assert!(!conflicts(&[2], 105, false), "another key");
+    assert!(conflicts(&[2], 105, true), "a whole-table read");
+    assert!(!conflicts(&[1], 110, true), "the read saw the commit");
+
+    // Two keys held: the commit at 110 is dropped.
+    writes.committed(7, family_of(&[3, 4]).rows.view(), 120);
+    assert!(conflicts(&[2], 105, false), "a basis older than the log");
+    assert!(!conflicts(&[2], 110, false), "the log answers from its horizon");
+    assert!(conflicts(&[4], 110, false));
+}

@@ -142,6 +142,7 @@ fn scan_spec_bench() {
         for (sink, sink_spec, want) in &sinks {
             let spec = ReadSpec {
                 bound: ReadBound::None,
+                exclude: None,
                 predicate: predicate.clone(),
                 sink: sink_spec.clone(),
             };
@@ -217,6 +218,7 @@ fn scan_spec_bench() {
     assert_eq!((table_shards(table).len(), table.runs().count()), (1, 2));
     let spec = ReadSpec {
         bound: ReadBound::None,
+        exclude: None,
         predicate: lt(1, 256),
         sink: ReadSink::all_rows(),
     };

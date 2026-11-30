@@ -102,6 +102,35 @@ def test_read_your_writes_reads_this_clients_write_back(client, server, mirror_o
     assert mirror.requests_sent == before, "the alias read went upstream"
 
 
+def test_a_transaction_refuses_a_copy_of_a_view_over_what_it_wrote(client, mirror):
+    """Inside a transaction a copy is refused as its view upstream is: a mirrored
+    view, and an alias of it, reaching a table the transaction has written. A
+    copy over tables it has not written answers as before, and the refusal
+    aborts the transaction."""
+    fed_view(client)
+    churn(client, 1, 40)
+    mirror.mirror_view("f")
+    sql = "SELECT id, v FROM f WHERE v % 2 = 0"
+    mirror.mirror_subscription("even", sql)
+    mirror.sync()
+
+    mirror.execute_sql("BEGIN; INSERT INTO u VALUES (900, 900, 1)")
+    assert bag(rows(mirror, "SELECT * FROM f")) == bag(rows(client, "SELECT * FROM f"))
+    assert bag(rows(mirror, "SELECT * FROM _local.even")) == bag(rows(client, sql))
+    mirror.execute_sql("ROLLBACK")
+
+    for read in ("SELECT * FROM f", "SELECT * FROM _local.even"):
+        mirror.execute_sql("BEGIN; INSERT INTO t VALUES (900, 900, 'x')")
+        with pytest.raises(gnitz.GnitzRefusedError,
+                           match=r"cannot read view '[^']*\.f' inside this transaction.*"
+                                 r"this transaction has written '[^']*\.t'"):
+            rows(mirror, read)
+        with pytest.raises(gnitz.GnitzRefusedError, match="current transaction is aborted"):
+            rows(mirror, "SELECT * FROM t")
+        mirror.execute_sql("ROLLBACK")
+    assert bag(rows(mirror, "SELECT * FROM t WHERE id = 900")) == {}
+
+
 def test_what_the_copy_does_not_hold_is_read_upstream(client, mirror):
     """Locality's falsifiable other half: a relation the handle does not hold,
     and a view it has forgotten, issue requests and stay correct."""

@@ -6,7 +6,7 @@
 
 use std::ops::Range;
 
-use gnitz_wire::{FixedInt, KeyRange, TypeCode};
+use gnitz_wire::{FixedInt, KeyRange, PkKeys, TypeCode};
 
 use crate::map::{Emit, EmitStore};
 use crate::morsel::{Evaluator, MorselOut, NULL_WORDS_PER_REG};
@@ -88,11 +88,15 @@ struct FilterEval {
     result_reg: usize,
 }
 
-/// Which rows of a batch survive a predicate and a range walk, either optional.
+/// Which rows of a batch survive a predicate, a range walk and a key exclusion,
+/// each optional.
 #[derive(Clone, Default)]
 pub struct RowFilter {
     pred: Option<FilterEval>,
     walk: Option<RangeMembership>,
+    /// Keys at the batch's `pk_stride` whose rows are dropped, as the walk drops
+    /// the rows outside it.
+    exclude: Option<PkKeys>,
     /// One bit per row of the batch being filtered.
     words: Vec<u64>,
     /// The first evaluation error a verdict of a row inside the walk met.
@@ -122,9 +126,17 @@ impl RowFilter {
         Ok(f)
     }
 
-    /// Whether every row survives: no predicate and no walk.
+    /// This filter, dropping besides every row whose PK is one of `keys`, which
+    /// are at the filtered batches' `pk_stride`. An excluded row's verdict
+    /// refuses nothing, as a row outside the walk's does not.
+    pub fn excluding(mut self, keys: Option<PkKeys>) -> Self {
+        self.exclude = keys;
+        self
+    }
+
+    /// Whether every row survives: no predicate, no walk and no exclusion.
     pub fn keeps_all(&self) -> bool {
-        self.pred.is_none() && self.walk.is_none()
+        self.pred.is_none() && self.walk.is_none() && self.exclude.is_none()
     }
 
     /// Whether an evaluation error can reach a verdict, which
@@ -170,22 +182,23 @@ impl RowFilter {
     /// One bit per row of `rows` of `mb`, bit `i` set when row `rows.start + i`
     /// survives; the bits of the last word at or past `rows.len()` are unspecified.
     pub fn mark(&mut self, mb: &dyn BatchView, rows: Range<usize>) -> &[u64] {
-        let RowFilter { pred, walk, words, failure, .. } = self;
+        let RowFilter { pred, walk, exclude, words, failure, .. } = self;
         let n = rows.len();
         words.resize(n.div_ceil(64), 0);
-        // The walk first, so a verdict is cut to it in its own morsel, while
-        // the morsel's registers can still say what reached it.
+        // The walk and the exclusion first, so a verdict is cut to them in its
+        // own morsel, while the morsel's registers can still say what reached it.
+        let walks = walk.is_some() || exclude.is_some();
+        words.fill(u64::MAX);
         if let Some(w) = walk {
-            words.fill(u64::MAX);
             w.and_into(mb, rows.clone(), words);
         }
+        if let Some(keys) = exclude {
+            clear_excluded(keys, mb, rows.clone(), words);
+        }
         let Some(FilterEval { ev, result_reg }) = pred else {
-            if walk.is_none() {
-                words.fill(u64::MAX);
-            }
             return words;
         };
-        let (r, walks) = (*result_reg, walk.is_some());
+        let r = *result_reg;
         ev.eval_morsels(mb, rows.start, n, |rel_start, mo| {
             let span = &mut words[rel_start / 64..][..mo.rows().div_ceil(64)];
             let mut walked = [u64::MAX; NULL_WORDS_PER_REG];
@@ -205,6 +218,22 @@ impl RowFilter {
             }
         });
         words
+    }
+}
+
+/// Clear the bit of every row of `rows` of `mb` whose PK is one of `keys`, one
+/// bit per row, bit `i` for row `rows.start + i`.
+fn clear_excluded(keys: &PkKeys, mb: &dyn BatchView, rows: Range<usize>, words: &mut [u64]) {
+    let (pk, stride) = mb.pk_region();
+    debug_assert_eq!(stride, keys.stride(), "an exclusion keyed at the batch's pk_stride");
+    let Some((first, last)) = keys.bounds() else {
+        return;
+    };
+    for (i, row) in rows.enumerate() {
+        let key = &pk[row * stride..(row + 1) * stride];
+        if key >= first && key <= last && keys.contains(key) {
+            words[i / 64] &= !(1u64 << (i % 64));
+        }
     }
 }
 

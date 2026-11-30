@@ -25,6 +25,7 @@ fn shell(sock: &str, interrupt: Option<UnixStream>) -> Shell {
         color: false,
         interactive: false,
         stop_on_error: true,
+        on_error_rollback: Default::default(),
         interrupt,
     })
     .expect("connect")
@@ -132,6 +133,40 @@ fn a_failed_statement_stops_the_script() {
     output_to(&mut sh, &out);
     assert!(sh.run_script("SELECT * FROM missing; SELECT 1 AS one;").is_err());
     assert_eq!(std::fs::read_to_string(&out).unwrap(), "");
+}
+
+/// With `ON_ERROR_ROLLBACK` on, a failed statement inside a transaction fails
+/// alone: the transaction stays open and unaborted, a
+/// savepoint of the session's own still answers, and COMMIT lands every other
+/// write. `interactive` is off in a script.
+#[test]
+fn on_error_rollback_fails_a_statement_alone() {
+    let server = ServerHandle::start_n(WORKERS);
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.csv");
+    let mut sh = shell(server.sock_path(), None);
+    assert_eq!(results(&mut sh, &out, "\\set"), "Name,Value\nON_ERROR_ROLLBACK,off\n");
+    sh.run_script("CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT); INSERT INTO t VALUES (1, 10);")
+        .unwrap();
+    sh.run_script("\\set on_error_rollback on").unwrap();
+    sh.run_script("BEGIN; INSERT INTO t VALUES (2, 20); SAVEPOINT mine; INSERT INTO t VALUES (3, 30);")
+        .unwrap();
+    for failing in ["UPDATE t SET nope = 1;", "INSERT INTO nope VALUES (1);"] {
+        assert!(sh.run_script(failing).is_err(), "{failing}");
+    }
+    sh.run_script("INSERT INTO t VALUES (4, 40); ROLLBACK TO mine; INSERT INTO t VALUES (5, 50); COMMIT;")
+        .unwrap();
+    assert_eq!(results(&mut sh, &out, "SELECT id FROM t ORDER BY id"), "id\n1\n2\n5\n");
+
+    sh.run_script("\\set ON_ERROR_ROLLBACK interactive").unwrap();
+    sh.run_script("BEGIN; INSERT INTO t VALUES (6, 60);").unwrap();
+    assert!(sh.run_script("INSERT INTO nope VALUES (1);").is_err());
+    assert!(
+        sh.run_script("INSERT INTO t VALUES (7, 70);").is_err(),
+        "the failure aborted the transaction"
+    );
+    sh.run_script("ROLLBACK;").unwrap();
+    assert!(sh.run_script("\\set ON_ERROR_ROLLBACK sometimes").is_err());
 }
 
 /// Each listing keeps its own command's classes, and `\d` shows a table's

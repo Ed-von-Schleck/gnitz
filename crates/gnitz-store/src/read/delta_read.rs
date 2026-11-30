@@ -28,6 +28,9 @@ impl RelationRegistry {
         let feed = entry
             .feed()
             .ok_or_else(|| format!("delta_read: this process holds no delta feed for relation {id}"))?;
+        if spec.exclude.is_some() {
+            return Err("delta_read: a delta read excludes no keys".to_string().into());
+        }
         if !matches!(spec.sink.kind, SinkKind::Rows { cut: None }) {
             return Err("delta_read: a delta read forwards rows, uncut and unfolded"
                 .to_string()
@@ -40,7 +43,7 @@ impl RelationRegistry {
         }
         let view = entry.schema();
         let whole = spec.is_whole();
-        let ReadSpec { bound, predicate, sink } = spec;
+        let ReadSpec { bound, predicate, sink, .. } = spec;
         let mut plan = SinkPlan::from_wire(&view, &sink, self.config.adhoc_group_cap, OnEvalError::Null)
             .map_err(|e| format!("delta_read: {e}"))?;
         // Before the floor: a layout no cursor could have been handed is a bad

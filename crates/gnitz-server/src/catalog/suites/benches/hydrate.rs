@@ -163,6 +163,7 @@ fn hydrate_filtered_limit_bench() {
     let (_dir, mut engine, _, view) = bounded_fixture(64 << 10);
     let spec = ReadSpec {
         bound: ReadBound::None,
+        exclude: None,
         predicate: cmp_all(&[(gnitz_expr::CmpOp::Eq, 1, payload(M)[0] as i64)]).to_blob_bytes(),
         sink: gnitz_wire::ReadSink {
             map: None,

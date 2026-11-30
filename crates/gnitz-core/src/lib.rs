@@ -42,4 +42,4 @@ pub use row::{ColumnIndex, Date, Decimal, FromValue, Row, Timestamp, Uuid, Value
 pub use schema::{Schema, sys_schema};
 pub use snapshot::DEFAULT_PAGE_ROWS;
 pub use transport::{ClientTransport, Interest};
-pub use txn::RmwRead;
+pub use txn::{RmwRead, SavepointId};

@@ -960,6 +960,14 @@ impl GnitzClient {
             .flatten()
     }
 
+    /// The view an alias registered under `tid` reads; `None` for any other
+    /// relation.
+    pub(crate) fn mirror_upstream(&self, tid: u64) -> Option<u64> {
+        let m = self.mirror.as_deref()?;
+        let view = m.views.get(&tid).filter(|v| v.plan.is_some())?;
+        Some(view.upstream.tid)
+    }
+
     /// The descriptor of the mirrored view `name`, while its copy answers
     /// reads, and of the alias `name` while it is registered: a read of one
     /// is its copy's to answer or refuse. As stale as the copy.

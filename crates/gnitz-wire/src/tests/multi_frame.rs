@@ -263,7 +263,8 @@ fn one_item(hdr: ControlHeader, blob: &[u8], data: bool) -> Vec<u8> {
 /// short list (a cut on an item boundary is a shorter well-formed body, since
 /// items run to the end); and an item is refused whose sections differ from the
 /// verb's shape, that names another verb, that carries a non-`Ok` status or a
-/// reply's flag, or that sets a conflict mode its verb does not read.
+/// reply's flag, or that sets a conflict mode or `whole_read` its verb does
+/// not read.
 #[test]
 fn decode_items_enforces_each_verbs_item_rules() {
     let multi: Vec<ClientVerb> = ClientVerb::ALL
@@ -331,6 +332,16 @@ fn decode_items_enforces_each_verbs_item_rules() {
             assert!(items(&one_item(error_mode, blob, data), verb).is_ok());
         } else {
             refused(&one_item(error_mode, blob, data), "conflict mode");
+        }
+        let whole = ControlHeader {
+            flags: WireFlags { whole_read: true, ..hdr.flags },
+            ..hdr
+        };
+        if sections.whole_read {
+            let got = items(&one_item(whole, blob, data), verb).unwrap();
+            assert!(got[0].hdr.flags.whole_read, "{verb:?}");
+        } else {
+            refused(&one_item(whole, blob, data), "whole-relation read");
         }
     }
     let err = items(&one_item(ControlHeader::default(), b"", false), ClientVerb::Push).unwrap_err();
