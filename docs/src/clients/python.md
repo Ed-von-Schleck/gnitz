@@ -127,22 +127,21 @@ with conn.transaction() as txn:
     txn.execute_sql("UPDATE orders SET amount = 0 WHERE id = 1")
 ```
 
-A clean exit commits, an exception rolls back. A `SELECT` inside the block
-sees its writes, as in [SQL](../sql/writes.md#transactions); a `scan` reads
-committed rows only. SQL's `COMMIT` or `ROLLBACK` inside the block ends its
-transaction, and a clean exit then raises `GnitzRefusedError`: it has no
-transaction to commit, and a write after the SQL statement was written at
-once. A statement that fails inside
-the block aborts the transaction, as in [SQL](../sql/writes.md#transactions):
-later statements and pushes are refused, and the clean exit raises with
-nothing written.
-A commit that conflicts with another client's write raises
-`gnitz.GnitzConflictError` with nothing written; run the transaction again.
+A clean exit commits, an exception rolls back. A `SELECT` inside the block sees
+its writes, as in [SQL](../sql/transactions.md#what-a-transaction-sees); a
+`scan` reads committed rows only. SQL's `COMMIT` or `ROLLBACK` inside the block
+ends its transaction, and a clean exit then raises `GnitzRefusedError`: it has
+no transaction to commit, and a write after the SQL statement was written at
+once. A statement that fails inside the block aborts the transaction, as in
+[SQL](../sql/transactions.md#failed-statements): later statements and pushes
+are refused, and the clean exit raises with nothing written. A commit that
+conflicts with another client's write raises `gnitz.GnitzConflictError` with
+nothing written; run the transaction again.
 
 A `transaction()` block entered inside another is a
-[savepoint](../sql/writes.md#savepoints) of the open transaction: a clean exit
-keeps its writes for the outer block to commit, and an exception discards only
-its own writes and leaves the transaction open.
+[savepoint](../sql/transactions.md#savepoints) of the open transaction: a clean
+exit keeps its writes for the outer block to commit, and an exception discards
+only its own writes and leaves the transaction open.
 
 ```python
 with conn.transaction():
@@ -157,10 +156,10 @@ with conn.transaction():
 
 A broken key, `UNIQUE` or foreign key raises at the outermost block's commit,
 not inside the block that made it, as in
-[SQL](../sql/writes.md#transactions). The exception is a SQL `INSERT` of a
+[SQL](../sql/transactions.md#constraints). The exception is a SQL `INSERT` of a
 duplicate key inside a nested block: it raises `gnitz.GnitzIntegrityError` at
-once, as under any [savepoint](../sql/writes.md#savepoints), so the block can
-discard it.
+once, as under any [savepoint](../sql/transactions.md#savepoints), so the block
+can discard it.
 
 ## Errors
 

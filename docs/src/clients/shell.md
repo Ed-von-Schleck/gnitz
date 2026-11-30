@@ -29,8 +29,9 @@ gnitz --data ./devdb -f schema.sql
 
 Statements end with `;`. Tab completes keywords, names and meta-commands.
 Each statement runs on its own, as `psql` sends them, so several writes on one
-line are not one [transaction](../sql/writes.md#transactions). The prompt ends
-in `=*>` inside a transaction, and in `=!>` inside an aborted one.
+line are not one
+[transaction](../sql/transactions.md#statements-sent-together). The prompt
+ends in `=*>` inside a transaction, and in `=!>` inside an aborted one.
 
 ## Meta-commands
 
@@ -60,13 +61,13 @@ in `=*>` inside a transaction, and in `=!>` inside an aborted one.
 
 ## `ON_ERROR_ROLLBACK`
 
-`\set ON_ERROR_ROLLBACK on` makes a failed statement inside a transaction
-fail alone, as in `psql`: each statement in a transaction runs under a
-[savepoint](../sql/writes.md#savepoints) of its own, which a failure rolls back
-to, so the transaction stays open and unaborted. `interactive` does so only in
-an interactive session, not in a script; `off`, the default, lets a failure
-abort the transaction. A duplicate key fails its `INSERT` alone, since a
-savepoint is open; a broken `UNIQUE` or foreign key is still reported by the
+`\set ON_ERROR_ROLLBACK on` makes a failed statement inside a transaction fail
+alone, as in `psql`: each statement in a transaction runs under a
+[savepoint](../sql/transactions.md#savepoints) of its own, which a failure
+rolls back to, so the transaction stays open and unaborted. `interactive` does
+so only in an interactive session, not in a script; `off`, the default, lets a
+failure abort the transaction. A duplicate key fails its `INSERT` alone, since
+a savepoint is open; a broken `UNIQUE` or foreign key is still reported by the
 `COMMIT`.
 
 ## Watching a view

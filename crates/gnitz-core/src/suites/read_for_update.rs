@@ -131,6 +131,31 @@ fn a_row_the_transaction_wrote_is_not_written_again() {
     assert_eq!(table(&mut f.a, &target), [(1, 99, 1), (2, 20, 1), (3, 30, 1)]);
 }
 
+/// A row deleted between the read and the re-read of the rows it locks refuses
+/// the read itself as a conflict, and the delete stands.
+#[test]
+fn a_row_deleted_before_its_re_read_refuses_the_read() {
+    let mut f = boot();
+    let target = Arc::clone(&f.target);
+    f.a.txn_begin().unwrap();
+    let spec = ReadSpec {
+        bound: ReadBound::None,
+        exclude: None,
+        predicate: Vec::new(),
+        sink: ReadSink::all_rows(),
+    };
+    let Fixture { a, b, .. } = &mut f;
+    let read = block_on(a.txn_read_for_update(&target, spec, &Arc::clone(&target.schema), |_| {
+        let gone = ZSetBatch::key_rows(&target.schema, target.schema.pk_keys([[1]]).as_bytes(), -1);
+        block_on(b.push(target.tid, gone, WireConflictMode::Update)).unwrap();
+        None
+    }));
+    let err = read.expect_err("a locked row was deleted before its re-read");
+    assert_eq!(err.status(), Some(WireStatus::TxnConflict), "{err:?}");
+    f.a.txn_rollback().unwrap();
+    assert_eq!(table(&mut f.a, &target), [(2, 20, 1)]);
+}
+
 /// Outside a transaction there is nothing to hold a lock: refused.
 #[test]
 fn outside_a_transaction_it_is_refused() {

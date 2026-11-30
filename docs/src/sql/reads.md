@@ -18,9 +18,9 @@ SELECT * FROM orders ORDER BY amount DESC LIMIT 2 OFFSET 1;
 
 It takes `WHERE`, expressions, `GROUP BY` with `HAVING` and aggregates,
 `DISTINCT`, `ORDER BY`, `LIMIT`, `OFFSET`, and `FOR UPDATE`, which inside a
-transaction [locks the rows it returns](writes.md#locking-rows). Joins, set operations,
-subqueries in `WHERE` or the select list, window functions and `DISTINCT`
-aggregates are refused, with a message saying to put the query in a
+transaction [locks the rows it returns](transactions.md#locking-rows). Joins,
+set operations, subqueries in `WHERE` or the select list, window functions and
+`DISTINCT` aggregates are refused, with a message saying to put the query in a
 [view](views.md):
 
 ```sql,refused

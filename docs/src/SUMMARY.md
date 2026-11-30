@@ -18,6 +18,7 @@
 - [Views](sql/views.md)
 - [Writing data](sql/writes.md)
 - [Reading data](sql/reads.md)
+- [Transactions](sql/transactions.md)
 - [Functions and operators](sql/functions.md)
 - [The catalog](sql/catalog.md)
 - [Limitations and differences from PostgreSQL](sql/limitations.md)
