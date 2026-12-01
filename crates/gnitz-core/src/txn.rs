@@ -195,7 +195,8 @@ impl GnitzClient {
     /// before anything is buffered. Inside a transaction COMMIT checks the
     /// condition. In autocommit the statement is a transaction of its own,
     /// committed here; a conflict is refused `TxnConflict` with nothing written,
-    /// and is the caller's to run again.
+    /// and is the caller's to run again. A read is refused where
+    /// [`Self::txn_scan_spec`] refuses one.
     pub async fn read_modify_write_all<'a, E: From<ClientError>>(
         &mut self,
         reads: impl IntoIterator<Item = RmwRead<'a>>,
@@ -228,6 +229,7 @@ impl GnitzClient {
                 true => key_reply(&target.schema),
                 false => (Arc::clone(&target.schema), ReadSink::all_rows()),
             };
+            self.txn_refuse_unseen(target)?;
             let spec = ReadSpec { bound, exclude: None, predicate, sink };
             // A layout change is refused here, before the first push: `push`
             // checks against the same family, and a build keeps the layout.

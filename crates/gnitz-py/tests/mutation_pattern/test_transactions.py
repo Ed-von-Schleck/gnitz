@@ -148,8 +148,8 @@ def test_a_select_the_transaction_cannot_answer_is_refused(client):
     table the transaction has written, a DELETE's cascade included, is refused,
     and the refusal aborts the transaction. A DELETE applies its cascade at
     once, so the tables it reaches read without the rows it took; a delete
-    pushed as rows cascades at COMMIT alone, so a SELECT of a table it reaches
-    is refused. A view over tables it has not written, a table only a RESTRICT
+    pushed as rows cascades at COMMIT alone, so a SELECT, UPDATE or DELETE
+    reading a table it reaches is refused. A view over tables it has not written, a table only a RESTRICT
     reference reaches, and a child of a table it only inserts into read as
     committed."""
     q = client.execute_sql
@@ -201,6 +201,13 @@ def test_a_select_the_transaction_cannot_answer_is_refused(client):
             with client.transaction() as txn:
                 txn.delete(p_tid, p_schema, [1])
                 q(f"SELECT * FROM {refused}")
+    for statement in ("UPDATE c SET p_id = p_id WHERE id = 10", "DELETE FROM c WHERE id = 10"):
+        with pytest.raises(gnitz.GnitzRefusedError,
+                           match=r"cannot read table '[^']*\.c' inside this transaction.*"
+                                 r"a delete pushed to '[^']*\.p' in this transaction cascades to '[^']*\.c'"):
+            with client.transaction() as txn:
+                txn.delete(p_tid, p_schema, [1])
+                q(statement)
     assert bag(rows(client, "SELECT * FROM c")) == {(10, 1): 1, (20, 2): 1}
 
 
