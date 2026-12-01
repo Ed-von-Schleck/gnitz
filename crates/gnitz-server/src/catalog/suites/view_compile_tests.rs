@@ -54,7 +54,7 @@ fn a_view_bundle_with_an_unusable_circuit_is_refused_and_undone() {
         let circuit = equi_join_circuit(base, other, TypeCode::I64, [false, true]);
         crate::test_support::circuit_batch(vid, &circuit)
     };
-    let absent = |_: u64| BatchBuilder::new(SysFamily::Circuit.schema()).finish();
+    let absent = |_: u64| Batch::empty_with_schema(SysFamily::Circuit.schema());
     type Rows<'a> = &'a dyn Fn(u64) -> Batch;
     let unroutable_want = format!("source {base} feeds a join and states no scatter key");
     let cases: [(Rows, &str); 3] = [

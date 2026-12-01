@@ -155,23 +155,12 @@ pub fn cols_of(schema: &SchemaDescriptor) -> Vec<CatalogColumn> {
 /// `circuit` as `vid`'s CIRCUIT_TAB batch, through the row writer the client
 /// commits with.
 pub fn circuit_batch(vid: u64, circuit: &Circuit) -> Batch {
-    let circuit = circuit.encode();
-    sys_batch([(
-        CircuitRow {
-            view_id: vid,
-            circuit: circuit.as_slice().into(),
-        },
-        1,
-    )])
+    circuit_cell_batch(vid, &circuit.encode())
 }
 
 /// `vid`'s CIRCUIT_TAB row holding `cell` as given, whatever it decodes to.
 pub fn circuit_cell_batch(vid: u64, cell: &[u8]) -> Batch {
-    let mut bb = BatchBuilder::new(SysFamily::Circuit.schema());
-    bb.begin_row(vid as u128, 1);
-    bb.put_blob(cell);
-    bb.end_row();
-    bb.finish()
+    sys_batch([(CircuitRow { view_id: vid, circuit: cell.into() }, 1)])
 }
 
 /// The minimal identity circuit: `ScanDelta(source, bound)`, its own output.
@@ -585,42 +574,9 @@ pub fn sys_batch<R: SysRow>(rows: impl IntoIterator<Item = (R, i64)>) -> Batch {
 /// the raw U64 word `word` in place of the value `row` states: a word no writer
 /// emits, for a test of the decode that refuses it.
 pub fn forged_sys_batch<R: SysRow>(row: R, slot: usize, word: u64) -> Batch {
-    struct Forge {
-        bb: BatchBuilder,
-        col: usize,
-        slot: usize,
-        word: u64,
-    }
-    impl gnitz_wire::SysRowSink for Forge {
-        fn begin_row(&mut self, pk: &[u128], weight: i64) {
-            self.col = 0;
-            self.bb.begin_row_natives(pk, weight);
-        }
-        fn put_u64(&mut self, v: u64) {
-            self.bb.put_u64(if self.col == self.slot { self.word } else { v });
-            self.col += 1;
-        }
-        fn put_string(&mut self, s: &str) {
-            self.bb.put_string(s);
-            self.col += 1;
-        }
-        fn put_bytes(&mut self, b: &[u8]) {
-            self.bb.put_blob(b);
-            self.col += 1;
-        }
-        fn end_row(&mut self) {
-            self.bb.end_row();
-        }
-    }
-    let family = R::FAMILY;
-    let mut forge = Forge {
-        bb: BatchBuilder::new(family.schema()),
-        col: 0,
-        slot,
-        word,
-    };
-    row.write(&mut forge, 1);
-    forge.bb.finish()
+    let mut batch = sys_batch([(row, 1)]);
+    batch.rewrite(|w| w.col_mut(slot).copy_from_slice(&word.to_le_bytes()));
+    batch
 }
 
 /// Append one `family` row keyed `key` — the leading id, then the member a

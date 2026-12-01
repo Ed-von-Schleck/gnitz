@@ -295,16 +295,14 @@ fn a_dropped_column_cannot_be_renamed_or_indexed() {
 fn a_column_alter_must_be_its_bundles_only_change() {
     let (_dir, mut engine, tid) = table_engine(1, &u64_i64_cols());
     let other = engine.create_table("public.u", &u64_i64_cols(), &[0]).unwrap();
-    let append = |owner: u64, bb: &mut BatchBuilder| {
-        ColTabRow::of(owner, 2, &nullable_def("w", TypeCode::I64).def, None).write(bb, 1);
-    };
+    let w = nullable_def("w", TypeCode::I64);
+    // Column `w` appended at index 2 of each of `owners`.
+    let appends = |owners: &[u64]| sys_batch(owners.iter().map(|&o| (ColTabRow::of(o, 2, &w.def, None), 1)));
 
     // An append bundled with an index family.
-    let mut bb = BatchBuilder::new(SysFamily::Column.schema());
-    append(tid, &mut bb);
     let index_id = engine.allocate_ids(1).unwrap();
     let blocks = [
-        (SysFamily::Column, bb.finish()),
+        (SysFamily::Column, appends(&[tid])),
         (
             SysFamily::Index,
             idx_tab_batch(index_id, tid, &[1], "public__t__idx_v", false, 1),
@@ -314,18 +312,13 @@ fn a_column_alter_must_be_its_bundles_only_change() {
     assert!(err.contains("only change"), "{err}");
 
     // One column block altering two owners.
-    let mut bb = BatchBuilder::new(SysFamily::Column.schema());
-    append(tid, &mut bb);
-    append(other, &mut bb);
-    let err = apply_ddl(&mut engine, [(SysFamily::Column, bb.finish())]).unwrap_err();
+    let err = apply_ddl(&mut engine, [(SysFamily::Column, appends(&[tid, other]))]).unwrap_err();
     assert!(err.contains("only change"), "{err}");
 
     // One column block changing two columns of one owner: a rename pair on
     // column 1 and an append at index 2.
     let mut cols = col_alter_pair(tid, 1, &u64_i64_cols()[1], rename_to("v2"));
-    let mut bb = BatchBuilder::new(SysFamily::Column.schema());
-    append(tid, &mut bb);
-    cols.append_batch(&bb.finish());
+    cols.append_batch(&appends(&[tid]));
     let err = apply_ddl(&mut engine, [(SysFamily::Column, cols)]).unwrap_err();
     assert!(err.contains("only change"), "{err}");
 

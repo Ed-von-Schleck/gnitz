@@ -30,7 +30,7 @@ use std::fs;
 use gnitz_store::relation::{ChildKind, IndexClaim, Relation, RelationKind, SecondaryIndex, StoreConfig, relation_dir};
 use gnitz_trace::runs::ReadCursor;
 use gnitz_wire::{
-    CatalogColumn, Circuit, ColTabRow, NullKeys, PkColList, SysRow, TableTabRow, TypeCode, ViewTabRow, payload_u64,
+    CatalogColumn, Circuit, ColTabRow, NullKeys, PkColList, TableTabRow, TypeCode, ViewTabRow, payload_u64,
 };
 use gnitz_zset::repr::{Batch, BatchBuilder};
 use std::rc::Rc;
@@ -344,13 +344,6 @@ fn ingest_fixture<const N: usize>(
     let (dir, mut engine, tid) = table_engine(1, cols);
     engine.registry.ingest(tid, rows(&engine, tid, 1, 0..n, cells)).unwrap();
     (dir, engine, tid)
-}
-
-/// A one-row `public` TABLE_TAB `+1` under an explicit packed `pk_col_idx`
-/// word and `props` — the shapes `create_table` cannot make.
-fn table_tab_row_words(tid: u64, table_name: &str, pk_col_idx: u64, props: gnitz_wire::TableProps) -> Batch {
-    let row = TableTabRow::of(tid, PUBLIC_SCHEMA_ID, table_name, PkColList::from_slice(&[0]), props);
-    crate::test_support::forged_sys_batch(row, gnitz_wire::TableTabSlot::pk_col_idx as usize, pk_col_idx)
 }
 
 /// A COL_TAB rewrite pair on column `col_idx` of `owner_id`: `mutate` produces

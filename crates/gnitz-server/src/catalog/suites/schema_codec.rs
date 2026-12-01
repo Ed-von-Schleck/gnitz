@@ -65,15 +65,9 @@ proptest! {
 fn a_client_bundle_decodes_to_the_rows_it_wrote() {
     use gnitz_wire::multi_frame::{decode_items, encode_ddl_txn};
     use gnitz_wire::{CircuitRow, ColTabRow, IdxTabRow, SchemaTabRow, SeqTabRow, SysRow, TableTabRow, ViewTabRow};
-    use gnitz_zset::repr::BatchBuilder;
 
-    fn block<R: SysRow>(rows: &[(R, i64)]) -> (SysFamily, Batch) {
-        let mut b = Batch::empty_with_schema(R::FAMILY.schema());
-        let mut sink = BatchBuilder::onto(&mut b);
-        for (row, weight) in rows {
-            row.write(&mut sink, *weight);
-        }
-        (R::FAMILY, b)
+    fn block<R: SysRow + Clone>(rows: &[(R, i64)]) -> (SysFamily, Batch) {
+        (R::FAMILY, crate::test_support::sys_batch(rows.iter().cloned()))
     }
     fn read_back<'b, R, E>(
         batch: &'b Batch,

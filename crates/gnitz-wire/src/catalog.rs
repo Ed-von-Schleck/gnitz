@@ -33,7 +33,7 @@ pub trait SysRowSink {
 pub trait SysRow {
     /// The family the row belongs to.
     const FAMILY: SysFamily;
-    fn write(&self, sink: &mut (impl SysRowSink + ?Sized), weight: i64);
+    fn write(&self, sink: &mut impl SysRowSink, weight: i64);
 }
 
 /// One column of a system family: its name and type.
@@ -103,7 +103,7 @@ macro_rules! sys_families {
                                 $(WireSysCol { name: stringify!($k), type_code: TypeCode::U64 },)+
                                 $(WireSysCol { name: stringify!($p), type_code: sys_col!(@tc $tc) },)+
                             ],
-                            pk_cols: SYS_KEY_COLS.split_at([$(stringify!($k)),+].len()).0,
+                            pk_cols: [0, 1].split_at([$(stringify!($k)),+].len()).0,
                         };
                         &DEF
                     })+
@@ -138,7 +138,7 @@ macro_rules! sys_families {
 
             impl $(<$lt>)? SysRow for $Row $(<$lt>)? {
                 const FAMILY: SysFamily = SysFamily::$Variant;
-                fn write(&self, sink: &mut (impl SysRowSink + ?Sized), weight: i64) {
+                fn write(&self, sink: &mut impl SysRowSink, weight: i64) {
                     sink.begin_row(&[$(self.$k as u128),+], weight);
                     $(sys_col!(@put sink, self.$p, $tc);)+
                     sink.end_row();
@@ -342,10 +342,6 @@ impl SysFamily {
     }
 }
 
-/// A system family's key columns are a prefix of these: its leading one or two,
-/// each a `U64`.
-const SYS_KEY_COLS: &[u32] = &[0, 1];
-
 /// The OPK of system id `id`: a single-column family's whole key, and the
 /// leading-column prefix of a pair-keyed one's. Every system key column is a U64.
 pub fn sys_key(id: u64) -> [u8; 8] {
@@ -366,24 +362,13 @@ pub fn sys_leading_id(key: &[u8]) -> u64 {
 // one code path.
 
 /// `schema_id`'s payload slot in TABLE_TAB and VIEW_TAB alike.
-pub const RELTAB_PAY_SCHEMA_ID: usize = {
-    let i = TableTabSlot::schema_id as usize;
-    assert!(
-        i == ViewTabSlot::schema_id as usize,
-        "TABLE_TAB and VIEW_TAB disagree on schema_id"
-    );
-    i
-};
-
+pub const RELTAB_PAY_SCHEMA_ID: usize = TableTabSlot::schema_id as usize;
 /// `name`'s payload slot in TABLE_TAB and VIEW_TAB alike.
-pub const RELTAB_PAY_NAME: usize = {
-    let i = TableTabSlot::name as usize;
-    assert!(
-        i == ViewTabSlot::name as usize,
-        "TABLE_TAB and VIEW_TAB disagree on name"
-    );
-    i
-};
+pub const RELTAB_PAY_NAME: usize = TableTabSlot::name as usize;
+const _: () = assert!(
+    RELTAB_PAY_SCHEMA_ID == ViewTabSlot::schema_id as usize && RELTAB_PAY_NAME == ViewTabSlot::name as usize,
+    "TABLE_TAB and VIEW_TAB disagree on a shared slot"
+);
 
 wire_enum! {
     /// What deleting a referenced row does to the rows referencing it.
@@ -633,18 +618,17 @@ const fn fnv_bytes(mut h: u64, b: &[u8]) -> u64 {
 /// FNV-1a over one family's stored identity: its id, its `TABLE_TAB` name, each
 /// column's name and type, and its key columns.
 const fn fold_family(mut h: u64, f: &WireSysFamily) -> u64 {
-    let (cols, pk) = (f.cols, f.pk_cols);
     h = fnv_word(h, f.id);
     h = fnv_bytes(h, f.name.as_bytes());
     let mut i = 0;
-    while i < cols.len() {
-        h = fnv_bytes(h, cols[i].name.as_bytes());
-        h = fnv_word(h, cols[i].type_code as u64);
+    while i < f.cols.len() {
+        h = fnv_bytes(h, f.cols[i].name.as_bytes());
+        h = fnv_word(h, f.cols[i].type_code as u64);
         i += 1;
     }
     let mut k = 0;
-    while k < pk.len() {
-        h = fnv_word(h, pk[k] as u64);
+    while k < f.pk_cols.len() {
+        h = fnv_word(h, f.pk_cols[k] as u64);
         k += 1;
     }
     h

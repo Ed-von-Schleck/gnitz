@@ -392,7 +392,11 @@ fn test_hook_relation_register_rejects_malformed_pk() {
             (SysFamily::Column, col_tab_batch(tid, &col_defs, 1)),
             (
                 SysFamily::Table,
-                table_tab_row_words(tid, "bad_table", raw_pk_cols, gnitz_wire::TableProps::default()),
+                crate::test_support::forged_sys_batch(
+                    table_tab_row(tid, "bad_table"),
+                    gnitz_wire::TableTabSlot::pk_col_idx as usize,
+                    raw_pk_cols,
+                ),
             ),
         ];
         let res = apply_ddl(&mut engine, blocks);
@@ -719,13 +723,7 @@ fn duplicate_visible_column_names_are_rejected_for_a_table_and_a_stream() {
             col_def("A", TypeCode::I64),
         ];
         let tid = engine.allocate_ids(1).unwrap();
-        let blocks = [
-            (SysFamily::Column, col_tab_batch(tid, &col_defs, 1)),
-            (
-                SysFamily::Table,
-                table_tab_row_words(tid, name, PkColList::from_slice(&[0]).pack(), props),
-            ),
-        ];
+        let blocks = crate::test_support::table_blocks(tid, PUBLIC_SCHEMA_ID, name, &col_defs, &[0], props);
         let err = apply_ddl(&mut engine, blocks).expect_err("a duplicate visible column name must be refused");
         assert!(err.contains("duplicate column name"), "{name}: {err}");
     }
