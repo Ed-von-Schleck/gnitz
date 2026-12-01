@@ -3,7 +3,6 @@
 use super::ColMoves;
 use crate::schema::SchemaColumn;
 use crate::test_support::u64_pk_schema;
-use gnitz_expr::ColCopy;
 use gnitz_wire::TypeCode;
 use std::hint::black_box;
 
@@ -31,16 +30,7 @@ fn copy_nulls_bench() {
         ("reversed", (0..8).rev().collect()),
     ];
     for (name, srcs) in shapes {
-        let copies = srcs
-            .iter()
-            .enumerate()
-            .map(|(slot, &pi)| ColCopy {
-                src: schema.payload_locator(pi),
-                slot,
-                width: 8,
-            })
-            .collect();
-        let moves = ColMoves::new(copies, &schema);
+        let moves = ColMoves::onto(0, srcs.iter().map(|&pi| schema.payload_locator(pi)), &schema);
         moves.write_null_rows(&src, 0, &mut dst, 0, n);
         let (_, instructions) = counter.measure(|| moves.write_null_rows(black_box(&src), 0, &mut dst, 0, n));
         black_box(&dst);

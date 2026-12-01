@@ -179,10 +179,10 @@ fn a_wide_extreme_seeds_from_its_image_and_copies() {
                 let (stepped, seeded) = (2 * r, 2 * r + 1);
                 let mut image = Vec::new();
                 image_col.append(&mb, r, &mut image);
-                vals.clear_extreme(0, stepped);
+                vals.seed_extreme(0, stepped, None);
                 vals.step(stepped, &mb, r, 1);
-                vals.seed_from_index(0, seeded, &image);
-                vals.seed_from_index(0, reseeded, &image);
+                vals.seed_extreme(0, seeded, Some(&image));
+                vals.seed_extreme(0, reseeded, Some(&image));
                 vals.copy(stepped, copied);
                 assert!(vals.same(stepped, seeded), "{what}: seeded");
                 assert!(vals.same(stepped, reseeded), "{what}: reseeded");

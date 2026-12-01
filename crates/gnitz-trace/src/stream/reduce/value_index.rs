@@ -14,7 +14,7 @@
 
 use crate::runs::ReadCursor;
 use gnitz_wire::{MAX_PK_BYTES, TypeCode, payload_bytes};
-use gnitz_zset::algebra::{Agg, AggValues, GroupOutKey, GroupPrefix};
+use gnitz_zset::algebra::{Agg, GroupOutKey, GroupPrefix};
 use gnitz_zset::algebra::{IMAGE_COL, ImageCol, image_slot_col};
 use gnitz_zset::repr::{Batch, copy_runs, range_rows};
 use gnitz_zset::schema::{SchemaColumn, SchemaDescriptor};
@@ -36,9 +36,9 @@ const _: () = assert!(ORDINAL_BYTES == 1);
 // ---------------------------------------------------------------------------
 
 /// One value-indexed aggregate; its position in [`ValueIndex::aggs`] is its ordinal.
-struct IndexedAgg {
+pub(super) struct IndexedAgg {
     /// The aggregate this ordinal serves.
-    agg_idx: u8,
+    pub(super) agg_idx: u8,
     image: ImageCol,
 }
 
@@ -47,7 +47,7 @@ pub(super) struct ValueIndex {
     /// The group prefix leading an entry's key.
     pub(super) prefix: GroupPrefix,
     pub(super) schema: SchemaDescriptor,
-    aggs: Vec<IndexedAgg>,
+    pub(super) aggs: Vec<IndexedAgg>,
 }
 
 impl ValueIndex {
@@ -77,42 +77,30 @@ impl ValueIndex {
         Ok(Some(ValueIndex { schema, prefix, aggs }))
     }
 
-    /// Seed group `g` of each value-indexed aggregate `k` — the group whose
-    /// prefix is `prefix` — with its extreme out of the index, emptying one whose
-    /// ordinal has no positive entry; with `retracted`, the fold of the group's
-    /// retractions, only each one that [`AggValues::recedes`]. `cur` is opened by
-    /// `open` at its first seek.
-    pub(super) fn seed_extremes(
+    /// The image of ordinal `j`'s extreme in the group whose prefix leads
+    /// `key`, `prefix` bytes long: that of its first positive entry, which
+    /// `cur` lands on; `None` where the ordinal has none. The ordinal is
+    /// written behind the prefix.
+    pub(super) fn extreme<'c>(
         &self,
-        (cur, mut open): (&mut Option<ReadCursor>, impl FnMut() -> ReadCursor),
-        prefix: &[u8],
-        vals: &mut AggValues,
-        g: usize,
-        retracted: Option<&AggValues>,
-    ) {
-        let stride = prefix.len();
-        let mut key = [0; MAX_PK_BYTES];
-        key[..stride].copy_from_slice(prefix);
-        let prefix_len = stride + ORDINAL_BYTES;
-        for (j, a) in self.aggs.iter().enumerate() {
-            let k = a.agg_idx as usize;
-            if retracted.is_some_and(|r| !r.recedes(k, g, vals)) {
-                continue;
-            }
-            let cur = cur.get_or_insert_with(&mut open);
-            key[stride] = j as u8;
-            if !cur.seek_positive_with_prefix(&key[..prefix_len]) {
-                vals.clear_extreme(k, g);
-                continue;
-            }
-            let image = if a.image.fits_slot() {
-                Cow::Borrowed(&cur.current_pk_bytes()[prefix_len..])
-            } else {
+        cur: &'c mut ReadCursor,
+        key: &mut [u8; MAX_PK_BYTES],
+        prefix: usize,
+        j: usize,
+    ) -> Option<Cow<'c, [u8]>> {
+        key[prefix] = j as u8;
+        let image_at = prefix + ORDINAL_BYTES;
+        if !cur.seek_positive_with_prefix(&key[..image_at]) {
+            return None;
+        }
+        let cur: &'c ReadCursor = cur;
+        Some(match self.aggs[j].image.fits_slot() {
+            true => Cow::Borrowed(&cur.current_pk_bytes()[image_at..]),
+            false => {
                 let (src, row) = cur.current_row_source();
                 payload_bytes(src, row, IMAGE_SLOT)
-            };
-            vals.seed_from_index(k, g, &image);
-        }
+            }
+        })
     }
 }
 

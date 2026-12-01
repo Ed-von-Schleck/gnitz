@@ -564,22 +564,20 @@ impl AggValues {
         self.acc[self.at(k, g)]
     }
 
-    /// Empty group `g` of extreme `k`.
-    #[inline(always)]
-    pub fn clear_extreme(&mut self, k: usize, g: usize) {
-        let at = self.at(k, g);
-        self.has[at] = false;
-    }
-
     /// Seed group `g` of MIN/MAX `k` with the extreme image the value index
-    /// holds for it: a scalar's image is the leading 8 bytes of `image`,
-    /// big-endian, as [`image_slot_col`](crate::algebra::order_image::image_slot_col)
-    /// lays it out; a wide one's is all of it.
-    pub fn seed_from_index(&mut self, k: usize, g: usize, image: &[u8]) {
+    /// holds for it, or empty it where `image` is `None`: a scalar's image is
+    /// the leading 8 bytes of `image`, big-endian, as
+    /// [`image_slot_col`](crate::algebra::order_image::image_slot_col) lays it
+    /// out; a wide one's is all of it.
+    pub fn seed_extreme(&mut self, k: usize, g: usize, image: Option<&[u8]>) {
         let StepKind::Extreme { max, kind } = self.aggs[k].kind else {
             unreachable!("only an extreme is seeded from the value index")
         };
         let at = self.at(k, g);
+        let Some(image) = image else {
+            self.has[at] = false;
+            return;
+        };
         match kind {
             ValueForm::Scalar(_) => {
                 self.acc[at] = u64::from_be_bytes(image[..8].try_into().unwrap()) as i64;

@@ -17,7 +17,6 @@ use std::cmp::Ordering;
 
 use crate::runs::{GroupProbe, ReadCursor};
 use crate::stream::OpenAt;
-use gnitz_expr::ColCopy;
 use gnitz_wire::AggDescriptor;
 use gnitz_wire::AggFunc;
 use gnitz_wire::{MAX_PK_BYTES, PkBuf, RowSource};
@@ -183,10 +182,8 @@ impl ReducePlan {
         );
         let (shape, _) = ReduceShape::new(input, group_cols, aggs)?;
         let value_index = ValueIndex::new(&shape.key, &shape.aggs)?;
-        let copies = shape.key.carried().iter().enumerate();
-        let copies = copies.map(|(slot, &src)| ColCopy { src, slot, width: src.size() });
         Ok(ReducePlan {
-            carried: ColMoves::new(copies.collect(), input),
+            carried: ColMoves::onto(0, shape.key.carried().iter().copied(), input),
             shape,
             seeds_ground,
             count_star,
@@ -541,36 +538,36 @@ impl GroupEmit<'_, '_, '_> {
         }
     }
 
-    /// [`Self::seed`] of a probed group, the index opened at the first that
-    /// seeks in it.
+    /// [`Self::seed`] of a probed group: each value-indexed extreme it probes
+    /// seeded from the index, or emptied where the index holds none; under
+    /// [`Probe::Retracts`], only each one that [`AggValues::recedes`]. The
+    /// index is opened at the first seek.
     #[inline(never)]
     fn seed_probed(&mut self, g: u32, probe: Probe) {
         let GroupEmit { heads, index, index_cursor, s, .. } = self;
         let EmitScratch { vals, retracted, probes, .. } = &mut **s;
-        let value_index = heads
-            .plan
-            .value_index
-            .as_ref()
-            .expect("a reduce that probes has a value index");
-        let open = index.as_mut().expect("a value-indexed reduce is handed its index");
-        let gi = g as usize;
-        let prefix = &value_index.prefix;
-        let open = || {
+        let value_index = (heads.plan.value_index.as_ref()).expect("a reduce that probes has a value index");
+        let mut open = || {
             // The least and the greatest prefix among the probed groups.
-            let probed = heads.groups.by_pk.iter().filter(|&&g| probes[g as usize] != Probe::No);
-            let (lo, hi) = probed
-                .map(|&g| PkBuf::from_bytes(heads.index_prefix(prefix, g, &mut [0; MAX_PK_BYTES])))
-                .fold(None, |span, p| match span {
-                    None => Some((p, p)),
-                    Some((lo, hi)) => Some((lo.min(p), hi.max(p))),
-                })
-                .expect("a probed group spans its own prefix");
+            let mut probed = (heads.groups.by_pk.iter())
+                .filter(|&&g| probes[g as usize] != Probe::No)
+                .map(|&g| PkBuf::from_bytes(heads.index_prefix(&value_index.prefix, g, &mut [0; MAX_PK_BYTES])));
+            let first = probed.next().expect("a probed group spans its own prefix");
+            let (lo, hi) = probed.fold((first, first), |(lo, hi), p| (lo.min(p), hi.max(p)));
+            let open = index.as_mut().expect("a value-indexed reduce is handed its index");
             open(lo.pk_bytes(), hi.pk_bytes())
         };
-        let retracted = (probe == Probe::Retracts).then_some(&*retracted);
-        let mut buf = [0; MAX_PK_BYTES];
-        let prefix = heads.index_prefix(prefix, g, &mut buf);
-        value_index.seed_extremes((index_cursor, open), prefix, vals, gi, retracted);
+        let gi = g as usize;
+        let mut key = [0; MAX_PK_BYTES];
+        let prefix = heads.index_prefix(&value_index.prefix, g, &mut key).len();
+        for (j, a) in value_index.aggs.iter().enumerate() {
+            let k = a.agg_idx as usize;
+            if probe == Probe::Retracts && !retracted.recedes(k, gi, vals) {
+                continue;
+            }
+            let cur = index_cursor.get_or_insert_with(&mut open);
+            vals.seed_extreme(k, gi, value_index.extreme(cur, &mut key, prefix, j).as_deref());
+        }
     }
 
     /// Append the new row of group `g` under `out_pk`, its group columns read

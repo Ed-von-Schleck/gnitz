@@ -42,7 +42,7 @@ impl NullMove {
 
 impl ColMoves {
     /// The moves of `copies`, each reading a column of `src`.
-    pub fn new(copies: Vec<ColCopy>, src: &SchemaDescriptor) -> Self {
+    pub(crate) fn new(copies: Vec<ColCopy>, src: &SchemaDescriptor) -> Self {
         let nullable = src.nullable_payload_slots();
         let mut moves: Vec<NullMove> = Vec::new();
         let mut string_slots = 0u64;
@@ -74,6 +74,15 @@ impl ColMoves {
             rest: moves.collect(),
             string_slots,
         }
+    }
+
+    /// Each of `src`'s columns at `cols`, at its own width, into consecutive
+    /// output slots from `first`.
+    pub fn onto(first: usize, cols: impl IntoIterator<Item = ColumnLocator>, src: &SchemaDescriptor) -> Self {
+        let copies = (first..)
+            .zip(cols)
+            .map(|(slot, src)| ColCopy { src, slot, width: src.size() });
+        Self::new(copies.collect(), src)
     }
 
     /// The copies, in the order they were given.

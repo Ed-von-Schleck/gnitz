@@ -150,13 +150,7 @@ impl JoinPlan {
             }
             JoinKind::Cross => Walk::Cross,
         };
-        let t_moves = ColMoves::new(
-            (t_first..)
-                .zip(t_cols)
-                .map(|(slot, src)| ColCopy { src, slot, width: src.size() })
-                .collect(),
-            walked,
-        );
+        let t_moves = ColMoves::onto(t_first, t_cols, walked);
         Ok(JoinPlan {
             output_schema,
             walk,
@@ -259,15 +253,24 @@ impl RangeProbe {
         }
     }
 
-    /// The trace key range this probe covers for a delta row whose PK region is
-    /// `pk` (`equality prefix ‖ range slot`). `None` when it is provably empty.
-    fn cut_points(&self, pk: &[u8]) -> Option<(PkBuf, Option<PkBuf>)> {
-        let (group, stride) = (&pk[..self.eq_size], pk.len());
-        let split = self.split(pk);
-        match self.above {
-            true => band(split?, key_above(group, stride)),
-            false => band(group_floor(group, stride), split),
-        }
+    /// The trace key range a delta group meets, its rows' PK regions running
+    /// from `first` to `last` (`equality prefix ‖ range slot`); `None` when it
+    /// is provably empty. The group shares one bound, so the row whose split
+    /// spans widest cuts for all of them: the first above, the last below.
+    /// Where `zero`, the group's weights sum to zero, so the trace rows past
+    /// the other end row's split, which meet the whole group, are left out.
+    #[inline(always)]
+    fn span(&self, first: &[u8], last: &[u8], zero: bool) -> Option<(PkBuf, Option<PkBuf>)> {
+        let (group, stride) = (&first[..self.eq_size], first.len());
+        let start = match self.above || zero {
+            true => self.split(first)?,
+            false => group_floor(group, stride),
+        };
+        let end = match !self.above || zero {
+            true => self.split(last),
+            false => None,
+        };
+        band(start, end.or_else(|| key_above(group, stride)))
     }
 
     /// The first trace key at or past the split a delta row whose PK region is
@@ -276,17 +279,6 @@ impl RangeProbe {
         match self.cuts_below {
             true => Some(PkBuf::from_bytes(pk)),
             false => key_above(pk, pk.len()),
-        }
-    }
-
-    /// The greatest ordering a delta slot may have against a trace slot while
-    /// still falling before the split that slot induces in the group: `Ge` and
-    /// `Lt` put an equal slot before it, `Gt` and `Le` after.
-    #[inline]
-    fn last_before_split(&self) -> Ordering {
-        match self.cuts_below {
-            true => Ordering::Equal,
-            false => Ordering::Less,
         }
     }
 }
@@ -405,11 +397,18 @@ fn write_pairings(delta: &Batch, cursor: &ReadCursor, plan: &JoinPlan, pairs: &[
     let mut out = Batch::with_capacity(output_schema, rows);
 
     // The heap is reserved once, with room for the long trace cells the
-    // pairings relocate. They are summed only over a short list: there the
+    // pairings relocate: an upper bound, as the blob cache stores a span two
+    // cells share once. They are summed only over a short list: there the
     // heap's regrowth costs more than the pass, while over a long list
     // regrowth is amortised and the pass is the larger cost.
-    let trace_long = match pairs.len() <= MAX_RESERVE_SCAN_PAIRS {
-        true => trace_long_bytes(cursor, plan, pairs),
+    let t_strings = plan.t_moves.string_slots();
+    let trace_long = match t_strings != 0 && pairs.len() <= MAX_RESERVE_SCAN_PAIRS {
+        true => (pairs.iter())
+            .map(|p| {
+                let (src, row) = cursor.row_at(p.at);
+                row_long_bytes(src, t_strings, row)
+            })
+            .sum(),
         false => 0,
     };
     // The delta's heap rides whole unless relocating the emitted cells is
@@ -567,23 +566,6 @@ fn write_pairings(delta: &Batch, cursor: &ReadCursor, plan: &JoinPlan, pairs: &[
 /// before writing.
 const MAX_RESERVE_SCAN_PAIRS: usize = 256;
 
-/// The heap bytes of the long cells in the trace's string columns that `pairs`
-/// names, one row per pairing: an upper bound on what the relocation appends,
-/// as the blob cache stores a span two cells share once.
-fn trace_long_bytes(cursor: &ReadCursor, plan: &JoinPlan, pairs: &[Pairing]) -> usize {
-    let mask = plan.t_moves.string_slots();
-    if mask == 0 {
-        return 0;
-    }
-    pairs
-        .iter()
-        .map(|p| {
-            let (src, row) = cursor.row_at(p.at);
-            row_long_bytes(src, mask, row)
-        })
-        .sum()
-}
-
 /// Each pairing's delta run, as [`copy_runs`] takes it. Runs ascend by start:
 /// every walk meets the delta's groups in ascending order, and `Cross` emits
 /// the whole delta each time.
@@ -646,7 +628,7 @@ fn equi_merge_walk(delta: &Batch, cursor: &mut ReadCursor, mut emit: impl FnMut(
         let dk = delta.get_pk_bytes(i);
         if cursor.seek_pk_group_ascending(dk) {
             let j = pk_group_end(delta.pk(), k, i, k); // delta group
-            cursor.for_each_pk_group_row(dk, |c| emit(i, j, c));
+            cursor.for_each_row_while(|pk| pk.starts_with(dk), |c| emit(i, j, c));
             i = j;
         } else if let Some(pk) = cursor.current_pk() {
             i = delta.seek(&pk[..k], Some(i)); // skip delta
@@ -671,34 +653,22 @@ fn range_merge_walk(
     probe: RangeProbe,
     mut emit: impl FnMut(usize, usize, &ReadCursor),
 ) {
-    let (eq_size, above) = (probe.eq_size, probe.above);
-    let (stride, last) = (delta.schema().pk_stride(), probe.last_before_split());
+    let RangeProbe { eq_size, above, cuts_below, .. } = probe;
+    let stride = delta.schema().pk_stride();
+    // A delta slot falls before the split a trace slot induces up to this
+    // ordering: `Ge` and `Lt` put an equal slot before it, `Gt` and `Le` after.
+    let last = if cuts_below { Ordering::Equal } else { Ordering::Less };
     let mut lo = 0;
     while lo < delta.len() {
         let hi = pk_group_end(delta.pk(), stride, lo, eq_size);
-        // The group shares one bound, so the row whose other bound spans
-        // widest cuts for all of them.
-        let cut_row = if above { lo } else { hi - 1 };
-        let Some((mut start, mut end)) = probe.cut_points(delta.get_pk_bytes(cut_row)) else {
+        // Weight only, a group summing to zero writes nothing.
+        let zero = probe.skip_zero && (lo..hi).map(|i| delta.get_weight(i) as i128).sum::<i128>() == 0;
+        let Some((start, end)) = probe.span(delta.get_pk_bytes(lo), delta.get_pk_bytes(hi - 1), zero) else {
             // Provably empty, so the cursor never moved here and says nothing
             // about the trace past this group.
             lo = hi;
             continue;
         };
-        // A trace row past the far row's split meets the whole group: weight
-        // only, a group summing to zero writes nothing there. The far split
-        // carries the group's equality prefix, so it stays inside the band.
-        if probe.skip_zero && (lo..hi).map(|i| delta.get_weight(i) as i128).sum::<i128>() == 0 {
-            let far = probe.split(delta.get_pk_bytes(if above { hi - 1 } else { lo }));
-            match (above, far) {
-                (true, far) => end = far.or(end),
-                (false, Some(far)) => start = far,
-                (false, None) => {
-                    lo = hi;
-                    continue;
-                }
-            }
-        }
         // Backward-capable: under `Gt`/`Ge` the start cut can lie below where
         // the last sweep left the cursor.
         cursor.advance_to(start.pk_bytes());

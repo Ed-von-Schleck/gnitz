@@ -6,7 +6,7 @@ use crate::test_support::{
     RowKey, TestTrace, certified, join_reference, keyed_schema, make_batch, make_schema_u64_i64, make_schema_u128_i64,
     pk_only_schema, pk_payload_schema, rekey_plan, zset_of,
 };
-use gnitz_wire::{NullKeys, TypeCode};
+use gnitz_wire::{NullKeys, RangeRel, TypeCode};
 use gnitz_zset::repr::{Batch, BatchBuilder};
 use gnitz_zset::schema::{SchemaColumn, SchemaDescriptor};
 
@@ -381,28 +381,39 @@ fn a_reused_plan_writes_what_a_fresh_one_writes() {
 }
 
 // -----------------------------------------------------------------------
-// RangeProbe::cut_points, over 1-byte slots so the keys are exact-comparable
+// RangeProbe::span, over 1-byte slots so the keys are exact-comparable
 // -----------------------------------------------------------------------
 
-/// The cut points are exact: for `pk = eq ‖ d` under every rel, `[start, end)`
-/// holds exactly the keys of `pk`'s eq group whose slot stands in `rel` to `d`
-/// — the delta on the right, so `rel` reads as the trace's relation to it —
-/// and `None` only when no key does. Every key of one and two `U8` columns, at
-/// the slots and eq groups where the cut arithmetic carries.
+/// A span is exact: for a delta group `first ..= last` of one eq group under
+/// every rel, `[start, end)` holds exactly the keys of that eq group whose slot
+/// stands in `rel` to the slot of `first` or of `last` — the delta on the
+/// right, so `rel` reads as the trace's relation to it — and, where the group's
+/// weights sum to zero, exactly those standing so to one of them alone; `None`
+/// only when no key does. Over one and two `U8` columns, at the slots and eq
+/// groups where the cut arithmetic carries; a span is one key interval, so
+/// keys of the eq group and its neighbours show any key it holds outside.
 #[test]
-fn cut_points_hold_exactly_the_keys_rel_admits() {
+fn a_span_holds_exactly_the_keys_rel_admits() {
     const EDGES: [u8; 6] = [0x00, 0x01, 0x07, 0x7F, 0xFE, 0xFF];
     for len in [1usize, 2] {
         let schema = pk_only_schema(&vec![TypeCode::U8; len]);
         let keys: Vec<Vec<u8>> = (0..1usize << (8 * len))
             .map(|k| k.to_be_bytes()[size_of::<usize>() - len..].to_vec())
             .collect();
-        let pks = keys.iter().filter(|k| k.iter().all(|b| EDGES.contains(b)));
-        for pk in pks {
-            let (eq, d) = pk.split_at(len - 1);
+        let pks: Vec<&Vec<u8>> = keys.iter().filter(|k| k.iter().all(|b| EDGES.contains(b))).collect();
+        let groups = pks.iter().flat_map(|&first| {
+            let eq = &first[..len - 1];
+            (pks.iter())
+                .filter(move |last| last[..len - 1] == *eq && last >= &&first)
+                .map(move |&last| (first, last))
+        });
+        for (first, last) in groups {
+            // The eq group's keys and its neighbours', as integers.
+            let eq = |k: &[u8]| k[..len - 1].iter().fold(0i32, |n, &b| n << 8 | i32::from(b));
+            let near: Vec<&Vec<u8>> = keys.iter().filter(|k| (eq(k) - eq(first)).abs() <= 1).collect();
             for &rel in RangeRel::ALL {
-                let admits = |k: &[u8]| {
-                    let (k_eq, s) = k.split_at(len - 1);
+                let admits = |k: &[u8], by: &[u8]| {
+                    let ((k_eq, s), (eq, d)) = (k.split_at(len - 1), by.split_at(len - 1));
                     k_eq == eq
                         && match rel {
                             RangeRel::Lt => s < d,
@@ -411,17 +422,25 @@ fn cut_points_hold_exactly_the_keys_rel_admits() {
                             RangeRel::Ge => s >= d,
                         }
                 };
-                let want: Vec<&Vec<u8>> = keys.iter().filter(|k| admits(k)).collect();
-                let got: Vec<&Vec<u8>> = match RangeProbe::new(&schema, rel, true).cut_points(pk) {
-                    None => Vec::new(),
-                    Some((start, end)) => keys
-                        .iter()
-                        .filter(|k| {
-                            k.as_slice() >= start.pk_bytes() && end.as_ref().is_none_or(|e| k.as_slice() < e.pk_bytes())
+                let probe = RangeProbe::new(&schema, rel, true);
+                for zero in [false, true] {
+                    let want: Vec<&Vec<u8>> = (near.iter().copied())
+                        .filter(|k| match zero {
+                            false => admits(k, first) || admits(k, last),
+                            true => admits(k, first) != admits(k, last),
                         })
-                        .collect(),
-                };
-                assert_eq!(got, want, "pk={pk:02x?} rel={rel:?}");
+                        .collect();
+                    let got: Vec<&Vec<u8>> = match probe.span(first, last, zero) {
+                        None => Vec::new(),
+                        Some((start, end)) => (near.iter().copied())
+                            .filter(|k| {
+                                k.as_slice() >= start.pk_bytes()
+                                    && end.as_ref().is_none_or(|e| k.as_slice() < e.pk_bytes())
+                            })
+                            .collect(),
+                    };
+                    assert_eq!(got, want, "first={first:02x?} last={last:02x?} rel={rel:?} zero={zero}");
+                }
             }
         }
     }

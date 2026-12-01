@@ -388,14 +388,6 @@ impl ReadCursor {
         (&self.sources[src as usize], row as usize)
     }
 
-    /// Walk `key`'s PK group — as [`Self::seek_pk_group_ascending`] reads a key —
-    /// from wherever the cursor stands, invoking `f` at each emitted row; on
-    /// return the cursor sits past the group.
-    #[inline]
-    pub(crate) fn for_each_pk_group_row<F: FnMut(&ReadCursor)>(&mut self, key: &[u8], f: F) {
-        self.for_each_row_while(|pk| pk.starts_with(key), f);
-    }
-
     /// Walk forward while `cont` holds of the PK, calling `f` on each row; on
     /// return the cursor sits ON the first row `cont` rejected, or is exhausted.
     /// Seek-free.

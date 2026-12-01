@@ -96,7 +96,7 @@ impl PkSetGather {
                 self.next += 1;
                 if self.cursor.seek_pk_group_ascending(key) {
                     self.cursor
-                        .for_each_pk_group_row(key, |c| picks.push(c.current_position()));
+                        .for_each_row_while(|pk| pk.starts_with(key), |c| picks.push(c.current_position()));
                 }
             }
             (!picks.is_empty()).then(|| {

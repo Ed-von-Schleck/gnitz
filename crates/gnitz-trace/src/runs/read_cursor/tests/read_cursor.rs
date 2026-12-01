@@ -156,7 +156,7 @@ proptest! {
                 }
             }
             let mut group = Vec::new();
-            fresh.for_each_pk_group_row(k, |c| group.push(current(c)));
+            fresh.for_each_row_while(|pk| pk.starts_with(k), |c| group.push(current(c)));
             prop_assert_eq!(group, rows_where(&|p, _| p == &k[..]));
 
             for n in [1, stride] {

@@ -14,12 +14,6 @@ fn col_moves_carry_each_copied_null_bit_into_its_slot() {
     let schema = u64_pk_schema(&[col(true), col(false), col(true), col(true)]);
     let pk = schema.locate(0);
     let payload = |pi: usize| schema.payload_locator(pi);
-    let copies = |srcs: &[ColumnLocator]| -> Vec<ColCopy> {
-        srcs.iter()
-            .enumerate()
-            .map(|(slot, &src)| ColCopy { src, slot, width: 8 })
-            .collect()
-    };
     let nullable = schema.nullable_payload_slots();
     let (src_start, dst_base) = (3, 5);
     for (srcs, shape) in [
@@ -27,7 +21,7 @@ fn col_moves_carry_each_copied_null_bit_into_its_slot() {
         (vec![payload(0), payload(1), payload(2)], "Mask"),
         (vec![payload(2), payload(0), pk, payload(3), payload(1)], "Permute"),
     ] {
-        let moves = ColMoves::new(copies(&srcs), &schema);
+        let moves = ColMoves::onto(0, srcs.iter().copied(), &schema);
         for n in [0, 1, 255, 256, 257, 600] {
             let src_word = |row: usize| mix(row as u64 + 1).rotate_left(row as u32 % 64);
             let src: Vec<u8> = (0..src_start + n).flat_map(|row| src_word(row).to_le_bytes()).collect();
@@ -69,10 +63,5 @@ fn col_moves_name_the_string_slots_they_copy() {
         schema.payload_locator(0),
         schema.payload_locator(5),
     ];
-    let copies = srcs
-        .iter()
-        .enumerate()
-        .map(|(slot, &src)| ColCopy { src, slot, width: src.size() })
-        .collect();
-    assert_eq!(ColMoves::new(copies, &schema).string_slots(), 1 << 3 | 1 << 5);
+    assert_eq!(ColMoves::onto(0, srcs, &schema).string_slots(), 1 << 3 | 1 << 5);
 }

@@ -29,7 +29,7 @@ use gnitz_zset::algebra::{GroupOutKey, GroupPrefix};
 use gnitz_zset::repr::{Batch, MemBatch, Pick, pk_group_end};
 use gnitz_zset::schema::{DerivedSchema, Generic, PayloadOrder, SchemaColumn, SchemaDescriptor, compare_pk_ordering};
 
-use gnitz_expr::{ColCopy, ColumnLocator};
+use gnitz_expr::ColumnLocator;
 use gnitz_zset::algebra::{ColMoves, IMAGE_COL, OrderCol, copy_columns};
 
 use window::{Running, Window};
@@ -369,18 +369,13 @@ impl OrderIndex {
         }
         let schema = b.finish().map_err(|e| format!("order index: {e}"))?;
         let first = schema.num_columns() - carried.len();
-        let copies: Vec<ColCopy> = carried
-            .iter()
-            .zip(images..)
-            .map(|(&src, slot)| ColCopy { src, slot, width: src.size() })
-            .collect();
         let index = OrderIndex {
             key,
             prefix,
             lead,
             rest,
             row: (first..first + row_cols).map(|c| schema.locate(c)).collect(),
-            moves: ColMoves::new(copies, input),
+            moves: ColMoves::onto(images, carried, input),
             images: (first - images..first).map(|c| schema.locate(c)).collect(),
             schema,
         };
