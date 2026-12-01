@@ -713,21 +713,26 @@ def tpch(n, rng):
     }
 
 
+TPCH_TABLES = [
+    "CREATE TABLE region (r_key BIGINT NOT NULL PRIMARY KEY, r_name TEXT NOT NULL)",
+    "CREATE TABLE nation (n_key BIGINT NOT NULL PRIMARY KEY, n_name TEXT NOT NULL, n_region BIGINT NOT NULL)",
+    "CREATE TABLE customer (c_key BIGINT NOT NULL PRIMARY KEY, c_name TEXT NOT NULL, c_nation BIGINT NOT NULL, "
+    "c_acctbal BIGINT NOT NULL)",
+    "CREATE TABLE orders (o_key BIGINT NOT NULL PRIMARY KEY, o_cust BIGINT NOT NULL, o_status TEXT NOT NULL, "
+    "o_date BIGINT NOT NULL, o_price BIGINT NOT NULL)",
+    "CREATE TABLE lineitem (l_order BIGINT NOT NULL, l_line BIGINT NOT NULL, l_qty BIGINT NOT NULL, "
+    "l_price BIGINT NOT NULL, l_disc DOUBLE NOT NULL, l_tax DOUBLE NOT NULL, l_ship BIGINT NOT NULL, "
+    "l_rflag TEXT NOT NULL, l_lstatus TEXT NOT NULL, l_mode TEXT NOT NULL, PRIMARY KEY (l_order, l_line))",
+]
+
+
 TPCH = Shape(
     "tpch", "analytics",
     "TPC-H's schema under five of its queries as views — pricing summary, shipping priority, revenue forecast, "
     "shipping modes, order priority — with Zipfian customers and orders, and the oldest tenth of the orders and "
     "the oldest tenth of the line items deleted oldest first",
     ("l0", "compacted", "large"),
-    ["CREATE TABLE region (r_key BIGINT NOT NULL PRIMARY KEY, r_name TEXT NOT NULL)",
-     "CREATE TABLE nation (n_key BIGINT NOT NULL PRIMARY KEY, n_name TEXT NOT NULL, n_region BIGINT NOT NULL)",
-     "CREATE TABLE customer (c_key BIGINT NOT NULL PRIMARY KEY, c_name TEXT NOT NULL, c_nation BIGINT NOT NULL, "
-     "c_acctbal BIGINT NOT NULL)",
-     "CREATE TABLE orders (o_key BIGINT NOT NULL PRIMARY KEY, o_cust BIGINT NOT NULL, o_status TEXT NOT NULL, "
-     "o_date BIGINT NOT NULL, o_price BIGINT NOT NULL)",
-     "CREATE TABLE lineitem (l_order BIGINT NOT NULL, l_line BIGINT NOT NULL, l_qty BIGINT NOT NULL, "
-     "l_price BIGINT NOT NULL, l_disc DOUBLE NOT NULL, l_tax DOUBLE NOT NULL, l_ship BIGINT NOT NULL, "
-     "l_rflag TEXT NOT NULL, l_lstatus TEXT NOT NULL, l_mode TEXT NOT NULL, PRIMARY KEY (l_order, l_line))",
+    [*TPCH_TABLES,
      "CREATE VIEW v_q1_base AS SELECT l_rflag, l_lstatus, l_qty, l_price, l_price*(1-l_disc) AS disc_price, "
      "l_price*(1-l_disc)*(1+l_tax) AS charge, l_disc FROM lineitem WHERE l_ship <= 900",
      "CREATE VIEW v_q1 AS SELECT l_rflag, l_lstatus, SUM(l_qty) AS sum_qty, SUM(l_price) AS sum_base, "
@@ -753,8 +758,32 @@ TPCH = Shape(
     tpch, retire={"orders": 0.1, "lineitem": 0.1}, read="v_q1", unverified={v: FLOAT for v in ("v_q1", "v_q3", "v_q6")})
 
 
+# Each body is written as TPC-H writes it: the relations in its FROM order, and every
+# join condition and filter in the WHERE.
+TPCH_JOINS = Shape(
+    "tpch_joins", "join",
+    "TPC-H's schema under four- and five-way joins written in the benchmark's own FROM order, whose most "
+    "selective filter is on a relation that order reaches last: one region's revenue by nation, returned "
+    "items by customer, and the line items of one region",
+    ("l0", "compacted", "large"),
+    [*TPCH_TABLES,
+     "CREATE VIEW v_q5 AS SELECT n_name, COUNT(*) AS n, SUM(l_price) AS gross "
+     "FROM customer, orders, lineitem, nation, region "
+     "WHERE c_key = o_cust AND l_order = o_key AND c_nation = n_key AND n_region = r_key AND r_name = 'ASIA' "
+     "AND o_date >= 500 AND o_date < 865 GROUP BY n_name",
+     "CREATE VIEW v_q10 AS SELECT c_key, c_name, n_name, COUNT(*) AS n, SUM(l_price) AS lost "
+     "FROM customer, orders, lineitem, nation "
+     "WHERE c_key = o_cust AND l_order = o_key AND c_nation = n_key AND o_date >= 1000 AND o_date < 1090 "
+     "AND l_rflag = 'R' GROUP BY c_key, c_name, n_name",
+     "CREATE VIEW v_europe AS SELECT l_order, l_line, l_qty, o_date, c_name, n_name "
+     "FROM lineitem, orders, customer, nation, region "
+     "WHERE l_order = o_key AND o_cust = c_key AND c_nation = n_key AND n_region = r_key AND r_name = 'EUROPE'"],
+    tpch, retire={"orders": 0.1, "lineitem": 0.1}, read="v_q5")
+
+
 SCENARIOS = [
     TPCH,
+    TPCH_JOINS,
     Statements("statements", "sql", Statements.__doc__.split(":")[0]),
     Reads("reads", "sql", "the binary read verbs against views: scan, seek by a group key and by a base key, "
                           "an index seek, an ad-hoc aggregate, and one snapshot of two and of eight views"),

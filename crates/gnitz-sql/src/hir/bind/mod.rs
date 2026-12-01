@@ -16,6 +16,7 @@
 mod decorrelate;
 mod group;
 mod join;
+mod reorder;
 mod subquery;
 mod wildcard;
 mod window;
@@ -44,7 +45,7 @@ use crate::validate::{QueryEnvelope, SelectSite, reject_unhonored_query_clauses,
 use gnitz_core::{RelName, Schema};
 use gnitz_wire::{ColType, ColumnDef, WeightSlots};
 use group::bind_grouped_suffix;
-use join::{fold_join_step, join_keys_and_type};
+use join::{BoundStep, bind_join_step, join_keys_and_type};
 use sqlparser::ast::{
     Expr, Function, FunctionArguments, Ident, InTarget, JoinConstraint, Query, Select, SelectItem,
     SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier, TableAliasColumnDef, TableFactor,
@@ -442,12 +443,14 @@ fn resolve_table_factor(
 /// Bind one single-SELECT body to its projection over `Filter?(source)`, in the
 /// body's shape: plain, DISTINCT, grouped or windowed. `source` is the FROM
 /// relation or the left-deep fold of its join steps — one relation being the
-/// same tree with no step. Steps fold in syntactic order (no reordering), so
+/// same tree with no step. Each step's names resolve against the relations
+/// written before it. An outer step joins everything written before it, so
 /// `a LEFT JOIN b JOIN c` is `(a LEFT JOIN b) JOIN c`, and a comma binds
-/// loosest: `FROM a JOIN b ON …, c` is `((a JOIN b) , c)`.
+/// loosest: `FROM a JOIN b ON …, c` is `((a JOIN b) , c)`; the INNER steps
+/// between outer ones join in the order `reorder` chooses.
 ///
 /// Conjuncts are placed as each join and filter is built — the step's into its
-/// join, the WHERE's over the whole fold (`hir::place`).
+/// join, the WHERE's over the first join reading all it reads (`hir::place`).
 pub(super) fn bind_select(
     cx: &BindCx<'_>,
     select: &Select,
@@ -464,8 +467,8 @@ pub(super) fn bind_select(
     reject_unhonored_select_clauses(select, site, stmt)?;
 
     // The first FROM relation (a table, a CTE, or a derived table) seeds the
-    // accumulator and the scope; its cols are what name resolution starts from.
-    let (mut left, mut scope) = match (select.from.first(), surface) {
+    // leaves and the scope; its cols are what name resolution starts from.
+    let (seed, mut scope) = match (select.from.first(), surface) {
         (Some(first), _) => {
             let (rel, alias, cols) = resolve_table_factor(cx, &first.relation)?;
             (rel, JoinScope::single(alias, cols))
@@ -479,17 +482,32 @@ pub(super) fn bind_select(
         }
     };
 
+    // The FROM as the relations its INNER steps join: an outer step joins
+    // everything written before it, which is then one relation to the steps after.
+    let (mut leaves, mut on) = (vec![seed], Vec::new());
     for (i, item) in select.from.iter().enumerate() {
-        // Item 0's relation seeded the accumulator above; every later item is one
+        // Item 0's relation seeded the leaves above; every later item is one
         // more INNER step carrying no keys of its own — the comma's whole meaning.
-        if i > 0 {
-            let comma = (&JoinConstraint::None, JoinType::Inner);
-            left = fold_join_step(cx, &mut scope, left, &item.relation, comma)?;
-        }
-        // Then that item's own JOIN chain, left-deep in syntactic order.
-        for join in &item.joins {
-            let step = join_keys_and_type(join)?;
-            left = fold_join_step(cx, &mut scope, left, &join.relation, step)?;
+        let comma = (i > 0).then_some((&item.relation, (&JoinConstraint::None, JoinType::Inner)));
+        // Then that item's own JOIN chain, in syntactic order.
+        let joins = item
+            .joins
+            .iter()
+            .map(|j| join_keys_and_type(j).map(|k| (&j.relation, k)));
+        for step in comma.map(Ok).into_iter().chain(joins) {
+            let (relation, constraint) = step?;
+            let BoundStep { right, kind, on: step_on } = bind_join_step(cx, &mut scope, relation, constraint)?;
+            match kind {
+                JoinType::Inner => {
+                    leaves.push(right);
+                    on.extend(step_on);
+                }
+                _ => {
+                    let prefix =
+                        reorder::build(cx.ids, std::mem::take(&mut leaves), std::mem::take(&mut on), Vec::new())?;
+                    leaves.push(RelExpr::join(cx.ids, prefix, right, kind, step_on)?);
+                }
+            }
         }
     }
 
@@ -512,24 +530,23 @@ pub(super) fn bind_select(
     // cuts. The projection is bound in SELECT order (the PK-front
     // placement is physical, applied at lowering).
     let ctx = &format!("{stmt} projection");
-    if let Some(where_expr) = &select.selection {
-        // A view's WHERE reading the current time joins in `_system.clock`, whose
-        // columns no name reaches; NOW() reads its `now`.
-        let now = match surface.is_view() && crate::bind::mentions_now(where_expr) {
-            true => {
-                let (clock, now) = bind_clock(cx)?;
-                left = RelExpr::join(cx.ids, left, clock, JoinType::Inner, Vec::new())?;
-                Some(now)
-            }
-            false => None,
-        };
-        let leaf = ScopeLeaf {
-            scope: &scope,
-            sub: where_sub,
-            now: now.as_ref(),
-        };
-        let mut preds = bind_conjuncts(where_expr, &leaf).map_err(|e| e.in_clause("WHERE"))?;
-        if let Some(now) = &now {
+    // A view's WHERE reading the current time joins in `_system.clock`, whose
+    // columns no name reaches; NOW() reads its `now`.
+    let where_expr = select.selection.as_ref();
+    let clock = match where_expr.is_some_and(|w| surface.is_view() && crate::bind::mentions_now(w)) {
+        true => Some(bind_clock(cx)?),
+        false => None,
+    };
+    let mut preds = match where_expr {
+        Some(w) => {
+            let now = clock.as_ref().map(|(_, now)| now);
+            let leaf = ScopeLeaf { scope: &scope, sub: where_sub, now };
+            bind_conjuncts(w, &leaf).map_err(|e| e.in_clause("WHERE"))?
+        }
+        None => Vec::new(),
+    };
+    let clock = match clock {
+        Some((clock, now)) => {
             let reading: Vec<usize> = (0..preds.len())
                 .filter(|&i| preds[i].any_ref(|id| *id == now.id))
                 .collect();
@@ -540,12 +557,23 @@ pub(super) fn bind_select(
                     reading.len()
                 )));
             };
-            left = RelExpr::filter(cx.ids, left, vec![preds.swap_remove(at)])?;
-            require_keyed_clock(&left, stmt)?;
+            Some((clock, preds.swap_remove(at)))
         }
-        // The WHERE's subqueries leave `subs` here, so the SELECT list's are
-        // what remains for the projection to join in.
-        left = decorrelate::join_where(cx.ids, left, preds, &subs.take())?;
+        None => None,
+    };
+    // The WHERE's subqueries leave `subs` here, so the SELECT list's are what
+    // remains for the projection to join in. A conjunct reading one is the
+    // decorrelation's to place; every other filters the FROM.
+    let subs = subs.take();
+    let (reading, plain) = (preds.into_iter()).partition(|p| p.any_ref(|id| subs.iter().any(|s| s.produces(*id))));
+    let mut left = reorder::build(cx.ids, leaves, on, plain)?;
+    if let Some((clock, conj)) = clock {
+        left = RelExpr::join(cx.ids, left, clock, JoinType::Inner, Vec::new())?;
+        left = RelExpr::filter(cx.ids, left, vec![conj])?;
+        require_keyed_clock(&left, stmt)?;
+    }
+    if where_expr.is_some() {
+        left = decorrelate::join_where(cx.ids, left, reading, &subs)?;
         // A WHERE that narrows an outer join leaves the side it null-filled as declared.
         scope.adopt_nullability(&left.cols());
     }

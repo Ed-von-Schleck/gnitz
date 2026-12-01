@@ -8,21 +8,19 @@ use crate::error::GnitzSqlError;
 use crate::ir::BExpr;
 use std::rc::Rc;
 
-/// `source` filtered by `preds`, with every subquery in `subs` that `preds` read
-/// joined in: the conjuncts reading none are placed into `source`, the
-/// subqueries joined over that, and the rest filter the joins.
+/// `source` filtered by `reading`, WHERE conjuncts each reading a subquery of
+/// `subs`, with every subquery they read joined in: the subqueries joined over
+/// `source`, and the conjuncts filtering the joins.
 pub(super) fn join_where(
     ids: &ColIdGen,
     source: Rc<RelExpr>,
-    preds: Vec<HirExpr>,
+    reading: Vec<HirExpr>,
     subs: &[SubqueryRef],
 ) -> Result<Rc<RelExpr>, GnitzSqlError> {
-    let reads_sub = |p: &HirExpr| p.any_ref(|id| subs.iter().any(|s| s.produces(*id)));
-    let (reading, plain): (Vec<_>, Vec<_>) = preds.into_iter().partition(reads_sub);
     let mut joins = Joins {
         ids,
         pending: subs.iter().collect(),
-        cur: RelExpr::filter(ids, source, plain)?,
+        cur: source,
     };
     let mut kept = Vec::new();
     for pred in reading {

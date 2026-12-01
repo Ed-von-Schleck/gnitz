@@ -1,6 +1,6 @@
-//! FROM-join binding: one join step folded onto the accumulated left input.
+//! FROM-join binding: one join step bound against the scope it was written in.
 
-use super::super::{ColId, HirCol, JoinType, RelExpr};
+use super::super::{ColId, HirCol, HirExpr, JoinType, RelExpr};
 use super::{BindCx, JoinScope, ScopeLeaf, resolve_table_factor};
 use crate::bind::bind_conjuncts;
 use crate::error::GnitzSqlError;
@@ -34,17 +34,24 @@ pub(super) fn join_keys_and_type(join: &sqlparser::ast::Join) -> Result<(&JoinCo
     })
 }
 
-/// Fold one join step onto the accumulated left input: resolve the right
-/// relation, derive the step's ON conjuncts from its constraint, merge away the
-/// duplicate copy of each `USING` / `NATURAL` column, and take the join's output
-/// nullability into the scope.
-pub(super) fn fold_join_step(
+/// One join step bound against the scope it was written in: its right relation,
+/// its kind, and its ON conjuncts.
+pub(super) struct BoundStep {
+    pub(super) right: Rc<RelExpr>,
+    pub(super) kind: JoinType,
+    pub(super) on: Vec<HirExpr>,
+}
+
+/// Bind one join step against the scope so far: resolve the right relation,
+/// derive the step's ON conjuncts from its constraint, merge away the duplicate
+/// copy of each `USING` / `NATURAL` column, and take the join's output
+/// nullability into the scope. The join itself is not built.
+pub(super) fn bind_join_step(
     cx: &BindCx<'_>,
     scope: &mut JoinScope,
-    left: Rc<RelExpr>,
     relation: &TableFactor,
     (keys, kind): (&JoinConstraint, JoinType),
-) -> Result<Rc<RelExpr>, GnitzSqlError> {
+) -> Result<BoundStep, GnitzSqlError> {
     let (right_src, ralias, rcols) = resolve_table_factor(cx, relation)?;
 
     // Before `scope.push` below: a `USING`/`NATURAL` name pairs against the left
@@ -109,7 +116,7 @@ pub(super) fn fold_join_step(
     // A later ON, the WHERE and the projection resolve against the widened columns.
     let (l, r) = scope.combined.split_at_mut(split);
     kind.widen_sides(l.iter_mut().map(|c| &mut c.def), r.iter_mut().map(|c| &mut c.def));
-    RelExpr::join(cx.ids, left, right_src, kind, on)
+    Ok(BoundStep { right: right_src, kind, on })
 }
 
 /// The `(left col, right col)` pair for each merged column name: the left copy

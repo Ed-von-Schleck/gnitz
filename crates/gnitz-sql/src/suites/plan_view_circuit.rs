@@ -728,3 +728,74 @@ fn a_subquery_over_a_join_body_plans_as_its_derived_table_spelling() {
         assert_eq!(circuits(joined), circuits(derived), "`{joined}`");
     }
 }
+
+/// An INNER join of three or more relations starts from the one a constant
+/// filter narrows, joins no relation before something compares it to the
+/// prefix, and keeps the written order where nothing tells two orders apart.
+#[test]
+fn an_inner_join_of_many_relations_is_ordered_by_its_filters_and_keys() {
+    let (i, s, f) = (TypeCode::I64, TypeCode::String, TypeCode::F64);
+    let cat = catalog(vec![
+        (
+            "region",
+            table(40, vec![col("r_key", i), col("r_name", s), col("r_f", f)], vec![0]),
+        ),
+        (
+            "nation",
+            table(41, vec![col("n_key", i), col("n_region", i), col("n_f", f)], vec![0]),
+        ),
+        (
+            "customer",
+            table(42, vec![col("c_key", i), col("c_nation", i)], vec![0]),
+        ),
+        ("orders", table(43, vec![col("o_key", i), col("o_cust", i)], vec![0])),
+        (
+            "item",
+            table(
+                44,
+                vec![col("l_order", i), col("l_line", i), col("l_qty", i)],
+                vec![0, 1],
+            ),
+        ),
+    ]);
+    // The relations the first segment scans, by source id.
+    let first_segment = |body: &str| -> Vec<u64> {
+        let chain = view(&cat, body);
+        let mut first: Vec<u64> = (chain.segments[0].circuit.ops())
+            .filter_map(|(_, op)| match op {
+                OpNode::ScanDelta { source, .. } => Some(*source),
+                _ => None,
+            })
+            .collect();
+        first.sort();
+        first
+    };
+    // Written from the fact table out; the filtered region is joined first.
+    let star = "SELECT l_order, l_line, l_qty FROM item, orders, customer, nation, region \
+                WHERE l_order = o_key AND o_cust = c_key AND c_nation = n_key AND n_region = r_key \
+                AND r_name = 'EUROPE'";
+    assert_eq!(first_segment(star), vec![40, 41]);
+    // The same body as explicit INNER JOINs, its keys in the ONs.
+    let joined = "SELECT l_order FROM item JOIN orders ON l_order = o_key JOIN customer ON o_cust = c_key \
+                  JOIN nation ON c_nation = n_key JOIN region ON n_region = r_key WHERE r_name = 'EUROPE'";
+    assert_eq!(first_segment(joined), vec![40, 41]);
+    // Nothing filters: the written order stands.
+    let chain = "SELECT l_order FROM item, orders, customer WHERE l_order = o_key AND o_cust = c_key";
+    assert_eq!(first_segment(chain), vec![43, 44]);
+    // Written with a step no comparison keys, which the order chosen has none of.
+    let crossed = "SELECT l_order FROM item, customer, orders WHERE l_order = o_key AND o_cust = c_key";
+    assert_eq!(total(&view(&cat, crossed), CrossJoin), 0);
+    // A range or a computed comparison connects its relations as an equality does.
+    let ranged = "SELECT l_order FROM item, orders, region WHERE l_order < o_key AND o_cust + 1 = r_key \
+                  AND r_name = 'EUROPE'";
+    assert_eq!(total(&view(&cat, ranged), CrossJoin), 0);
+    // A WHERE comparison no join can key on stays a filter, however the
+    // relations are ordered.
+    let floats = "SELECT l_order FROM item, nation, region WHERE l_order = n_key AND n_region = r_key \
+                  AND n_f = r_f";
+    view(&cat, floats);
+    // An outer step joins everything written before it: nothing after it joins first.
+    let outer = "SELECT l_order FROM item JOIN orders ON l_order = o_key LEFT JOIN customer ON o_cust = c_key \
+                 JOIN region ON c_nation = r_key WHERE r_name = 'EUROPE'";
+    assert_eq!(first_segment(outer), vec![43, 44]);
+}
