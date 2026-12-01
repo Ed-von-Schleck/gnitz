@@ -452,7 +452,30 @@ fn a_released_poll_parks_nothing() {
     let (blocks, _) = s.take_pushed(sub_id(2)).expect("the next poll's train is held");
     assert_eq!(blocks.len(), 1);
     assert_eq!(decode_wal_block(blocks[0].bytes(), &schema_a()).unwrap(), batch_a(&[8]));
-    assert!(!s.inbox.polls.untaken());
+    assert!(!s.inbox.polls.subs.values().any(untaken));
+}
+
+/// A train pushed behind a poll's terminal is out of sight until it ends: the
+/// item has ended, and what is held for it is its own train alone.
+#[test]
+fn a_train_pushed_behind_a_polls_terminal_is_unseen_until_it_ends() {
+    let (mut s, peer) = pair();
+    s.submit_delta_poll(sub_id(3), &[delta_item(7)]);
+    s.step(Interest::WRITE);
+    peer.recv();
+    let mut wire = framed(&delta_frame(7, Some(&batch_a(&[1])), None));
+    wire.extend(framed(&delta_terminal(7, 1, 9)));
+    wire.extend(framed(&pushed_marker(7, sub_id(3))));
+    wire.extend(framed(&delta_frame(7, Some(&batch_a(&[2])), None)));
+    peer.send_bytes(&wire);
+    step_until_idle(&mut s);
+    assert!(s.take_reading(sub_id(3)).is_none(), "the item ended");
+    let (blocks, at) = s.take_pushed(sub_id(3)).expect("the item is held");
+    let rows: Vec<ZSetBatch> = blocks
+        .iter()
+        .map(|b| decode_wal_block(b.bytes(), &schema_a()).unwrap())
+        .collect();
+    assert_eq!((rows, at), (vec![batch_a(&[1])], cursor(9)));
 }
 
 /// A train pushed in the same read as a poll's terminal joins the train the
@@ -497,7 +520,7 @@ fn a_poll_released_mid_train_drops_the_rest() {
     assert_eq!(await_reply(&mut s, after).unwrap(), 1);
     assert!(!s.is_closed());
     assert!(s.take_reading(sub_id(3)).is_none() && s.take_pushed(sub_id(3)).is_err());
-    assert!(!s.inbox.polls.untaken(), "nothing parked");
+    assert!(!s.inbox.polls.subs.values().any(untaken), "nothing parked");
 }
 
 /// A read of view 7's delta feed after `(tag 1, tick 4)`, kept as
@@ -828,6 +851,43 @@ fn a_pushed_train_between_replies_is_set_aside() {
     assert!(s.take_pushed(kept_as(sub, 1)).is_err(), "nobody holds it");
 }
 
+/// A train being pushed for a subscription a sync lets go of goes with it:
+/// its end parks nothing.
+#[test]
+fn a_train_cut_off_by_a_sync_parks_nothing() {
+    let (mut s, peer) = pair();
+    let sub = subscribe(&mut s, &peer);
+    let mut head = framed(&pushed_marker(40, sub));
+    head.extend(framed(&delta_frame(40, Some(&batch_a(&[1])), None)));
+    peer.send_bytes(&head);
+    s.step(Interest::READ);
+    let synced = s.submit_sync(&[], Duration::ZERO);
+    let mut rest = framed(&delta_terminal(40, 1, 9));
+    rest.extend(framed(&sync_answer(None)));
+    peer.send_bytes(&rest);
+    await_reply(&mut s, synced).unwrap();
+    assert!(s.inbox.polls.reading.is_empty() && s.inbox.polls.subs.is_empty());
+    assert!(s.take_pushed(sub).is_err(), "nobody holds it");
+}
+
+/// A connection lost in the middle of a pushed train ends its subscription.
+#[test]
+fn a_train_cut_off_by_the_connection_ends_its_subscription() {
+    let (mut s, peer) = pair();
+    let sub = subscribe(&mut s, &peer);
+    let synced = s.submit_sync(&[sub], Duration::ZERO);
+    let mut head = framed(&pushed_marker(40, sub));
+    head.extend(framed(&delta_frame(40, Some(&batch_a(&[1])), None)));
+    peer.send_bytes(&head);
+    drop(peer);
+    assert!(matches!(
+        await_reply(&mut s, synced),
+        Err(ClientError::ConnectionLost(_))
+    ));
+    assert!(s.inbox.polls.reading.is_empty());
+    assert!(matches!(s.take_pushed(sub), Err(ClientError::ConnectionLost(_))));
+}
+
 /// A released subscription parks nothing pushed for it afterwards, so the next
 /// sync still waits.
 #[test]
@@ -840,7 +900,7 @@ fn a_released_subscription_parks_no_pushed_train() {
     bytes.extend(framed(&reply_ctrl(0, 1)));
     peer.send_bytes(&bytes);
     assert_eq!(await_reply(&mut s, after).unwrap(), 1);
-    assert!(!s.inbox.polls.untaken(), "nothing parked");
+    assert!(!s.inbox.polls.subs.values().any(untaken), "nothing parked");
     assert!(s.take_pushed(sub).is_err(), "nobody holds it");
     let _synced = s.submit_sync(&[], Duration::from_secs(60));
     s.step(Interest::WRITE);
@@ -882,7 +942,7 @@ fn an_abandoned_kept_poll_is_ended_by_the_next_sync() {
     await_reply(&mut s, synced).unwrap();
     let gone = s.take_pushed(first).expect_err("nobody named it");
     assert!(gone.to_string().contains("not held"), "{gone:?}");
-    assert!(!s.inbox.polls.untaken());
+    assert!(!s.inbox.polls.subs.values().any(untaken));
 }
 
 #[test]

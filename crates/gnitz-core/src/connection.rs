@@ -312,11 +312,6 @@ impl Polls {
             park(held, end.map(|cursor| (train, cursor)));
         }
     }
-
-    /// Whether a subscription holds a train or an end nobody took yet.
-    fn untaken(&self) -> bool {
-        self.subs.values().any(untaken)
-    }
 }
 
 /// What inbound frames are fed to: the reply and sync lanes, the pushed train
@@ -382,9 +377,9 @@ impl Inbox {
         self.pending.len() + self.syncing.len()
     }
 
-    /// Fail every unanswered request with `why`.
+    /// Fail every unanswered request, and the pushed train being read, with `why`.
     fn fail_all(&mut self, why: &ClientError) {
-        for mut slot in self.pending.drain(..) {
+        for mut slot in self.pending.drain(..).chain(self.pushed.take()) {
             slot.fail(why.clone(), &mut self.polls);
         }
         for (mut to, _) in self.syncing.drain(..) {
@@ -473,77 +468,73 @@ impl Session {
     /// every row's NULL bits and cells, against the relation's own schema.
     /// A write goes as [`ClientTransport::write`] cuts it.
     pub(crate) fn submit(&mut self, req: Request<'_>) -> Sent<u64> {
-        let (to, sent) = promise();
-        // A control-only request: its verb, the relation it names, `arg0`, and its blob.
-        let none = Target::from(0);
-        let (verb, target, arg0, blob): (ClientVerb, Target, u64, &[u8]) = match req {
-            Request::AllocIds(n) => (ClientVerb::AllocIds, none, n, &[]),
-            Request::AllocSerial { table, count } => (ClientVerb::AllocSerialRange, table, count, &[]),
-            Request::SnapshotOpen => (ClientVerb::SnapshotOpen, none, 0, &[]),
-            Request::SnapshotClose(id) => (ClientVerb::SnapshotClose, none, id, &[]),
-            Request::Backup(name) => (ClientVerb::Backup, none, 0, name.as_bytes()),
-            Request::Promote => (ClientVerb::Promote, none, 0, &[]),
-            Request::DdlTxn(families) => {
-                let blocks = families.iter().map(|(family, b)| (*family, b.regions()));
-                self.enqueue(Slot::Ack { tid: 0, to }, |t| {
-                    t.frame(|out| multi_frame::encode_ddl_txn(out, blocks))
-                });
-                self.written = self.submitted;
-                return sent;
-            }
-            Request::Push { target, batch, mode } => {
-                let family = PushFamily { target, batch, mode, basis: None };
-                self.enqueue(Slot::Ack { tid: target.tid, to }, |t| {
-                    t.write(ClientVerb::Push, smallvec::smallvec![family])
-                });
-                self.written = self.submitted;
-                return sent;
-            }
-            Request::PushTxn(families) => {
-                let families = families.iter().cloned().collect();
-                self.enqueue(Slot::Ack { tid: 0, to }, |t| t.write(ClientVerb::PushTxn, families));
-                self.written = self.submitted;
-                return sent;
-            }
+        let sent = 'write: {
+            // A control-only request: its verb, the relation it names, `arg0`, and its blob.
+            let none = Target::from(0);
+            let (verb, target, arg0, blob): (ClientVerb, Target, u64, &[u8]) = match req {
+                Request::AllocIds(n) => (ClientVerb::AllocIds, none, n, &[]),
+                Request::AllocSerial { table, count } => (ClientVerb::AllocSerialRange, table, count, &[]),
+                Request::SnapshotOpen => (ClientVerb::SnapshotOpen, none, 0, &[]),
+                Request::SnapshotClose(id) => (ClientVerb::SnapshotClose, none, id, &[]),
+                Request::Backup(name) => (ClientVerb::Backup, none, 0, name.as_bytes()),
+                Request::Promote => (ClientVerb::Promote, none, 0, &[]),
+                Request::DdlTxn(families) => {
+                    let blocks = families.iter().map(|(family, b)| (*family, b.regions()));
+                    break 'write self.request(
+                        |to| Slot::Ack { tid: 0, to },
+                        |t| t.frame(|out| multi_frame::encode_ddl_txn(out, blocks)),
+                    );
+                }
+                Request::Push { target, batch, mode } => {
+                    let family = PushFamily { target, batch, mode, basis: None };
+                    break 'write self.request(
+                        |to| Slot::Ack { tid: target.tid, to },
+                        |t| t.write(ClientVerb::Push, smallvec::smallvec![family]),
+                    );
+                }
+                Request::PushTxn(families) => {
+                    let families = families.iter().cloned().collect();
+                    break 'write self.request(
+                        |to| Slot::Ack { tid: 0, to },
+                        |t| t.write(ClientVerb::PushTxn, families),
+                    );
+                }
+            };
+            return self.request(
+                |to| Slot::Ack { tid: target.tid, to },
+                control_frame(verb, target, arg0, blob),
+            );
         };
-        self.enqueue(
-            Slot::Ack { tid: target.tid, to },
-            control_frame(verb, target, arg0, blob),
-        );
+        self.written = self.submitted;
         sent
     }
 
     /// RESOLVE — describe the relation named by the canonical
     /// `"schema_name.relation_name"`; `None` when there is none.
     pub(crate) fn submit_resolve(&mut self, qname: &str) -> Sent<Option<Arc<RelDescriptor>>> {
-        let (to, sent) = promise();
         let frame = control_frame(ClientVerb::Resolve, Target::from(0), 0, qname.as_bytes());
-        self.enqueue(Slot::Resolve { to }, frame);
-        sent
+        self.request(|to| Slot::Resolve { to }, frame)
     }
 
     /// A control-only `verb` request of `arg0`, `arg1` and `blob`, answered
     /// with its reply's whole header.
     pub(crate) fn submit_header(&mut self, verb: ClientVerb, arg0: u64, arg1: u64, blob: &[u8]) -> Sent<ControlHeader> {
-        let (to, sent) = promise();
         let hdr = ControlHeader {
             arg0,
             arg1,
             ..ControlHeader::naming(verb, Target::from(0), 0)
         };
-        self.enqueue(Slot::Header { to }, move |t| {
-            t.frame(|out| append_frame(out, &hdr, blob, None))
-        });
-        sent
+        self.request(
+            |to| Slot::Header { to },
+            move |t| t.frame(|out| append_frame(out, &hdr, blob, None)),
+        )
     }
 
     /// REPL_POLL of `poll`.
     pub(crate) fn submit_repl_poll(&mut self, poll: &gnitz_wire::repl::ReplPoll) -> Sent<crate::repl::ReplReply> {
-        let (to, sent) = promise();
         let blob = poll.encode();
-        let slot = Slot::Repl { train: Default::default(), to };
-        self.enqueue(slot, control_frame(ClientVerb::ReplPoll, Target::from(0), 0, &blob));
-        sent
+        let slot = |to| Slot::Repl { train: Default::default(), to };
+        self.request(slot, control_frame(ClientVerb::ReplPoll, Target::from(0), 0, &blob))
     }
 
     /// A one-item SCAN_MULTI, replied in `reply_schema`'s layout.
@@ -559,13 +550,11 @@ impl Session {
             reply_layout: reply_schema.layout().layout_digest(),
             spec: &spec,
         };
-        let (to, sent) = promise();
-        let slot = Slot::Rows {
+        let slot = |to| Slot::Rows {
             train: Train::new(target.tid, reply_schema),
             to: RowsTo::Scan(to),
         };
-        self.enqueue(slot, |t| t.frame(|out| multi_frame::encode_scan_multi(out, &[item])));
-        sent
+        self.request(slot, |t| t.frame(|out| multi_frame::encode_scan_multi(out, &[item])))
     }
 
     /// SNAPSHOT_PAGE: up to `limit` rows of `tid` as snapshot `snapshot` holds
@@ -585,16 +574,12 @@ impl Session {
             after: after.to_vec(),
         }
         .encode();
-        let (to, sent) = promise();
-        let slot = Slot::Rows {
+        let slot = |to| Slot::Rows {
             train: Train::new(tid, reply_schema),
             to: RowsTo::Page { worker_ends: Vec::new(), to },
         };
-        self.enqueue(
-            slot,
-            control_frame(ClientVerb::SnapshotPage, Target::from(tid), snapshot, &request),
-        );
-        sent
+        let frame = control_frame(ClientVerb::SnapshotPage, Target::from(tid), snapshot, &request);
+        self.request(slot, frame)
     }
 
     /// SCAN_MULTI: a read of N relations as one request, replied in order, each
@@ -619,17 +604,12 @@ impl Session {
         let Some(train) = next.pop() else {
             return Sent::ready(Ok(Vec::new()));
         };
-        let (to, sent) = promise();
-        let slot = Slot::Rows {
+        let replies = Vec::with_capacity(scans.len());
+        let slot = |to| Slot::Rows {
             train,
-            to: RowsTo::Scans {
-                next,
-                replies: Vec::with_capacity(scans.len()),
-                to,
-            },
+            to: RowsTo::Scans { next, replies, to },
         };
-        self.enqueue(slot, |t| t.frame(|out| multi_frame::encode_scan_multi(out, &items)));
-        sent
+        self.request(slot, |t| t.frame(|out| multi_frame::encode_scan_multi(out, &items)))
     }
 
     /// DELTA_POLL of one view after `from` — the view whole with none — under
@@ -644,8 +624,7 @@ impl Session {
         spec: &[u8],
         keep: Option<SubId>,
     ) -> Sent<(ScanReply, DeltaCursor)> {
-        let (to, sent) = promise();
-        let slot = Slot::Rows {
+        let slot = |to| Slot::Rows {
             train: Train::new(view.tid, reply_schema),
             to: RowsTo::Delta { to, keep },
         };
@@ -655,10 +634,9 @@ impl Session {
             reply_layout: reply_schema.layout().layout_digest(),
             spec,
         };
-        self.enqueue(slot, |t| {
+        self.request(slot, |t| {
             t.frame(|out| multi_frame::encode_delta_poll(out, &[item], keep))
-        });
-        sent
+        })
     }
 
     /// SYNC_PUSHED: bring the subscriptions `held` names up to date, held up
@@ -672,7 +650,7 @@ impl Session {
         }
         // An unanswered sync may bring trains nobody is left to take. The wait goes in
         // the wire's milliseconds, rounded up, so a wait shorter than one is still a wait.
-        let wait_ms = if polls.untaken() || !self.inbox.syncing.is_empty() {
+        let wait_ms = if polls.subs.values().any(untaken) || !self.inbox.syncing.is_empty() {
             0
         } else {
             u64::try_from(wait.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)
@@ -734,24 +712,32 @@ impl Session {
         // Before the request is queued, so a refusal finds every item to end.
         let reading = (0..views.len()).map(|i| (kept_as(first, i), Vec::new()));
         self.inbox.polls.reading.extend(reading);
-        let slot = Slot::DeltaPoll {
+        let mut slot = Slot::DeltaPoll {
             views: views.iter().map(|v| v.view.tid).collect(),
             at: 0,
             first,
         };
-        self.enqueue(slot, |t| {
-            t.frame(|out| multi_frame::encode_delta_poll(out, views, Some(first)))
-        });
-    }
-
-    /// Queue one request — the frames `queue` puts on the transport — and the
-    /// `slot` its reply is read into. A request this session refuses is
-    /// answered with the refusal.
-    fn enqueue(&mut self, mut slot: Slot, queue: impl FnOnce(&mut ClientTransport) -> Result<(), usize>) {
+        let queue = |t: &mut ClientTransport| t.frame(|out| multi_frame::encode_delta_poll(out, views, Some(first)));
         match self.admit(queue) {
             Ok(()) => self.inbox.pending.push_back(slot),
             Err(why) => slot.fail(why, &mut self.inbox.polls),
         }
+    }
+
+    /// Queue one request — the frames `queue` puts on the transport — and the
+    /// slot its reply is read into, which `slot` builds around the promise of
+    /// that reply. A request this session refuses is answered with the refusal.
+    fn request<T>(
+        &mut self,
+        slot: impl FnOnce(Promise<T>) -> Slot,
+        queue: impl FnOnce(&mut ClientTransport) -> Result<(), usize>,
+    ) -> Sent<T> {
+        if let Err(why) = self.admit(queue) {
+            return Sent::ready(Err(why));
+        }
+        let (to, sent) = promise();
+        self.inbox.pending.push_back(slot(to));
+        sent
     }
 
     /// Queue one request's frames, which `queue` puts on the transport, or the
