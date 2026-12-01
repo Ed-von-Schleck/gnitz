@@ -115,12 +115,14 @@ impl MirrorStore for StubStore {
         Ok(())
     }
 
-    fn advance(&mut self, tid: u64, _b: &[&[u8]], next: DeltaCursor) -> Result<(), String> {
-        if !self.cursors.contains_key(&tid) {
+    fn advance(&mut self, tid: u64, blocks: &[&[u8]], next: DeltaCursor) -> Result<(), String> {
+        let Some(&at) = self.cursors.get(&tid) else {
             return Err(format!("stub: advance of {tid}, which holds no cursor"));
+        };
+        if at != next || !blocks.is_empty() {
+            self.log.push(Ev::Advance(tid, next.tick.get()));
+            self.cursors.insert(tid, next);
         }
-        self.log.push(Ev::Advance(tid, next.tick.get()));
-        self.cursors.insert(tid, next);
         Ok(())
     }
 

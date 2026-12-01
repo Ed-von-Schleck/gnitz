@@ -1118,23 +1118,27 @@ pub(crate) fn draw_subs(next_sub: &mut SubId, n: usize) -> SubId {
     first
 }
 
-/// A delta poll in flight: `items` in one request, item `i` parked in the
-/// session as [`Self::id`]`(i)` and taken in order. Dropping it releases
-/// every item not yet taken whole, which drops what is left of its train. A
-/// subscription it kept is its caller's only once recorded where the next
-/// sync names it from.
+/// How a [`DeltaPoll`] item ended: the subscription it is kept as and the
+/// cursor it is held at, or the fault that ended it.
+pub(crate) type PollEnd = Result<(SubId, DeltaCursor), ClientError>;
+
+/// A delta poll in flight: `items` in one request, answered in order, each
+/// parked in the session as the subscription it is kept as. Dropping it
+/// releases every item whose end was not taken, which drops what is left of
+/// its train. A subscription it kept is its caller's only once recorded where
+/// the next sync names it from.
 pub(crate) struct DeltaPoll<'s> {
-    pub(crate) session: &'s mut Session,
+    session: &'s mut Session,
     first: SubId,
-    /// The item being answered: every one before it was taken whole.
-    pub(crate) at: usize,
+    /// The item being answered: the end of every one before it was taken.
+    at: usize,
     items: usize,
 }
 
 impl Drop for DeltaPoll<'_> {
     fn drop(&mut self) {
         for i in self.at..self.items {
-            self.session.release(self.id(i));
+            self.session.release(kept_as(self.first, i));
         }
     }
 }
@@ -1153,9 +1157,24 @@ impl<'s> DeltaPoll<'s> {
         }
     }
 
-    /// The subscription item `i` is kept as.
-    pub(crate) fn id(&self, i: usize) -> SubId {
-        kept_as(self.first, i)
+    /// The blocks read for the item being answered since they were last
+    /// taken, and its end once it ended. Taking an end moves on to the next
+    /// item.
+    pub(crate) fn take(&mut self) -> (Vec<RawBlock>, Option<PollEnd>) {
+        let id = kept_as(self.first, self.at);
+        if let Some(read) = self.session.take_reading(id) {
+            return (read, None);
+        }
+        self.at += 1;
+        match self.session.take_pushed(id) {
+            Ok((read, next)) => (read, Some(Ok((id, next)))),
+            Err(e) => (Vec::new(), Some(Err(e))),
+        }
+    }
+
+    /// Step the session until it has read more.
+    pub(crate) fn turn(&mut self, host: &mut dyn Host, cx: &mut Context<'_>) -> Poll<Result<(), ClientError>> {
+        self.session.turn(host, cx)
     }
 }
 

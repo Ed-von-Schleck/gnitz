@@ -172,19 +172,15 @@ impl GnitzClient {
     /// until the answer arrives: a request made meanwhile is answered while the
     /// server holds the sync, and leaves it held.
     pub fn begin_sync(&mut self, wait: Duration) -> Sent<()> {
-        let (wait, mut held) = {
+        let (wait, mut held, reseeded) = {
             let mut received = lock(&self.received);
-            let reseeded = std::mem::take(&mut received.reseeded);
-            if let Some(m) = self.mirror.as_deref_mut() {
-                m.owe_reseeds(&reseeded);
-            }
             let untaken = received.readers.values().any(|r| untaken(&r.held));
             let held = received.readers.iter().filter(|(_, r)| r.held.is_ok());
             let held: Vec<SubId> = held.map(|(&id, _)| id).collect();
-            (if untaken { Duration::ZERO } else { wait }, held)
+            let reseeded = std::mem::take(&mut received.reseeded);
+            (if untaken { Duration::ZERO } else { wait }, held, reseeded)
         };
-        let (wait, mirrored) = self.mirror_hold(wait);
-        held.extend(mirrored);
+        let wait = self.begin_mirror_sync(wait, &reseeded, &mut held);
         self.session.submit_sync(&held, wait)
     }
 

@@ -340,8 +340,10 @@ impl MirrorStore for Mirror {
     }
 
     fn advance(&mut self, tid: u64, blocks: &[&[u8]], next: DeltaCursor) -> Result<(), String> {
-        if self.cursor_of(tid).is_none() {
-            return Err(format!("relation {tid}'s copy holds no cursor for deltas to continue"));
+        match self.cursor_of(tid) {
+            None => return Err(format!("relation {tid}'s copy holds no cursor for deltas to continue")),
+            Some(at) if at == next && blocks.is_empty() => return Ok(()),
+            Some(_) => {}
         }
         if INGEST_PANIC.take_once() {
             panic!("injected mirror ingest panic");

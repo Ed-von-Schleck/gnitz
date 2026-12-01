@@ -35,7 +35,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::poll_fn;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::client::GnitzClient;
@@ -93,7 +93,8 @@ pub trait MirrorStore: Send {
     /// Apply `blocks`, the view's deltas after the copy's cursor, and advance it to
     /// `next`. Refused for a copy holding no cursor. May touch the disk when
     /// `blocks` is non-empty; with no blocks it touches no disk, since the
-    /// client calls it on its own thread.
+    /// client calls it on its own thread, and with no blocks to the cursor the
+    /// copy holds it changes nothing.
     fn advance(&mut self, tid: u64, blocks: &[&[u8]], next: DeltaCursor) -> Result<(), String>;
 
     /// Run `spec` against `tid`'s copy, replying under `reply_schema`; refused
@@ -237,83 +238,39 @@ pub struct Subscription {
 pub type Planner =
     Arc<dyn for<'a> Fn(&'a mut GnitzClient) -> BoxFut<'a, Result<Subscription, ClientError>> + Send + Sync>;
 
-/// The id an alias is mirrored under: outside the server's id space, and the
-/// same at every reopen.
-fn alias_id(name: &RelName) -> u64 {
-    1 << 63 | gnitz_wire::checksum(name.name().as_bytes()) >> 1
-}
-
-impl MirroredView {
-    /// A delta read sent after `before` requests brought this copy up to
-    /// date and left it subscribed as `id`: from here it answers reads.
-    fn subscribed(&mut self, id: SubId, before: u64) {
-        self.link = Link::Subscribed(id);
-        self.synced = Some(before);
-    }
-}
-
 /// The store, shared with the job a client's host runs its disk work on. A
 /// lock is contended only by the job of a call its caller abandoned, which the
-/// next call waits out.
-#[derive(Clone)]
-struct Store(Arc<Mutex<dyn MirrorStore>>);
+/// next call waits out. Its poison — a call panicked under the lock — is the
+/// one source of [`ClientError::MirrorPoisoned`]: a torn store answers no read
+/// and publishes nothing.
+type Store = Arc<Mutex<dyn MirrorStore>>;
 
-impl Store {
-    /// The store, poisoned or not, for a lookup made in place.
-    fn get(&self) -> MutexGuard<'_, dyn MirrorStore + 'static> {
-        lock(&self.0)
+/// Refused as a poisoned `store` is.
+fn refusal(store: &Store) -> Result<(), ClientError> {
+    match store.is_poisoned() {
+        true => Err(ClientError::MirrorPoisoned),
+        false => Ok(()),
     }
+}
 
-    /// Refused once a call panicked under the lock — the store's poison, and so
-    /// the one source of [`ClientError::MirrorPoisoned`]: a torn store answers
-    /// no read and publishes nothing.
-    fn refusal(&self) -> Result<(), ClientError> {
-        match self.0.is_poisoned() {
-            true => Err(ClientError::MirrorPoisoned),
-            false => Ok(()),
-        }
-    }
+/// `work` on `store`, in place — a cursor move or a local read, so a mirrored
+/// read costs no dispatch; work that writes the disk goes through [`run`].
+/// Refused as [`refusal`] is; the store's own failure is
+/// [`ClientError::Mirror`].
+fn with<R>(store: &Store, work: impl FnOnce(&mut dyn MirrorStore) -> Result<R, String>) -> Result<R, ClientError> {
+    let mut store = store.lock().map_err(|_| ClientError::MirrorPoisoned)?;
+    work(&mut *store).map_err(ClientError::Mirror)
+}
 
-    /// `work` on the store, in place — a cursor move or a local read, so a
-    /// mirrored read costs no dispatch; work that writes the disk goes through
-    /// [`Self::run`]. Refused as [`Self::refusal`] is; the store's own failure
-    /// is [`ClientError::Mirror`].
-    fn with<R>(&self, work: impl FnOnce(&mut dyn MirrorStore) -> Result<R, String>) -> Result<R, ClientError> {
-        let mut store = self.0.lock().map_err(|_| ClientError::MirrorPoisoned)?;
-        work(&mut *store).map_err(ClientError::Mirror)
-    }
-
-    /// [`Self::with`], run where `host` lets work block, since `work` may touch
-    /// the disk. The outer `Err` is the job's, the inner the store's.
-    async fn run<R: Send + 'static>(
-        self,
-        host: &mut dyn Host,
-        work: impl FnOnce(&mut dyn MirrorStore) -> Result<R, String> + Send + 'static,
-    ) -> Result<Result<R, ClientError>, ClientError> {
-        offload(host, move || self.with(work)).await
-    }
-
-    /// Advance each copy of `trains` — its id, its blocks and the cursor past
-    /// them — and answer each, in train order, with how its ingest went.
-    async fn advance(
-        self,
-        host: &mut dyn Host,
-        trains: Vec<(u64, Vec<RawBlock>, DeltaCursor)>,
-    ) -> Result<Vec<Result<(), ClientError>>, ClientError> {
-        // A cursor move touches no disk, so it runs on the client's thread.
-        let quiet = trains.iter().all(|(_, blocks, _)| blocks.is_empty());
-        let apply = move || {
-            let advance = |(tid, blocks, next): (u64, Vec<RawBlock>, DeltaCursor)| {
-                let blocks: Vec<&[u8]> = blocks.iter().map(RawBlock::bytes).collect();
-                self.with(|s| s.advance(tid, &blocks, next))
-            };
-            trains.into_iter().map(advance).collect()
-        };
-        if quiet {
-            return Ok(apply());
-        }
-        offload(host, apply).await
-    }
+/// [`with`], run where `host` lets work block, since `work` may touch the
+/// disk. The outer `Err` is the job's, the inner the store's.
+async fn run<R: Send + 'static>(
+    store: &Store,
+    host: &mut dyn Host,
+    work: impl FnOnce(&mut dyn MirrorStore) -> Result<R, String> + Send + 'static,
+) -> Result<Result<R, ClientError>, ClientError> {
+    let store = Arc::clone(store);
+    offload(host, move || with(&store, work)).await
 }
 
 /// Everything a mirroring client holds beyond a plain one.
@@ -327,7 +284,44 @@ pub(crate) struct MirrorState {
     reads: MirrorReads,
 }
 
+/// One copy's train: its id, the subscription it came by, its blocks and the
+/// cursor past them.
+type Train = (u64, SubId, Vec<RawBlock>, DeltaCursor);
+
 impl MirrorState {
+    /// Advance each copy of `trains` by its train, and keep each one it
+    /// advances subscribed, synced with the writes of the first `carried`
+    /// requests: from here it answers reads. Answers each, in train order,
+    /// with how its ingest went.
+    async fn advance(
+        &mut self,
+        host: &mut dyn Host,
+        trains: Vec<Train>,
+        carried: u64,
+    ) -> Result<Vec<(u64, Result<(), ClientError>)>, ClientError> {
+        // A cursor move touches no disk, so it runs on the client's thread.
+        let quiet = trains.iter().all(|(_, _, blocks, _)| blocks.is_empty());
+        let store = Arc::clone(&self.store);
+        let apply = move || -> Vec<_> {
+            let one = |(tid, id, blocks, next): Train| {
+                let blocks: Vec<&[u8]> = blocks.iter().map(RawBlock::bytes).collect();
+                (tid, id, with(&store, |s| s.advance(tid, &blocks, next)))
+            };
+            trains.into_iter().map(one).collect()
+        };
+        let advanced = if quiet { apply() } else { offload(host, apply).await? };
+        let subscribe = |(tid, id, advanced): (u64, SubId, Result<(), ClientError>)| {
+            if advanced.is_ok()
+                && let Some(view) = self.views.get_mut(&tid)
+            {
+                view.link = Link::Subscribed(id);
+                view.synced = view.synced.max(Some(carried));
+            }
+            (tid, advanced)
+        };
+        Ok(advanced.into_iter().map(subscribe).collect())
+    }
+
     /// The connection was replaced: no copy answers a read until it is synced
     /// on the new one.
     pub(crate) fn connection_replaced(&mut self) {
@@ -367,21 +361,11 @@ impl MirrorState {
         }
     }
 
-    /// Owe each view of `view_ids` still registered its
-    /// [`PollResult::Reseeded`] again.
-    pub(crate) fn owe_reseeds(&mut self, view_ids: &[u64]) {
-        for id in view_ids {
-            if let Some(view) = self.views.get_mut(id) {
-                view.owed_reseed = true;
-            }
-        }
-    }
-
     /// One entry for each view of `done` still registered, for a caller that is
     /// about to be handed it.
     fn report(&mut self, done: BTreeMap<u64, Result<(), ClientError>>) -> Vec<PollOutcome> {
         let MirrorState { store, views, .. } = self;
-        let store = store.get();
+        let store = lock(store);
         done.into_iter()
             .filter_map(|(view_id, synced)| {
                 let view = views.get_mut(&view_id)?;
@@ -435,21 +419,21 @@ impl GnitzClient {
         self.mirror.as_deref_mut().ok_or_else(no_mirror_store)
     }
 
-    /// What `name` reads upstream now — a view resolved, an alias planned —
-    /// as a registration. Refused where no copy can be fed from what it reads.
-    async fn derive(&mut self, name: RelName, plan: Option<Planner>) -> Result<MirroredView, ClientError> {
-        let (upstream, desc, spec) = match &plan {
+    /// Derive `name`'s registration from what it reads upstream now — a view
+    /// resolved, an alias planned — and bind it; the id it is mirrored under.
+    /// Refused where no copy can be fed from what it reads.
+    async fn bind_derived(&mut self, name: RelName, plan: Option<Planner>) -> Result<u64, ClientError> {
+        let (upstream, desc, spec, what) = match &plan {
             None => {
                 let upstream = self.resolve_relation(&name).await?;
-                refuse_unfed(&format!("'{name}'"), upstream.class)?;
                 let spec = gnitz_wire::ReadSpec::all_rows(gnitz_wire::ReadBound::None).encode();
-                (Arc::clone(&upstream), upstream, spec)
+                (Arc::clone(&upstream), upstream, spec, format!("'{name}'"))
             }
             Some(plan) => {
                 let Subscription { upstream, spec, schema, indexes } = plan(self).await?;
-                refuse_unfed(&format!("what '{name}' reads"), upstream.class)?;
                 let desc = Arc::new(RelDescriptor {
-                    tid: alias_id(&name),
+                    // Outside the server's id space, and the same at every reopen.
+                    tid: 1 << 63 | gnitz_wire::checksum(name.name().as_bytes()) >> 1,
                     class: RelClass::FedView,
                     pk_repeats: upstream.pk_repeats,
                     serial: false,
@@ -458,10 +442,11 @@ impl GnitzClient {
                     reach: upstream.reach.clone(),
                     token: 0,
                 });
-                (upstream, desc, spec)
+                (upstream, desc, spec, format!("what '{name}' reads"))
             }
         };
-        Ok(MirroredView {
+        refuse_unfed(&what, upstream.class)?;
+        self.bind(MirroredView {
             name,
             desc,
             upstream: Target::from(&*upstream),
@@ -471,16 +456,15 @@ impl GnitzClient {
             link: Link::Due,
             owed_reseed: false,
         })
+        .await
     }
 
     /// Record `entry` as mirrored, under its descriptor's id, which is returned.
     async fn bind(&mut self, mut entry: MirroredView) -> Result<u64, ClientError> {
         let tid = entry.desc.tid;
-        let store = self.mirror_state()?.store.clone();
+        let store = Arc::clone(&self.mirror_state()?.store);
         let (rel, registered) = (entry.name.clone(), Arc::clone(&entry.desc));
-        store
-            .run(&mut *self.host, move |s| s.register(&rel, &registered))
-            .await??;
+        run(&store, &mut *self.host, move |s| s.register(&rel, &registered)).await??;
         let views = &mut self.mirror_state()?.views;
         let held = views.get(&tid);
         // A registration that reads the same rows of the same view keeps its
@@ -495,22 +479,11 @@ impl GnitzClient {
         Ok(tid)
     }
 
-    /// Derive `tid`'s registration again and bind it; the id it is mirrored
-    /// under now.
-    async fn rebind(&mut self, tid: u64) -> Result<u64, ClientError> {
-        let v = self.mirror_state()?.views.get(&tid);
-        let v = v.ok_or_else(|| ClientError::from(format!("relation {tid} is not mirrored")))?;
-        let (name, plan) = (v.name.clone(), v.plan.clone());
-        let entry = self.derive(name, plan).await?;
-        self.bind(entry).await
-    }
-
     /// Mirror `name` and bring its copy up to date.
     async fn mirror_as(&mut self, name: RelName, plan: Option<Planner>) -> Result<PollOutcome, ClientError> {
         // Refused before a round trip finds the store poisoned.
-        self.mirror_state()?.store.refusal()?;
-        let entry = self.derive(name, plan).await?;
-        let tid = self.bind(entry).await?;
+        refusal(&self.mirror_state()?.store)?;
+        let tid = self.bind_derived(name, plan).await?;
         let done = self.settle([tid]).await?;
         let out = self.mirror_state()?.report(done).pop();
         let out = out.expect("the view settled is registered");
@@ -533,11 +506,6 @@ impl GnitzClient {
         // The views whose cursor the feed no longer continues.
         let mut expired = Vec::new();
         for attempt in 1..=SETTLE_ATTEMPTS {
-            // A recovery may have moved a registration off its id.
-            if attempt > 1 {
-                let m = self.mirror_state()?;
-                pending.retain(|tid| m.views.contains_key(tid));
-            }
             if pending.is_empty() {
                 break;
             }
@@ -551,7 +519,11 @@ impl GnitzClient {
                     }
                     Err(e) if attempt == SETTLE_ATTEMPTS => Err(e),
                     // The registration no longer resolves as it was derived.
-                    Err(e) if e.status() == Some(WireStatus::StaleCatalog) => self.rebind(tid).await,
+                    Err(e) if e.status() == Some(WireStatus::StaleCatalog) => {
+                        let view = &self.mirror_state()?.views[&tid];
+                        let (name, plan) = (view.name.clone(), view.plan.clone());
+                        self.bind_derived(name, plan).await
+                    }
                     // The cursor does not continue: the view is read whole.
                     Err(e) if e.status() == Some(WireStatus::DeltaExpired) => {
                         expired.push(tid);
@@ -585,17 +557,17 @@ impl GnitzClient {
         whole: &[u64],
     ) -> Result<Vec<(u64, Result<(), ClientError>)>, ClientError> {
         let GnitzClient { session, host, mirror, next_sub, .. } = self;
-        let MirrorState { store, views, .. } = mirror.as_deref_mut().ok_or_else(no_mirror_store)?;
+        let m = mirror.as_deref_mut().ok_or_else(no_mirror_store)?;
         let host = &mut **host;
         let before = session.requests_sent();
         let froms: Vec<Option<DeltaCursor>> = {
-            let store = store.get();
+            let store = lock(&m.store);
             let from = |tid: &u64| store.cursor_of(*tid).filter(|_| !whole.contains(tid));
             tids.iter().map(from).collect()
         };
         let mut poll = {
             let item = |(tid, &from): (&u64, &Option<DeltaCursor>)| {
-                let view = &views[tid];
+                let view = &m.views[tid];
                 debug_assert!(
                     !matches!(view.link, Link::Subscribed(_)),
                     "a subscribed copy is moved by its trains alone"
@@ -611,168 +583,54 @@ impl GnitzClient {
             DeltaPoll::start(session, next_sub, &items)
         };
         let mut done = Vec::with_capacity(tids.len());
-        // The view being answered: its blocks not yet in the store and, for
-        // one read whole, whether its copy was opened and what failed it.
-        let mut blocks = Vec::new();
-        let (mut opened, mut failed) = (false, None);
-        // The views holding a cursor that one step ended — each its id, its
-        // blocks and the cursor they ended at, and in `ended` its id and the
-        // subscription it is kept as — applied together before the session
-        // reads on. Such a copy takes its train whole, with the cursor past it,
-        // in one advance: rows and cursor move together, so a read abandoned
-        // mid-train reads again from a cursor none of its rows were applied
-        // past. A copy read whole is unreadable until sealed and erased by its
-        // next refill, so it takes each step's blocks as they come.
-        let mut ended: Vec<(u64, SubId)> = Vec::new();
-        let mut due: Vec<(u64, Vec<RawBlock>, DeltaCursor)> = Vec::new();
-        loop {
-            while poll.at < tids.len() {
-                let (i, tid) = (poll.at, tids[poll.at]);
-                let id = poll.id(i);
-                let end = match poll.session.take_reading(id) {
-                    Some(read) => {
-                        blocks.extend(read);
-                        None
-                    }
-                    None => Some(poll.session.take_pushed(id).map(|(read, next)| {
-                        blocks.extend(read);
-                        next
-                    })),
-                };
-                let sealed_at = end.as_ref().and_then(|end| end.as_ref().ok().copied());
-                // A copy read whole takes each step's blocks before the session
-                // reads on, and is erased by the first of them. What follows a
-                // block the store refused goes nowhere.
-                if froms[i].is_none() && failed.is_none() && (sealed_at.is_some() || !blocks.is_empty()) {
+        // The trains that ended, applied together before the session reads on.
+        // A copy holding a cursor takes its train whole, with the cursor past
+        // it, in one advance: rows and cursor move together, so a read
+        // abandoned mid-train reads again from a cursor none of its rows were
+        // applied past. A copy read whole is unreadable until sealed and erased
+        // by its next refill, so it takes each step's blocks as they come, and
+        // its train is the move to the cursor it was sealed at.
+        let mut due = Vec::new();
+        for (&tid, &from) in tids.iter().zip(&froms) {
+            // How a copy read whole took its last fill: the first fill erases
+            // it, and what follows a block the store refused goes nowhere.
+            let (mut train, mut filled) = (Vec::new(), None);
+            let end = loop {
+                let (read, end) = poll.take();
+                let sealed_at = end.as_ref().and_then(|end| end.as_ref().ok()).map(|&(_, at)| at);
+                if from.is_some() {
+                    train.extend(read);
+                } else if !matches!(filled, Some(Err(_))) && (sealed_at.is_some() || !read.is_empty()) {
                     // Owed from here: the job erases the copy whether or not this call
                     // lives to see it end.
-                    let open = match std::mem::replace(&mut opened, true) {
-                        true => None,
-                        false => views.get_mut(&tid).map(|v| {
+                    let open = match filled {
+                        Some(_) => None,
+                        None => m.views.get_mut(&tid).map(|v| {
                             v.owed_reseed = true;
                             (v.name.clone(), Arc::clone(&v.desc))
                         }),
                     };
-                    let taken = std::mem::take(&mut blocks);
                     let fill = move |s: &mut dyn MirrorStore| {
                         if let Some((name, desc)) = open {
                             s.refill(&name, &desc)?;
                         }
-                        let taken: Vec<&[u8]> = taken.iter().map(RawBlock::bytes).collect();
-                        s.fill(tid, &taken, sealed_at)
+                        let read: Vec<&[u8]> = read.iter().map(RawBlock::bytes).collect();
+                        s.fill(tid, &read, sealed_at)
                     };
-                    failed = store.clone().run(host, fill).await?.err();
-                } else if froms[i].is_none() && failed.is_some() {
-                    // The refused copy takes nothing more of its train.
-                    blocks.clear();
+                    filled = Some(run(&m.store, host, fill).await?);
                 }
-                let Some(end) = end else {
-                    // The item is still being read.
-                    break;
-                };
-                match (froms[i], end) {
-                    (None, end) => {
-                        opened = false;
-                        let read = match (failed.take(), end) {
-                            (Some(e), _) | (None, Err(e)) => Err(e),
-                            (None, Ok(_)) => Ok(()),
-                        };
-                        if read.is_ok()
-                            && let Some(view) = views.get_mut(&tid)
-                        {
-                            view.subscribed(id, before);
-                        }
-                        done.push((tid, read));
-                    }
-                    (Some(_), Ok(next)) => {
-                        ended.push((tid, id));
-                        due.push((tid, std::mem::take(&mut blocks), next));
-                    }
-                    (Some(_), Err(e)) => done.push((tid, Err(e))),
+                if let Some(end) = end {
+                    break end;
                 }
-                blocks.clear();
-                poll.at += 1;
-            }
-            if !due.is_empty() {
-                let advanced = store.clone().advance(host, std::mem::take(&mut due)).await?;
-                for ((tid, id), advanced) in ended.drain(..).zip(advanced) {
-                    if advanced.is_ok()
-                        && let Some(view) = views.get_mut(&tid)
-                    {
-                        view.subscribed(id, before);
-                    }
-                    done.push((tid, advanced));
-                }
-            }
-            if poll.at == tids.len() {
-                break;
-            }
-            poll_fn(|cx| poll.session.turn(host, cx)).await?;
-        }
-        Ok(done)
-    }
-
-    /// Apply to every subscribed view what was pushed for it, given the reply
-    /// to the sync that brought it, and return each one's failure as
-    /// [`Self::settle`] does. A view whose subscription ended is left without
-    /// one and out of the result.
-    async fn advance_pushed(
-        &mut self,
-        synced: &Result<(), ClientError>,
-    ) -> Result<BTreeMap<u64, Result<(), ClientError>>, ClientError> {
-        let GnitzClient { session, host, mirror, .. } = self;
-        let MirrorState { views, store, .. } = mirror.as_deref_mut().ok_or_else(no_mirror_store)?;
-        let (mut done, mut due) = (BTreeMap::new(), Vec::new());
-        {
-            let store = store.get();
-            for (&tid, view) in views.iter_mut() {
-                let Link::Subscribed(id) = view.link else { continue };
-                let pushed = match (store.cursor_of(tid), synced) {
-                    (Some(at), Ok(())) => session.take_pushed(id).ok().map(|taken| (at, taken)),
-                    _ => None,
-                };
-                let Some((at, (blocks, next))) = pushed else {
-                    view.link = Link::Due;
-                    continue;
-                };
-                if next != at || !blocks.is_empty() {
-                    due.push((tid, blocks, next));
-                } else {
-                    done.insert(tid, Ok(()));
-                }
+                done.extend(m.advance(host, std::mem::take(&mut due), before).await?);
+                poll_fn(|cx| poll.turn(host, cx)).await?;
+            };
+            match (filled, end) {
+                (Some(Err(e)), _) | (_, Err(e)) => done.push((tid, Err(e))),
+                (_, Ok((id, next))) => due.push((tid, id, train, next)),
             }
         }
-        let taken: Vec<u64> = due.iter().map(|(tid, ..)| *tid).collect();
-        let advanced = match store.clone().advance(&mut **host, due).await {
-            Ok(advanced) => advanced,
-            Err(lost) => {
-                // The trains taken went with the job: each copy is read from
-                // its own cursor again.
-                for tid in &taken {
-                    if let Some(view) = views.get_mut(tid) {
-                        view.link = Link::Due;
-                    }
-                }
-                return Err(lost);
-            }
-        };
-        for (tid, advanced) in taken.into_iter().zip(advanced) {
-            // A copy its store let go of is read whole by the next poll.
-            if advanced.is_err()
-                && let Some(view) = views.get_mut(&tid)
-            {
-                view.link = Link::Due;
-            }
-            done.insert(tid, advanced);
-        }
-        // A copy that took its trains holds the writes the newest sync answer
-        // carries.
-        let carried = session.synced();
-        for (tid, _) in done.iter().filter(|(_, r)| r.is_ok()) {
-            if let Some(synced) = views.get_mut(tid).and_then(|v| v.synced.as_mut()) {
-                *synced = (*synced).max(carried);
-            }
-        }
+        done.extend(m.advance(host, due, before).await?);
         Ok(done)
     }
 }
@@ -810,7 +668,7 @@ impl GnitzClient {
         }
         let store = offload(&mut *self.host, open).await?.map_err(ClientError::Mirror)?;
         self.mirror = Some(Box::new(MirrorState {
-            store: Store(Arc::new(Mutex::new(store))),
+            store: Arc::new(Mutex::new(store)),
             views: HashMap::new(),
             reads,
         }));
@@ -884,25 +742,34 @@ impl GnitzClient {
         // a reopened store holds copies of an earlier session's.
         let m = self.mirror_state()?;
         m.views.remove(&table_id);
-        let store = m.store.clone();
-        store.run(&mut *self.host, move |s| s.forget(table_id)).await??;
+        let store = Arc::clone(&m.store);
+        run(&store, &mut *self.host, move |s| s.forget(table_id)).await??;
         Ok(())
     }
 
-    /// The wait a sync may be held for — none while a copy is due a delta
-    /// read or owed a reseed — and the copies' subscriptions it names. A
-    /// poisoned store names none and leaves `wait` as asked: a sync advances
-    /// none of its copies, so their subscriptions end, and a reader's are
-    /// synced as on any client.
-    pub(crate) fn mirror_hold(&self, wait: Duration) -> (Duration, impl Iterator<Item = SubId>) {
-        let live = self.mirror.as_deref().filter(|m| m.store.refusal().is_ok());
-        let views = live.into_iter().flat_map(|m| m.views.values());
-        let due = views.clone().any(|v| v.link == Link::Due || v.owed_reseed);
-        let held = views.filter_map(|v| match v.link {
+    /// Owe each view of `reseeded` still registered its
+    /// [`PollResult::Reseeded`] again, add to `held` the copies' subscriptions
+    /// a sync names, and return the wait it may be held for — none while a
+    /// copy is due a delta read or owed a reseed. A poisoned store names none
+    /// and leaves `wait` as asked: a sync advances none of its copies, so
+    /// their subscriptions end, and a reader's are synced as on any client.
+    pub(crate) fn begin_mirror_sync(&mut self, wait: Duration, reseeded: &[u64], held: &mut Vec<SubId>) -> Duration {
+        let Some(m) = self.mirror.as_deref_mut().filter(|m| !m.store.is_poisoned()) else {
+            return wait;
+        };
+        for id in reseeded {
+            if let Some(view) = m.views.get_mut(id) {
+                view.owed_reseed = true;
+            }
+        }
+        held.extend(m.views.values().filter_map(|v| match v.link {
             Link::Subscribed(id) => Some(id),
             Link::Due | Link::Failed => None,
-        });
-        (if due { Duration::ZERO } else { wait }, held)
+        }));
+        match m.views.values().any(|v| v.link == Link::Due || v.owed_reseed) {
+            true => Duration::ZERO,
+            false => wait,
+        }
     }
 
     /// Advance every mirrored view, a subscribed one by what the sync `synced`
@@ -913,10 +780,11 @@ impl GnitzClient {
         &mut self,
         synced: &Result<(), ClientError>,
     ) -> Result<Vec<PollOutcome>, ClientError> {
-        let Some(m) = self.mirror.as_deref() else {
+        let GnitzClient { session, host, mirror, .. } = self;
+        let Some(m) = mirror.as_deref_mut() else {
             return Ok(Vec::new());
         };
-        if m.store.refusal().is_err() {
+        if m.store.is_poisoned() {
             // Each view's copy answers at no round.
             let failed = |&view_id: &u64| PollOutcome {
                 view_id,
@@ -925,11 +793,26 @@ impl GnitzClient {
             };
             return Ok(m.views.keys().map(failed).collect());
         }
-        let mut done = self.advance_pushed(synced).await?;
-        let views = &self.mirror_state()?.views;
-        let unsubscribed = views.iter().filter(|(_, v)| !matches!(v.link, Link::Subscribed(_)));
-        let unsubscribed = unsubscribed.map(|(tid, _)| *tid);
-        let polled: Vec<u64> = unsubscribed.filter(|tid| !done.contains_key(tid)).collect();
+        // A subscribed copy takes what was pushed for it, and is due a delta
+        // read unless that advances it: one whose subscription ended, or whose
+        // trains went with an interrupted job.
+        let pushed: Vec<Train> = {
+            let store = lock(&m.store);
+            let take = |(&tid, view): (&u64, &mut MirroredView)| {
+                let Link::Subscribed(id) = view.link else { return None };
+                view.link = Link::Due;
+                store.cursor_of(tid)?;
+                synced.as_ref().ok()?;
+                let (blocks, next) = session.take_pushed(id).ok()?;
+                Some((tid, id, blocks, next))
+            };
+            m.views.iter_mut().filter_map(take).collect()
+        };
+        let carried = session.synced();
+        let mut done: BTreeMap<_, _> = m.advance(&mut **host, pushed, carried).await?.into_iter().collect();
+        // Every other copy is brought up to date by a delta read now; one its
+        // store let go of in that advance is read whole by the next poll.
+        let polled: Vec<u64> = m.views.keys().copied().filter(|tid| !done.contains_key(tid)).collect();
         done.extend(self.settle(polled).await?);
         Ok(self.mirror_state()?.report(done))
     }
@@ -956,7 +839,7 @@ impl GnitzClient {
     /// its cursor.
     pub fn cursor_of(&self, table_id: u64) -> Option<DeltaCursor> {
         let m = self.mirror.as_deref()?;
-        m.read_at(&*m.store.get(), table_id, self.session.written())
+        m.read_at(&*lock(&m.store), table_id, self.session.written())
             .ok()
             .flatten()
     }
@@ -980,7 +863,7 @@ impl GnitzClient {
     pub fn mirrored_desc(&self, name: &RelName) -> Option<Arc<RelDescriptor>> {
         let m = self.mirror.as_deref()?;
         let view = m.views.values().find(|v| v.name == *name)?;
-        match m.read_at(&*m.store.get(), view.desc.tid, self.session.written()) {
+        match m.read_at(&*lock(&m.store), view.desc.tid, self.session.written()) {
             Ok(None) => None,
             _ => Some(Arc::clone(&view.desc)),
         }
@@ -1001,11 +884,11 @@ impl GnitzClient {
     ) -> Pending<'_, ScanReply> {
         let target = target.into();
         if let Some(m) = self.mirror.as_deref() {
-            let mut store = m.store.get();
+            let mut store = lock(&m.store);
             match m.read_at(&*store, target.tid, self.session.written()) {
                 Ok(None) => {}
                 answered => {
-                    let reply = answered.and_then(|_| m.store.refusal()).and_then(|()| {
+                    let reply = answered.and_then(|_| refusal(&m.store)).and_then(|()| {
                         let batch = store
                             .scan_spec(target.tid, spec, reply_schema)
                             .map_err(|f| match f.status {
@@ -1029,8 +912,8 @@ impl GnitzClient {
     /// manifests, neither of which mutates what a copy holds, so the store stays
     /// usable and a retry is sound.
     pub async fn checkpoint_mirror(&mut self) -> Result<(), ClientError> {
-        let store = self.mirror_state()?.store.clone();
-        store.run(&mut *self.host, |s| s.checkpoint()).await?
+        let store = Arc::clone(&self.mirror_state()?.store);
+        run(&store, &mut *self.host, |s| s.checkpoint()).await?
     }
 
     /// Checkpoint and release the store, returning the checkpoint's own result so
@@ -1047,7 +930,7 @@ impl GnitzClient {
         };
         // Dropping the store, in the job that holds its last handle, releases
         // the directory lock.
-        match m.store.run(&mut *self.host, |s| s.checkpoint()).await? {
+        match run(&m.store, &mut *self.host, |s| s.checkpoint()).await? {
             Err(ClientError::MirrorPoisoned) => Ok(()),
             other => other,
         }
@@ -1056,7 +939,7 @@ impl GnitzClient {
     /// Whether this client's store is poisoned. Answers on a poisoned store —
     /// diagnosing one is what it is for.
     pub fn mirror_poisoned(&self) -> bool {
-        self.mirror.as_deref().is_some_and(|m| m.store.refusal().is_err())
+        self.mirror.as_deref().is_some_and(|m| m.store.is_poisoned())
     }
 }
 
