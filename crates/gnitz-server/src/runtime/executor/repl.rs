@@ -89,8 +89,7 @@ pub(super) async fn status(shared: &Shared, peer: &mut Peer, hdr: &ControlHeader
     let (history, position) = match shared.follower.as_ref().filter(|f| !f.promoted()) {
         Some(follower) => {
             let until = shared.dispatcher.reactor().now() + Duration::from_millis(hdr.arg1).min(MAX_POLL_WAIT);
-            follower.reached(shared, hdr.arg0, until).await;
-            follower.applied()
+            follower.reached(shared, hdr.arg0, until).await
         }
         None => {
             let sal = shared.dispatcher.sal();
@@ -110,9 +109,7 @@ pub(super) async fn promote(shared: &Shared) -> Result<u64, WireFault> {
         .follower
         .as_ref()
         .ok_or_else(|| "this server follows no primary".to_string())?;
-    if let Some(why) = follower.promote().await {
-        gnitz_foundation::gnitz_note!("replication: promoted after following failed: {why}");
-    }
+    follower.promote().await;
     let lsn = record_promotion(shared).await?;
     gnitz_foundation::gnitz_info!("replication: promoted; taking writes");
     Ok(lsn)

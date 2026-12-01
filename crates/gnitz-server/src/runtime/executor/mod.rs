@@ -132,10 +132,7 @@ impl Shared {
     /// SERIAL reservation — while this server follows a primary. The
     /// follower's own writes take none of those entry points.
     fn follower_refusal(&self) -> Result<(), WireFault> {
-        match self.follower.as_ref().and_then(follow::Follower::refusal) {
-            Some(refused) => Err(refused),
-            None => Ok(()),
-        }
+        self.follower.as_ref().map_or(Ok(()), follow::Follower::refusal)
     }
 }
 
@@ -160,13 +157,7 @@ pub(super) async fn serve(
     let clock_resolution =
         Duration::from_millis(gnitz_foundation::env::env_num("GNITZ_CLOCK_RESOLUTION_MS", 1000).max(1));
     let followed = dispatcher.cat().followed();
-    let (follower, handoff) = match follow.map(|target| follow::Follower::new(target, followed)).transpose() {
-        Ok(made) => made.unzip(),
-        Err(e) => {
-            gnitz_error!("replication: the handoff could not be made: {e}");
-            return;
-        }
-    };
+    let follower = follow.map(|target| follow::Follower::new(target, followed));
     let (shared, committer_rx, asks) = Shared::new(dispatcher, hello_timeout, backup_dir, follower);
 
     let mut signals = signals::Signals::open();
@@ -180,8 +171,8 @@ pub(super) async fn serve(
             Err(e) => gnitz_error!("replication: recording the promotion failed: {}", e.text),
         }
     }
-    if let Some(handoff) = handoff {
-        reactor.spawn(follow::run(shared, handoff));
+    if let Some(follower) = &shared.follower {
+        reactor.spawn(follow::run(shared, follower));
     }
     // The views reaching the clock were rebuilt against the time it held
     // before this process, or none: they read this process's time from the
