@@ -33,6 +33,7 @@ Each of these is described on the page it links to.
 | `EXTRACT(SECOND …)`, `EXTRACT(EPOCH …)` | Fractional | Whole seconds ([Dates and times](functions.md#dates-and-times)) |
 | `UPPER`, `LOWER` | By the locale | ASCII letters only ([Text](functions.md#text)) |
 | Index names | Per schema | Global ([Indexes](tables.md#indexes)) |
+| `ANALYZE` | Keeps statistics that later plans read; runs inside a transaction | Plans the views again at once and keeps nothing; refused inside a transaction ([Join order](../concepts/cost.md#join-order)) |
 
 ## Subqueries
 

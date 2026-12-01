@@ -2,14 +2,15 @@
 //! each planned against the statement's catalog and then run on the client.
 
 use crate::SqlResult;
+use crate::analyze;
 use crate::catalog::Catalog;
 use crate::dml::ReadPlan;
 use crate::error::{GnitzSqlError, reject_if, unsupported_clause};
 use crate::names::extract_global_name;
 use crate::select_cache::Script;
-use crate::source::StatementText;
+use crate::source::{StatementText, split_statements};
 use crate::{ddl, dml};
-use gnitz_core::{GnitzClient, RelDescriptor, RelName};
+use gnitz_core::{GnitzClient, RelDescriptor, RelName, ScanReply};
 use gnitz_wire::WireStatus;
 use sqlparser::ast::{Ident, Query, Statement};
 use std::cell::{Cell, RefCell};
@@ -18,14 +19,14 @@ use std::sync::Arc;
 /// Which descriptors the client holds a plan may read before it asks the server:
 /// a mirrored copy's, then a kept one.
 #[derive(Clone, Copy)]
-struct Descriptors {
+pub(crate) struct Descriptors {
     mirrored: bool,
     kept: bool,
 }
 
 impl Descriptors {
     /// Only the server's: DDL, a subscription, and DML no longer trusting kept ones.
-    const SERVER: Self = Descriptors { mirrored: false, kept: false };
+    pub(crate) const SERVER: Self = Descriptors { mirrored: false, kept: false };
     /// A mirrored copy's: an EXPLAIN, and a SELECT no longer trusting kept ones.
     const MIRRORED: Self = Descriptors { mirrored: true, kept: false };
     /// A mirrored copy's, then a kept one: a SELECT.
@@ -77,7 +78,7 @@ impl Catalog for Run<'_> {
 /// for: one it holds that `descriptors` admits, else the server's. A name in a
 /// missing schema is absent, and a plan that fails over one reports the missing
 /// schema. Also answers whether a kept one went into the plan.
-async fn planned<T>(
+pub(crate) async fn planned<T>(
     client: &mut GnitzClient,
     schema_name: &str,
     descriptors: Descriptors,
@@ -185,6 +186,22 @@ async fn execute_select(
         dml::execute_select,
     )
     .await
+}
+
+/// The rows `sql`, one `SELECT` the client composed, reads.
+pub(crate) async fn read_rows(
+    client: &mut GnitzClient,
+    schema_name: &str,
+    sql: &str,
+) -> Result<ScanReply, GnitzSqlError> {
+    let parsed = split_statements(sql)?;
+    let [(Statement::Query(query), _)] = &parsed[..] else {
+        unreachable!("a composed read is one SELECT");
+    };
+    match execute_select(client, schema_name, |cat| dml::plan_read(query, cat)).await? {
+        SqlResult::Rows(reply) => Ok(reply),
+        _ => unreachable!("a SELECT answers rows"),
+    }
 }
 
 /// How [`in_session`] runs a statement while the open transaction is aborted,
@@ -495,6 +512,7 @@ async fn execute_statement(
         | Statement::CreateIndex(_)
         | Statement::AlterTable(_)
         | Statement::AlterView(_)
+        | Statement::Analyze(_)
             if client.txn_active() =>
         {
             Err(GnitzSqlError::rejected(
@@ -593,6 +611,7 @@ async fn execute_statement(
             }
             Ok(SqlResult::Ddl { tag: "ALTER VIEW" })
         }
+        Statement::Analyze(analyze) => analyze::execute(client, schema_name, analyze).await,
         _ => Err(GnitzSqlError::rejected(format!("unsupported SQL statement: {stmt}"))),
     }
 }

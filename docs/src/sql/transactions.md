@@ -13,9 +13,9 @@ COMMIT;
 ```
 
 Inside a transaction, `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `SELECT` and
-`EXPLAIN` run. DDL is refused, and so is an `INSERT` into a stream. As in
-PostgreSQL, a `BEGIN` inside a transaction and a `COMMIT` or `ROLLBACK` outside
-one succeed and change nothing.
+`EXPLAIN` run. DDL is refused, and so are `ANALYZE` and an `INSERT` into a
+stream. As in PostgreSQL, a `BEGIN` inside a transaction and a `COMMIT` or
+`ROLLBACK` outside one succeed and change nothing.
 
 No statement waits for a lock. If another client commits to a row after the
 transaction read it to change it, the `COMMIT` is refused with nothing written,

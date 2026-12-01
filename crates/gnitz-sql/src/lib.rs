@@ -8,6 +8,7 @@
 
 mod access;
 mod agg;
+mod analyze;
 mod ast_util;
 mod bind;
 mod catalog;
@@ -61,8 +62,8 @@ use std::sync::Arc;
 #[derive(Debug)]
 pub enum SqlResult {
     /// A statement that reports only its command tag succeeded: a CREATE, DROP
-    /// or ALTER (or, under `IF [NOT] EXISTS`, had nothing to do), or a
-    /// TRUNCATE. `tag` is the command tag, e.g. `CREATE INDEX`.
+    /// or ALTER (or, under `IF [NOT] EXISTS`, had nothing to do), a TRUNCATE or
+    /// an ANALYZE. `tag` is the command tag, e.g. `CREATE INDEX`.
     Ddl {
         tag: &'static str,
     },

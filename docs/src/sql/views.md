@@ -18,7 +18,9 @@ DROP VIEW big_orders;
 ```
 
 `CREATE OR REPLACE VIEW` and `ALTER VIEW` replace the definition and compute
-the view again; both are refused while other views read the view.
+the view again; both are refused while other views read the view. `ANALYZE`
+plans views again against what their sources hold, which can change the order
+of their joins ([Join order](../concepts/cost.md#join-order)).
 
 ## What a view body can contain
 

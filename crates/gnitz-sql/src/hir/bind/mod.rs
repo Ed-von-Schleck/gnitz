@@ -503,8 +503,13 @@ pub(super) fn bind_select(
                     on.extend(step_on);
                 }
                 _ => {
-                    let prefix =
-                        reorder::build(cx.ids, std::mem::take(&mut leaves), std::mem::take(&mut on), Vec::new())?;
+                    let prefix = reorder::build(
+                        cx.cat,
+                        cx.ids,
+                        std::mem::take(&mut leaves),
+                        std::mem::take(&mut on),
+                        Vec::new(),
+                    )?;
                     leaves.push(RelExpr::join(cx.ids, prefix, right, kind, step_on)?);
                 }
             }
@@ -566,7 +571,7 @@ pub(super) fn bind_select(
     // decorrelation's to place; every other filters the FROM.
     let subs = subs.take();
     let (reading, plain) = (preds.into_iter()).partition(|p| p.any_ref(|id| subs.iter().any(|s| s.produces(*id))));
-    let mut left = reorder::build(cx.ids, leaves, on, plain)?;
+    let mut left = reorder::build(cx.cat, cx.ids, leaves, on, plain)?;
     if let Some((clock, conj)) = clock {
         left = RelExpr::join(cx.ids, left, clock, JoinType::Inner, Vec::new())?;
         left = RelExpr::filter(cx.ids, left, vec![conj])?;

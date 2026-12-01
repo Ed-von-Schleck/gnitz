@@ -729,6 +729,19 @@ fn a_subquery_over_a_join_body_plans_as_its_derived_table_spelling() {
     }
 }
 
+/// The relations the first segment of the view over `body` scans, by source id.
+fn first_segment(cat: &dyn Catalog, body: &str) -> Vec<u64> {
+    let chain = view(cat, body);
+    let mut first: Vec<u64> = (chain.segments[0].circuit.ops())
+        .filter_map(|(_, op)| match op {
+            OpNode::ScanDelta { source, .. } => Some(*source),
+            _ => None,
+        })
+        .collect();
+    first.sort();
+    first
+}
+
 /// An INNER join of three or more relations starts from the one a constant
 /// filter narrows, or from the dimensions others' keys reference, joins no
 /// relation before something compares it to the prefix, and keeps the written
@@ -759,34 +772,22 @@ fn an_inner_join_of_many_relations_is_ordered_by_its_filters_and_keys() {
             ),
         ),
     ]);
-    // The relations the first segment scans, by source id.
-    let first_segment = |body: &str| -> Vec<u64> {
-        let chain = view(&cat, body);
-        let mut first: Vec<u64> = (chain.segments[0].circuit.ops())
-            .filter_map(|(_, op)| match op {
-                OpNode::ScanDelta { source, .. } => Some(*source),
-                _ => None,
-            })
-            .collect();
-        first.sort();
-        first
-    };
     // Written from the fact table out; the filtered region is joined first.
     let star = "SELECT l_order, l_line, l_qty FROM item, orders, customer, nation, region \
                 WHERE l_order = o_key AND o_cust = c_key AND c_nation = n_key AND n_region = r_key \
                 AND r_name = 'EUROPE'";
-    assert_eq!(first_segment(star), vec![40, 41]);
+    assert_eq!(first_segment(&cat, star), vec![40, 41]);
     // The same body as explicit INNER JOINs, its keys in the ONs.
     let joined = "SELECT l_order FROM item JOIN orders ON l_order = o_key JOIN customer ON o_cust = c_key \
                   JOIN nation ON c_nation = n_key JOIN region ON n_region = r_key WHERE r_name = 'EUROPE'";
-    assert_eq!(first_segment(joined), vec![40, 41]);
+    assert_eq!(first_segment(&cat, joined), vec![40, 41]);
     // Nothing filters: the dimensions join first, their prefix the smaller.
     let chain = "SELECT l_order FROM item, orders, customer WHERE l_order = o_key AND o_cust = c_key";
-    assert_eq!(first_segment(chain), vec![42, 43]);
+    assert_eq!(first_segment(&cat, chain), vec![42, 43]);
     // Nothing filters, and no relation is a dimension of another: the written
     // order stands.
     let peers = "SELECT l_order FROM item, orders, customer WHERE l_qty = o_cust AND o_cust = c_nation";
-    assert_eq!(first_segment(peers), vec![43, 44]);
+    assert_eq!(first_segment(&cat, peers), vec![43, 44]);
     // Written with a step no comparison keys, which the order chosen has none of.
     let crossed = "SELECT l_order FROM item, customer, orders WHERE l_order = o_key AND o_cust = c_key";
     assert_eq!(total(&view(&cat, crossed), CrossJoin), 0);
@@ -802,5 +803,54 @@ fn an_inner_join_of_many_relations_is_ordered_by_its_filters_and_keys() {
     // An outer step joins everything written before it: nothing after it joins first.
     let outer = "SELECT l_order FROM item JOIN orders ON l_order = o_key LEFT JOIN customer ON o_cust = c_key \
                  JOIN region ON c_nation = r_key WHERE r_name = 'EUROPE'";
-    assert_eq!(first_segment(outer), vec![43, 44]);
+    assert_eq!(first_segment(&cat, outer), vec![43, 44]);
+}
+
+/// Planned by an `ANALYZE`, a join is ordered by what its relations hold: two
+/// filters of one shape by the share of values each keeps, and two bounds on one
+/// column by the one range they leave.
+#[test]
+fn an_inner_join_an_analyze_plans_is_ordered_by_what_its_relations_hold() {
+    use crate::analyze::{Measures, Measuring};
+    use crate::catalog::ColMeasures;
+    let i = TypeCode::I64;
+    let cat = catalog(vec![
+        (
+            "events",
+            table(50, vec![col("id", i), col("user_id", i), col("item_id", i)], vec![0]),
+        ),
+        ("users", table(51, vec![col("id", i), col("plan", i)], vec![0])),
+        (
+            "items",
+            table(52, vec![col("id", i), col("cat", i), col("price", i)], vec![0]),
+        ),
+    ]);
+    let by_cat = "SELECT e.id FROM events e, users u, items i \
+                  WHERE e.user_id = u.id AND e.item_id = i.id AND u.plan = 1 AND i.cat = 7";
+    let by_price = "SELECT e.id FROM events e, users u, items i \
+                    WHERE e.user_id = u.id AND e.item_id = i.id AND u.plan = 1 \
+                    AND i.price >= 9000 AND i.price < 9100";
+    // By shape the two filters tie, and the written order stands.
+    assert_eq!(first_segment(&cat, by_cat), vec![50, 51]);
+    // Each column's distinct values, by schema position; `price` is also bounded.
+    let measured = |rows: f64, cols: &[(usize, f64)]| Measures {
+        rows,
+        cols: (cols.iter())
+            .map(|&(at, distinct)| (at, ColMeasures { distinct: Some(distinct), bounds: None }))
+            .collect(),
+    };
+    let mut items = measured(400.0, &[(0, 400.0), (1, 100.0), (2, 400.0)]);
+    items.cols.get_mut(&2).unwrap().bounds = Some((0.0, 10_000.0));
+    let measures = [
+        (50, measured(20_000.0, &[(0, 20_000.0), (1, 1_000.0)])),
+        (51, measured(1_000.0, &[(0, 1_000.0), (1, 50.0)])),
+        (52, items),
+    ]
+    .into_iter()
+    .collect();
+    let analyzed = Measuring::new(&cat, &measures);
+    // Four items in a hundred categories against twenty users on one plan of fifty.
+    assert_eq!(first_segment(&analyzed, by_cat), vec![50, 52]);
+    // The two bounds leave one range, a hundredth of the prices: four items.
+    assert_eq!(first_segment(&analyzed, by_price), vec![50, 52]);
 }

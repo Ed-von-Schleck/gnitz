@@ -56,6 +56,7 @@ class Shape(Scenario):
     """Rows of one shape under the views that stress it, through every phase:
 
     load      `rows` rows in bulk, each push's tick finished before the next
+    analyze   with `analyze`, an ANALYZE planning every view again
     checkpoint, boot   a graceful stop, the disk reading, and the boot after it
     ingest    half as many again, in batches the server's own ticks pace
     trickle   one-row pushes, each read back at once: an application's write
@@ -81,6 +82,7 @@ class Shape(Scenario):
     retire: dict = field(default_factory=dict)
     read: str | None = None     # the view `trickle` reads; the last one by default
     rescale: int = 1
+    analyze: bool = False
 
     def run(self, run):
         n = run.rows
@@ -99,6 +101,9 @@ class Shape(Scenario):
         last = next(reversed(run.views))
         with run.phase("load") as ph:
             ph.replay(ops, read=last)
+        if self.analyze:
+            with run.phase("analyze") as ph:
+                ph.sql("analyze", "ANALYZE", rows=n)
         home = run.server.workers
         run.restart("loaded", workers=home * self.rescale)
 

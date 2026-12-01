@@ -33,6 +33,45 @@ each partition, and a change reads no partition.
 A view over another view costs the change to each of them. Splitting a query
 into two views adds the inner view's state, and nothing is recomputed.
 
+## Join order
+
+A view joining three or more relations is kept as a chain of joins, two at a
+time, and each join in the chain keeps the rows its inputs have joined so far.
+So the order the relations are joined in decides how much a view keeps, and
+the planner picks it: inner joins are ordered by their filters and keys, and
+where those do not tell two orders apart, the order the query names them in
+stands.
+
+When a view is created its sources usually hold no rows yet, so the order is
+chosen from the shape of the query alone: a relation filtered by a constant, or
+one whose key another relation references, is joined first. `ANALYZE` plans
+views again against what their sources hold now. It reads, for each relation a
+view joins, its row count, and for each column the view compares to a constant,
+its distinct values and least and greatest value, and orders each view's joins
+by the rows its filters keep:
+
+```sql
+CREATE TABLE users (id BIGINT PRIMARY KEY, plan BIGINT NOT NULL);
+CREATE TABLE items (id BIGINT PRIMARY KEY, category BIGINT NOT NULL);
+CREATE TABLE events (id BIGINT PRIMARY KEY, user_id BIGINT NOT NULL, item_id BIGINT NOT NULL);
+CREATE VIEW niche_events AS
+    SELECT e.id FROM events e, users u, items i
+    WHERE e.user_id = u.id AND e.item_id = i.id AND u.plan = 0 AND i.category = 7;
+-- once the tables hold their rows:
+ANALYZE;
+```
+
+`ANALYZE` plans every view joining relations again; `ANALYZE <relation>` the
+views that read that relation. A view whose order comes out different is
+rebuilt from its sources, as `CREATE OR REPLACE VIEW` with its own definition
+would rebuild it, and one whose order stands is left untouched. A view that
+another view reads, or that has an index, keeps the order it has, since
+replacing it is refused. What `ANALYZE` reads informs only that planning and is
+not kept: a view created or replaced later is planned from its query's shape
+again. `ANALYZE` is refused
+inside a transaction, and reads each relation it measures once, and once more
+per column it measures that is not the relation's key.
+
 ## Workers
 
 A server spreads each table's rows over its

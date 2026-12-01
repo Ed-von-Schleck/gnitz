@@ -60,7 +60,7 @@ in the schema it is given, and returns a `SqlResult` per statement:
 |---|---|
 | `Rows(reply)` | The rows of a `SELECT`, in `reply.batch`. `reply.lsn` is the server log position the read was served at; `None` for an answer that is not a read of the log, such as one off a mirror. |
 | `RowsAffected { tag, count }` | An `INSERT`, `UPDATE` or `DELETE`. |
-| `Ddl { tag }` | A `CREATE`, `DROP`, `ALTER` or `TRUNCATE`. |
+| `Ddl { tag }` | A `CREATE`, `DROP`, `ALTER`, `TRUNCATE` or `ANALYZE`. |
 | `TransactionStarted`, `TransactionCommitted { lsn }`, `TransactionRolledBack` | `BEGIN`, `COMMIT`, `ROLLBACK`. |
 | `Savepoint { tag }` | `SAVEPOINT`, `RELEASE` or `ROLLBACK TO SAVEPOINT`. |
 

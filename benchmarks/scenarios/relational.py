@@ -3,6 +3,7 @@ operations, aggregates and the per-row programs under them, ordered state."""
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 from .base import BYTES, WORDS, Fact, Shape, Zipf, scatter
@@ -182,6 +183,29 @@ FANOUT = Shape(
     [CUSTOMERS, ORDERS, "CREATE INDEX ON orders(customer_id)", *FANOUT_VIEWS], orders(1))
 
 
+JOIN_STATS = Shape(
+    "join_stats", "join",
+    "three-way joins each written in the order that is worst on its data: two filters of one shape a "
+    "hundredfold apart in what they keep, and an equality filter keeping nineteen rows in twenty beside a "
+    "range keeping one in a hundred, which only the data tells apart, and a chain through a dimension a "
+    "fiftieth its fact's size, which its keys tell",
+    ("l0", "compacted"),
+    ["CREATE TABLE categories (id BIGINT NOT NULL PRIMARY KEY, name TEXT NOT NULL)",
+     "CREATE TABLE users (id BIGINT NOT NULL PRIMARY KEY, plan TEXT NOT NULL, country BIGINT NOT NULL)",
+     "CREATE TABLE items (id BIGINT NOT NULL PRIMARY KEY, cat BIGINT NOT NULL, price BIGINT NOT NULL)",
+     "CREATE TABLE events (id BIGINT NOT NULL PRIMARY KEY, user_id BIGINT NOT NULL, item_id BIGINT NOT NULL, "
+     "amount BIGINT NOT NULL)",
+     "CREATE VIEW v_niche AS SELECT e.id AS id, e.amount AS amount, u.country AS country, i.price AS price "
+     "FROM events e, users u, items i "
+     "WHERE e.user_id = u.id AND e.item_id = i.id AND u.plan = 'free' AND i.cat = 7",
+     "CREATE VIEW v_cheap AS SELECT e.id AS id, u.country AS country, i.price AS price "
+     "FROM events e, users u, items i "
+     "WHERE e.user_id = u.id AND e.item_id = i.id AND u.plan = 'free' AND i.price < 100",
+     "CREATE VIEW v_cat_rev AS SELECT c.name AS name, COUNT(*) AS n, SUM(e.amount) AS total "
+     "FROM events e, items i, categories c WHERE e.item_id = i.id AND i.cat = c.id GROUP BY c.name"],
+    catalog)
+
+
 SCENARIOS = [
     Shape(
         "join", "join",
@@ -230,27 +254,9 @@ SCENARIOS = [
          "CREATE VIEW v_self AS SELECT e.id AS id, e.sal AS esal, m.sal AS msal FROM emp e JOIN emp m ON e.mgr = m.id",
          "CREATE VIEW v_ckey AS SELECT ca.av AS av, cb.bv AS bv FROM ca JOIN cb ON ca.x = cb.x AND ca.y = cb.y"],
         multiway),
-    Shape(
-        "join_stats", "join",
-        "three-way joins whose best order only the data tells: two filters of the same shape a hundredfold "
-        "apart in what they keep, an equality filter keeping nineteen rows in twenty beside a range keeping "
-        "one in a hundred, and a chain through a dimension a fiftieth its fact's size, each written in the "
-        "order that is worst on this data",
-        ("l0", "compacted"),
-        ["CREATE TABLE categories (id BIGINT NOT NULL PRIMARY KEY, name TEXT NOT NULL)",
-         "CREATE TABLE users (id BIGINT NOT NULL PRIMARY KEY, plan TEXT NOT NULL, country BIGINT NOT NULL)",
-         "CREATE TABLE items (id BIGINT NOT NULL PRIMARY KEY, cat BIGINT NOT NULL, price BIGINT NOT NULL)",
-         "CREATE TABLE events (id BIGINT NOT NULL PRIMARY KEY, user_id BIGINT NOT NULL, item_id BIGINT NOT NULL, "
-         "amount BIGINT NOT NULL)",
-         "CREATE VIEW v_niche AS SELECT e.id AS id, e.amount AS amount, u.country AS country, i.price AS price "
-         "FROM events e, users u, items i "
-         "WHERE e.user_id = u.id AND e.item_id = i.id AND u.plan = 'free' AND i.cat = 7",
-         "CREATE VIEW v_cheap AS SELECT e.id AS id, u.country AS country, i.price AS price "
-         "FROM events e, users u, items i "
-         "WHERE e.user_id = u.id AND e.item_id = i.id AND u.plan = 'free' AND i.price < 100",
-         "CREATE VIEW v_cat_rev AS SELECT c.name AS name, COUNT(*) AS n, SUM(e.amount) AS total "
-         "FROM events e, items i, categories c WHERE e.item_id = i.id AND i.cat = c.id GROUP BY c.name"],
-        catalog),
+    JOIN_STATS,
+    replace(JOIN_STATS, name="join_stats_analyzed", analyze=True,
+            doc="join_stats with an ANALYZE after the load, planning its views again by what the tables hold"),
     Shape(
         "range_joins", "join",
         f"a band join, an inner and a left join on an inequality alone against {RANGE_DIM} rows, whose "
