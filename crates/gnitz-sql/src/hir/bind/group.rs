@@ -206,10 +206,6 @@ fn per_distinct_value(
             arg: Some(partial.id),
             col: c.col,
         };
-        debug_assert!(
-            crate::agg::agg_col_def(merged.op, Some(&partial.def), group_cols.is_empty()) == merged.col.def,
-            "a merged partial is declared as the column it replaces"
-        );
         outer.push(merged);
         partials.push(AggCol { op: c.op, arg: c.arg, col: partial });
     }

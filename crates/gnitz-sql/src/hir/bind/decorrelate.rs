@@ -17,11 +17,7 @@ pub(super) fn join_where(
     preds: Vec<HirExpr>,
     subs: &[SubqueryRef],
 ) -> Result<Rc<RelExpr>, GnitzSqlError> {
-    let reads_sub = |p: &HirExpr| {
-        let mut hit = false;
-        p.for_each_ref(&mut |id| hit |= subs.iter().any(|s| s.produces(*id)));
-        hit
-    };
+    let reads_sub = |p: &HirExpr| p.any_ref(|id| subs.iter().any(|s| s.produces(*id)));
     let (reading, plain): (Vec<_>, Vec<_>) = preds.into_iter().partition(reads_sub);
     let mut joins = Joins {
         ids,

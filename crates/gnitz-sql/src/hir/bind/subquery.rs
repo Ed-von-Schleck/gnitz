@@ -366,9 +366,7 @@ fn scalar_leaf(
     let mut items = ProjEntry::passthroughs(group_cols.iter().map(|&id| hircol_of(inner_cols, id).clone()));
     let mut value = |func| -> Result<(ColId, ColType), GnitzSqlError> {
         let fin = HirAgg::push_value(ids, inner_cols, group_cols.is_empty(), &mut aggs, func, arg)?;
-        // Typed as a grouped body's item is: its finalize over the reduce's columns.
-        let raw: Vec<HirCol> = aggs.iter().flat_map(HirAgg::cols).map(|c| c.col.clone()).collect();
-        let (ty, nullable) = fin.declared(&raw[..]);
+        let (ty, nullable) = aggs.last().expect("push_value lists the aggregate").declared();
         let out = HirCol::new(ids.next(), ColumnDef::new("_agg", ty, nullable).hidden());
         let id = out.id;
         items.push(ProjEntry { expr: fin, out });

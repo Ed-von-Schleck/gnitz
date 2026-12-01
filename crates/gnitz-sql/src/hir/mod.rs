@@ -405,6 +405,15 @@ pub(crate) struct AggCol {
     pub col: HirCol,
 }
 
+impl AggCol {
+    /// Whether its def is the one the engine declares over `input`, `ungrouped`
+    /// as a global reduce's.
+    fn declared_over(&self, input: &[HirCol], ungrouped: bool) -> bool {
+        let src = self.arg.map(|a| &hircol_of(input, a).def);
+        crate::agg::agg_col_def(self.op, src, ungrouped) == self.col.def
+    }
+}
+
 /// The columns a reduce over `group_cols` computing `aggs` reads: the group
 /// columns, then each aggregate argument not already listed.
 pub(crate) fn reduce_reads(group_cols: &[ColId], aggs: &[AggCol]) -> Vec<ColId> {
@@ -531,6 +540,12 @@ impl HirAgg {
             }
         }
         out
+    }
+
+    /// Its finalize's declaration, which reads only its own raw columns.
+    pub(crate) fn declared(&self) -> (ColType, bool) {
+        let raw: Vec<HirCol> = self.cols().map(|c| c.col.clone()).collect();
+        self.finalize().declared(&raw[..])
     }
 
     /// The SELECT/HAVING value over this aggregate's raw reduce column(s): the
@@ -792,8 +807,9 @@ impl RelExpr {
         Rc::new(RelExpr::Project { input, items })
     }
 
-    /// A reduce of `input` grouped by `group_cols`. `role` names the clause the
-    /// keys were written in, in the refusal of a float key.
+    /// A reduce of `input` grouped by `group_cols`, each of `aggs` declared as the
+    /// engine declares it over this input and grouping. `role` names the clause
+    /// the keys were written in, in the refusal of a float key.
     pub(crate) fn reduce(
         input: Rc<RelExpr>,
         group_cols: Vec<ColId>,
@@ -802,6 +818,10 @@ impl RelExpr {
         role: &str,
     ) -> Result<Rc<RelExpr>, GnitzSqlError> {
         let cols = input.cols();
+        debug_assert!(
+            aggs.iter().all(|c| c.declared_over(&cols, group_cols.is_empty())),
+            "a reduce's aggregate is declared as the engine declares it"
+        );
         crate::rules::reject_float_keys(group_cols.iter().map(|&k| &hircol_of(&cols, k).def), role)?;
         Ok(Rc::new(RelExpr::Reduce { input, group_cols, aggs, kind }))
     }
@@ -819,19 +839,21 @@ impl RelExpr {
 
     /// `op` over each `partition` value of `input` kept in `order`. Every key names
     /// an input column; a top-N keeps at least one slot, and a window has an order
-    /// and a value.
+    /// and a value, each aggregate declared as the engine declares a grouped one.
     pub(crate) fn ordered(
         input: Rc<RelExpr>,
         partition: Vec<ColId>,
         order: Vec<OrderCol>,
         op: OrderedOp,
     ) -> Result<Rc<RelExpr>, GnitzSqlError> {
+        let cols = input.cols();
         debug_assert!(match &op {
             OrderedOp::TopN(slots) => slots.keep >= 1,
             OrderedOp::Window { aggs, rank, dense_rank } =>
-                !order.is_empty() && (!aggs.is_empty() || rank.is_some() || dense_rank.is_some()),
+                !order.is_empty()
+                    && (!aggs.is_empty() || rank.is_some() || dense_rank.is_some())
+                    && aggs.iter().all(|c| c.declared_over(&cols, false)),
         });
-        let cols = input.cols();
         crate::rules::reject_float_keys(
             partition.iter().map(|&k| &hircol_of(&cols, k).def),
             "window PARTITION BY",

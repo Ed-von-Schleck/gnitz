@@ -109,6 +109,9 @@ fn every_supported_window_shape_lowers() {
         "SELECT id, RANK() OVER (ORDER BY a DESC, id) AS r FROM t",
         "SELECT id, ROW_NUMBER() OVER () AS rn FROM t",
         "SELECT SUM(a) AS s, ROW_NUMBER() OVER () AS rn FROM t",
+        // A ranking whose partition fixes its order is 1, whatever its key's nullability.
+        "SELECT id, RANK() OVER (PARTITION BY b ORDER BY b) AS r FROM t",
+        "SELECT id, ROW_NUMBER() OVER (PARTITION BY id) AS rn FROM t",
         "SELECT id, AVG(b) OVER (PARTITION BY k ORDER BY a) AS av, MAX(a) OVER (PARTITION BY k ORDER BY a) AS mx FROM t",
         "SELECT id, COUNT(b) OVER (PARTITION BY k ORDER BY a, s) AS c FROM t",
         "SELECT id, SUM(a) OVER (PARTITION BY k ORDER BY a RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS c FROM t",

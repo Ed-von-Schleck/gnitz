@@ -1152,6 +1152,13 @@ impl<R> BExpr<R> {
         }
     }
 
+    /// Whether any leaf reference satisfies `p`.
+    pub(crate) fn any_ref(&self, p: impl Fn(&R) -> bool) -> bool {
+        let mut hit = false;
+        self.for_each_ref(&mut |r| hit = hit || p(r));
+        hit
+    }
+
     /// Visit each direct sub-expression, in order.
     pub(crate) fn for_each_child(&self, f: &mut impl FnMut(&Self)) {
         match self {

@@ -42,7 +42,9 @@
 //! specification). An ordered specification also reads the rows of the
 //! partition before the changed one, and keeps one index entry per row of `W`.
 
-use super::super::{ColId, ColIdGen, HirAgg, HirCol, HirExpr, JoinType, OrderCol, OrderedOp, ProjEntry, RelExpr};
+use super::super::{
+    ColId, ColIdGen, HirAgg, HirCol, HirExpr, JoinType, OrderCol, OrderedOp, ProjEntry, RelExpr, hircol_of,
+};
 use super::{BindCx, ItemLeaf, bind_projection, place_order_keys};
 use crate::agg::{AggArg, AggFunc, agg_func_from_name};
 use crate::ast_util::{AggCall, CallSurface, PlainCall, classify_agg_call, single_part_ident, unknown_function};
@@ -90,11 +92,11 @@ pub(super) fn bind_select_list<L: ItemLeaf>(
     };
     let mut items = bind_projection(&select.projection, &over, ids, ctx)?;
     let order = place_order_keys(order, &mut items, ids, &over)?;
-    let mut qualify = match &select.qualify {
+    let qualify = match &select.qualify {
         Some(q) => bind_conjuncts(q, &WindowLeaf { aliases: &items, ..over }).map_err(|e| e.in_clause("QUALIFY"))?,
         None => Vec::new(),
     };
-    let mut win = state.into_inner();
+    let win = state.into_inner();
     let rel = rel()?;
     if win.calls.is_empty() {
         if select.qualify.is_some() {
@@ -104,7 +106,29 @@ pub(super) fn bind_select_list<L: ItemLeaf>(
         }
         return Ok((leaf.project(rel, items)?, order));
     }
+    Ok((desugar(ids, leaf, rel, win, items, qualify)?, order))
+}
 
+/// Append `key` to a window's `order` unless its `partition` or an earlier key
+/// already fixes the column.
+fn push_key(order: &mut Vec<OrderCol>, partition: &[ColId], key: OrderCol) {
+    if !partition.contains(&key.col) && !order.iter().any(|o| o.col == key.col) {
+        order.push(key);
+    }
+}
+
+// ── Desugar ─────────────────────────────────────────────────────────────────────
+
+/// The SELECT list `items` under the conjuncts `qualify` over `rel`, with every
+/// window call `win` bound computed as the module doc describes.
+fn desugar<L: ItemLeaf>(
+    ids: &ColIdGen,
+    leaf: &L,
+    rel: Rc<RelExpr>,
+    mut win: Windows,
+    items: Vec<ProjEntry>,
+    mut qualify: Vec<HirExpr>,
+) -> Result<Rc<RelExpr>, GnitzSqlError> {
     // `W` also carries every column the items and QUALIFY read, and under a
     // ROW_NUMBER the input's unique key, which makes its order total.
     let key = (win.calls.iter().any(|c| c.func == WinFunc::RowNumber))
@@ -112,49 +136,45 @@ pub(super) fn bind_select_list<L: ItemLeaf>(
         .flatten()
         .map(|key| {
             key.iter()
-                .map(|&id| win.hoist(ids, leaf, &BExpr::ColRef(id)))
+                .map(|&id| win.hoist(ids, leaf, &BExpr::ColRef(id)).id)
                 .collect::<Vec<_>>()
         });
     for e in items.iter().map(|it| &it.expr).chain(&qualify) {
         e.for_each_ref(&mut |&id| {
-            if !win.calls.iter().any(|c| c.out.id == id) {
+            if !win.calls.iter().any(|c| c.out == id) {
                 win.hoist(ids, leaf, &BExpr::ColRef(id));
             }
         });
     }
     let Windows { w, mut calls } = win;
-    for call in &mut calls {
-        // The call's order as its plan keys on it: the written keys — a
-        // ROW_NUMBER's extended by the input's unique key, which makes the order
-        // total over a set — less any key the partition or an earlier key fixes.
-        let tiebreak = (key.as_deref())
-            .filter(|_| call.func == WinFunc::RowNumber)
-            .into_iter()
-            .flatten()
-            .map(|&col| OrderCol { col, desc: false, nulls_first: false });
-        let mut order: Vec<OrderCol> = Vec::new();
-        for k in call.order.iter().copied().chain(tiebreak) {
-            if !call.partition.contains(&k.col) && !order.iter().any(|o| o.col == k.col) {
-                order.push(k);
-            }
-        }
-        call.order = order;
-        for &p in &call.partition {
-            if call.order.is_empty() && def_of(&w, p).is_nullable {
-                return Err(GnitzSqlError::rejected(
-                    "window PARTITION BY: the key must be provably NOT NULL (a NOT NULL column, or an \
-                     expression over NOT NULL columns no result of which overflows) — a window over its \
-                     whole partition is joined on it, and a NULL key neither groups nor matches",
-                ));
-            }
+    for call in calls.iter_mut().filter(|c| c.func == WinFunc::RowNumber) {
+        for &col in key.iter().flatten() {
+            let tiebreak = OrderCol { col, desc: false, nulls_first: false };
+            push_key(&mut call.order, &call.partition, tiebreak);
         }
     }
 
-    let cut = top_n_cut(&calls, &items, &qualify).map(|(ci, qi, slots)| {
+    // The cut: a ROW_NUMBER with an order, read by one QUALIFY conjunct, which
+    // bounds it, and by nothing else.
+    let cut = calls.iter().enumerate().find_map(|(ci, call)| {
+        if call.func != WinFunc::RowNumber || call.order.is_empty() {
+            return None;
+        }
+        let reads = |e: &HirExpr| e.any_ref(|id| *id == call.out);
+        let mut readers = (0..qualify.len()).filter(|&qi| reads(&qualify[qi]));
+        let (Some(qi), None) = (readers.next(), readers.next()) else {
+            return None;
+        };
+        let slots = row_number_bound(&qualify[qi], call.out)?;
+        (!items.iter().any(|it| reads(&it.expr))).then_some((ci, qi, slots))
+    });
+    let cut = cut.map(|(ci, qi, slots)| {
         qualify.remove(qi);
         (calls.remove(ci), slots)
     });
 
+    // A call's value is an expression over columns its specification adds.
+    let mut values: HashMap<ColId, HirExpr> = HashMap::new();
     let mut specs: Vec<Spec> = Vec::new();
     for call in calls {
         if call.func == WinFunc::RowNumber && key.is_none() {
@@ -164,6 +184,11 @@ pub(super) fn bind_select_list<L: ItemLeaf>(
                  have no total order — use RANK or DENSE_RANK, give it an ORDER BY and bound it in \
                  QUALIFY without selecting it, or window over a view of the join",
             ));
+        }
+        // A ranking over an order its partition fixes: every row is first.
+        if call.order.is_empty() && !matches!(call.func, WinFunc::Agg(_)) {
+            values.insert(call.out, BExpr::LitInt(1));
+            continue;
         }
         match specs
             .iter_mut()
@@ -180,26 +205,68 @@ pub(super) fn bind_select_list<L: ItemLeaf>(
 
     // W: the narrowing projection every read of the input reads.
     let w = leaf.project(rel, w)?;
-    // A call's value is an expression over columns its specification adds.
-    let mut values: HashMap<ColId, HirExpr> = HashMap::new();
-    // The rows: W under every ordered specification's values, then the cut. Every
-    // later node carries the columns a window adds.
-    let (ordered, unordered): (Vec<Spec>, Vec<Spec>) = specs.into_iter().partition(|s| !s.order.is_empty());
+    let w_cols = w.cols();
+    let (ordered, whole): (Vec<Spec>, Vec<Spec>) = specs.into_iter().partition(|s| !s.order.is_empty());
+    // The rows: W under every ordered specification's running values, then the
+    // cut. Every later node carries the columns a window adds.
     let mut rows = Rc::clone(&w);
-    for spec in ordered {
-        rows = running_values(ids, rows, spec, &mut values)?;
+    for Spec { partition, order, calls } in ordered {
+        let cols = rows.cols();
+        let (mut aggs, mut rank, mut dense_rank) = (Vec::new(), None, None);
+        let number = |col: &mut Option<HirCol>| {
+            let def = || ColumnDef::new("_win", TypeCode::I64, false);
+            BExpr::ColRef(col.get_or_insert_with(|| HirCol::new(ids.next(), def())).id)
+        };
+        for c in &calls {
+            let value = match c.func {
+                // A row's own frame holds the row, so no aggregate is one over no rows.
+                WinFunc::Agg(func) => HirAgg::push_value(ids, &cols, false, &mut aggs, func, c.arg)?,
+                // ROW_NUMBER's order is total over a set, so each row is its own peer
+                // group and its number is its RANK.
+                WinFunc::Rank | WinFunc::RowNumber => number(&mut rank),
+                WinFunc::DenseRank => number(&mut dense_rank),
+            };
+            values.insert(c.out, value);
+        }
+        let op = OrderedOp::Window {
+            aggs: HirAgg::physical(&aggs),
+            rank,
+            dense_rank,
+        };
+        rows = RelExpr::ordered(rows, partition, order, op)?;
     }
     if let Some((call, slots)) = cut {
         rows = RelExpr::ordered(rows, call.partition, call.order, OrderedOp::TopN(slots))?;
     }
-    // Every unordered specification's `γ_P(W)`, joined onto the rows. One with no
-    // partition key is a keyless (cross) join against the one global row.
-    for spec in &unordered {
-        let (part, keys) = partition_values(ids, &w, spec, &mut values)?;
-        let on = spec
-            .partition
-            .iter()
-            .zip(keys)
+    // Every whole-partition specification's aggregates, `γ_P(W)` over a fresh
+    // read of W, joined onto the rows. One with no partition key is a keyless (cross) join
+    // against the one global row.
+    for Spec { partition, calls, .. } in whole {
+        if partition.iter().any(|&p| hircol_of(&w_cols, p).def.is_nullable) {
+            return Err(GnitzSqlError::rejected(
+                "window PARTITION BY: the key must be provably NOT NULL (a NOT NULL column, or an \
+                 expression over NOT NULL columns no result of which overflows) — a window over its \
+                 whole partition is joined on it, and a NULL key neither groups nor matches",
+            ));
+        }
+        let wf = RelExpr::alias(ids, Rc::clone(&w), w_cols.iter().map(|c| c.def.clone()));
+        let cols = wf.cols();
+        let at: HashMap<ColId, ColId> = w_cols.iter().map(|c| c.id).zip(cols.iter().map(|c| c.id)).collect();
+        let keys: Vec<ColId> = partition.iter().map(|k| at[k]).collect();
+        let mut aggs = Vec::new();
+        for c in &calls {
+            let WinFunc::Agg(func) = c.func else {
+                unreachable!("an unordered ranking is valued at the grouping")
+            };
+            let arg = c.arg.map(|a| at[&a]);
+            let value = HirAgg::push_value(ids, &cols, keys.is_empty(), &mut aggs, func, arg)?;
+            values.insert(c.out, value);
+        }
+        // A partition exists only while it holds a row: the join onto it pairs
+        // each row with its own partition's values, so none is owed over no rows.
+        let aggs = HirAgg::physical(&aggs);
+        let part = RelExpr::reduce(wf, keys.clone(), aggs, ReduceKind::Groups, "window PARTITION BY")?;
+        let on = (partition.iter().zip(keys))
             .map(|(&k, r)| BExpr::bin(BExpr::ColRef(k), BinOp::Eq, BExpr::ColRef(r)))
             .collect();
         rows = RelExpr::join(ids, rows, part, JoinType::Inner, on)?;
@@ -212,7 +279,39 @@ pub(super) fn bind_select_list<L: ItemLeaf>(
         .into_iter()
         .map(|it| ProjEntry { expr: rewrite(&it.expr), out: it.out })
         .collect();
-    Ok((RelExpr::project(RelExpr::filter(ids, rows, qualify)?, items), order))
+    Ok(RelExpr::project(RelExpr::filter(ids, rows, qualify)?, items))
+}
+
+/// The weight slots a QUALIFY conjunct `rn <= n`, `rn < n` or `rn = n` over
+/// placeholder `rn` keeps of each partition, the literal on either side; `None`
+/// for any other predicate, or a bound keeping no slot.
+fn row_number_bound(conjunct: &HirExpr, rn: ColId) -> Option<WeightSlots> {
+    let BExpr::BinOp(l, op, r) = conjunct else {
+        return None;
+    };
+    let is_rn = |e: &HirExpr| matches!(e, BExpr::ColRef(id) if *id == rn);
+    // Normalize to `rn OP n`; `x OP y` ⟺ `y OP.converse() x`.
+    let (op, n) = match (l.as_ref(), r.as_ref()) {
+        (lhs, BExpr::LitInt(n)) if is_rn(lhs) => (*op, *n),
+        (BExpr::LitInt(n), rhs) if is_rn(rhs) => (op.converse(), *n),
+        _ => return None,
+    };
+    // The row numbered `n` fills slot `n - 1`.
+    let n = u64::try_from(n).ok().filter(|&n| n >= 1)?;
+    match op {
+        BinOp::Le => Some(WeightSlots { skip: 0, keep: n }),
+        BinOp::Lt => (n > 1).then_some(WeightSlots { skip: 0, keep: n - 1 }),
+        BinOp::Eq => Some(WeightSlots { skip: n - 1, keep: 1 }),
+        _ => None,
+    }
+}
+
+/// One window specification of the desugar: its keys as `W` columns, and the
+/// calls it serves. `order` is empty for a whole-partition specification.
+struct Spec {
+    partition: Vec<ColId>,
+    order: Vec<OrderCol>,
+    calls: Vec<Call>,
 }
 
 // ── Binding ─────────────────────────────────────────────────────────────────────
@@ -227,15 +326,18 @@ enum WinFunc {
     RowNumber,
 }
 
-/// One window call, its operands columns of `W`, and the column its value is
-/// read through. `order` is as written until the desugar makes it the call's
-/// effective order; it is empty for a whole-partition window.
+/// One window call, its operands columns of `W`, and the placeholder column its
+/// value is read through, with the value's declaration. `order` is the call's
+/// effective order: the written keys less any its partition or an earlier key
+/// fixes — empty for a whole-partition window — and a ROW_NUMBER's extended by
+/// the input's unique key at the desugar.
 struct Call {
     func: WinFunc,
     arg: Option<ColId>,
     partition: Vec<ColId>,
     order: Vec<OrderCol>,
-    out: HirCol,
+    out: ColId,
+    decl: (ColType, bool),
 }
 
 /// What binding a windowed SELECT list collects: `W`'s items — one per distinct
@@ -250,9 +352,9 @@ impl Windows {
     /// The `W` column holding `e` — a bare column passes through under its own
     /// id, anything else is a computed column evaluating it over the body's scope,
     /// typed through the body's `leaf`. One per distinct expression.
-    fn hoist<L: ItemLeaf>(&mut self, ids: &ColIdGen, leaf: &L, e: &HirExpr) -> ColId {
+    fn hoist<L: ItemLeaf>(&mut self, ids: &ColIdGen, leaf: &L, e: &HirExpr) -> HirCol {
         if let Some(it) = self.w.iter().find(|it| it.expr == *e) {
-            return it.out.id;
+            return it.out.clone();
         }
         let (ty, nullable) = e.declared(leaf);
         // Hidden where the name is minted: only the expression's readers reach it.
@@ -261,19 +363,9 @@ impl Windows {
             None => ColumnDef::new(format!("_w{}", self.w.len()), ty, nullable).hidden(),
         };
         let out = HirCol::new(e.as_col().unwrap_or_else(|| ids.next()), def);
-        let id = out.id;
-        self.w.push(ProjEntry { expr: e.clone(), out });
-        id
+        self.w.push(ProjEntry { expr: e.clone(), out: out.clone() });
+        out
     }
-}
-
-/// The def of `W`'s column `id`.
-fn def_of(w: &[ProjEntry], id: ColId) -> &ColumnDef {
-    &w.iter()
-        .find(|it| it.out.id == id)
-        .expect("a window operand is a column of W")
-        .out
-        .def
 }
 
 /// A window specification's partition, order and frame.
@@ -341,93 +433,76 @@ impl<L: ItemLeaf> WindowLeaf<'_, L> {
 
     /// Bind one `f(…) OVER (…)` call and hand back the placeholder column its
     /// value stands in for until the desugar computes it. Two calls equal in
-    /// function, argument and specification share one.
-    fn bind_window_call(&self, f: &Function, over: &WindowType) -> Result<HirCol, GnitzSqlError> {
+    /// function, argument and effective specification share one.
+    fn bind_window_call(&self, f: &Function, over: &WindowType) -> Result<ColId, GnitzSqlError> {
         let (func, call) = classify_window_call(f)?;
         let (partition_by, order_by, window_frame) = self.resolve_spec(over)?;
-        // Operands bind through the body's leaf, so an aggregate argument in a
-        // grouped body resolves to its finalize and a nested OVER is refused
-        // there.
-        let bind = |e: &Expr| bind_structural(e, self.inner);
-        // The window surface refuses DISTINCT.
-        let mut arg = (call.map(|c| c.bind(self.inner)).transpose()?).and_then(AggArg::ignoring_distinct);
-        let partition = partition_by.iter().map(bind).collect::<Result<Vec<_>, _>>()?;
-        let mut order = Vec::with_capacity(order_by.len());
-        for o in order_by {
-            let (expr, desc, nulls_first) = parse_order_key(o, "window ORDER BY")?;
-            order.push((bind(expr)?, desc, nulls_first));
-        }
         // A ranking function ignores its frame; an aggregate over the whole
         // partition reads no order.
-        if matches!(func, WinFunc::Agg(_)) && frame_is_whole(window_frame)? {
-            order.clear();
-        }
-        if matches!(func, WinFunc::Rank | WinFunc::DenseRank) && order.is_empty() {
+        let whole = matches!(func, WinFunc::Agg(_)) && frame_is_whole(window_frame)?;
+        if matches!(func, WinFunc::Rank | WinFunc::DenseRank) && order_by.is_empty() {
             return Err(GnitzSqlError::rejected(
                 "RANK / DENSE_RANK need an ORDER BY in their window specification",
             ));
         }
+        // Operands bind through the body's leaf, so an aggregate argument in a
+        // grouped body resolves to its finalize and a nested OVER is refused
+        // there. The window surface refuses DISTINCT.
+        let mut arg = (call.map(|c| c.bind(self.inner)).transpose()?).and_then(AggArg::ignoring_distinct);
         // Over an argument that is never NULL, COUNT(e) is COUNT(*).
         let never_null = |e: &HirExpr| e.never_null(self.inner);
         if func == WinFunc::Agg(AggFunc::Count) && arg.as_ref().is_some_and(never_null) {
             arg = None;
         }
-
-        // Hoisted only now, so `W` holds no column whose one reader was dropped.
-        let mut st = self.state.borrow_mut();
-        let arg = arg.map(|e| st.hoist(self.ids, self.inner, &e));
-        let mut partition_cols: Vec<ColId> = Vec::with_capacity(partition.len());
-        for e in &partition {
-            let col = st.hoist(self.ids, self.inner, e);
-            if !partition_cols.contains(&col) {
-                partition_cols.push(col);
+        let hoist = |e: &HirExpr| self.state.borrow_mut().hoist(self.ids, self.inner, e);
+        let arg = arg.map(|e| hoist(&e));
+        let mut partition: Vec<ColId> = Vec::with_capacity(partition_by.len());
+        for e in partition_by {
+            let col = hoist(&bind_structural(e, self.inner)?).id;
+            if !partition.contains(&col) {
+                partition.push(col);
             }
         }
-        let order: Vec<OrderCol> = order
-            .iter()
-            .map(|(e, desc, nulls_first)| OrderCol {
-                col: st.hoist(self.ids, self.inner, e),
-                desc: *desc,
-                nulls_first: *nulls_first,
-            })
-            .collect();
-        let arg_col = arg.map(|a| HirCol::new(a, def_of(&st.w, a).clone()));
-        let (ty, is_nullable) = call_typing(self.ids, func, arg_col)?;
-
-        let same = |c: &&Call| c.func == func && c.arg == arg && c.partition == partition_cols && c.order == order;
-        if let Some(call) = st.calls.iter().find(same) {
-            return Ok(call.out.clone());
+        let mut order = Vec::with_capacity(order_by.len());
+        for o in order_by {
+            let (e, desc, nulls_first) = parse_order_key(o, "window ORDER BY")?;
+            let e = bind_structural(e, self.inner)?;
+            if !whole {
+                let col = hoist(&e).id;
+                push_key(&mut order, &partition, OrderCol { col, desc, nulls_first });
+            }
         }
-        // Addressed by id only: its value column is minted under this id.
-        let out = HirCol::new(
-            self.ids.next(),
-            ColumnDef::new(format!("_win{}", st.calls.len()), ty, is_nullable).hidden(),
-        );
+        let arg_id = arg.as_ref().map(|a| a.id);
+        let mut st = self.state.borrow_mut();
+        let same = |c: &&Call| c.func == func && c.arg == arg_id && c.partition == partition && c.order == order;
+        if let Some(call) = st.calls.iter().find(same) {
+            return Ok(call.out);
+        }
+        // An aggregate's type is its finalize's; its frame always holds the
+        // current row, so it is NULL only over a NULL argument.
+        let decl = match func {
+            WinFunc::Agg(agg) => {
+                let env = Vec::from_iter(arg);
+                let read = env.first().map_or(AggArg::Star, |a| AggArg::All(a.id));
+                let ty = HirAgg::new(self.ids, agg, read, &env, false, &[])?.declared().0;
+                (
+                    ty,
+                    agg != AggFunc::Count && env.first().is_some_and(|a| a.def.is_nullable),
+                )
+            }
+            _ => (ColType::of(TypeCode::I64), false),
+        };
+        let out = self.ids.next();
         st.calls.push(Call {
             func,
-            arg,
-            partition: partition_cols,
+            arg: arg_id,
+            partition,
             order,
-            out: out.clone(),
+            out,
+            decl,
         });
         Ok(out)
     }
-}
-
-/// A call's output type and nullability over its argument column. The type is
-/// the aggregate's own finalize; the nullability is not, because a window frame
-/// always contains the current row, so an aggregate over a NOT NULL argument is
-/// never NULL.
-fn call_typing(ids: &ColIdGen, func: WinFunc, arg: Option<HirCol>) -> Result<(ColType, bool), GnitzSqlError> {
-    let WinFunc::Agg(func) = func else {
-        return Ok((ColType::of(TypeCode::I64), false));
-    };
-    let nullable = func != AggFunc::Count && arg.as_ref().is_some_and(|a| a.def.is_nullable);
-    let env = Vec::from_iter(arg);
-    let arg = env.first().map_or(AggArg::Star, |a| AggArg::All(a.id));
-    let agg = HirAgg::new(ids, func, arg, &env, false, &[])?;
-    let raw: Vec<HirCol> = agg.cols().map(|c| c.col.clone()).collect();
-    Ok((agg.finalize().declared(&raw[..]).0, nullable))
 }
 
 impl<L: ItemLeaf> LeafTyping<ColId> for WindowLeaf<'_, L> {
@@ -435,8 +510,8 @@ impl<L: ItemLeaf> LeafTyping<ColId> for WindowLeaf<'_, L> {
     /// body's own leaf does not know; everything else is the body's.
     fn decl(&self, r: &ColId) -> (ColType, bool) {
         let st = self.state.borrow();
-        match st.calls.iter().find(|c| c.out.id == *r) {
-            Some(c) => (c.out.def.ty, c.out.def.is_nullable),
+        match st.calls.iter().find(|c| c.out == *r) {
+            Some(c) => c.decl,
             None => self.inner.decl(r),
         }
     }
@@ -474,7 +549,7 @@ impl<L: ItemLeaf> LeafBinder<ColId> for WindowLeaf<'_, L> {
         if !self.admits {
             return self.inner.bind_window(f, over);
         }
-        Ok(BExpr::ColRef(self.bind_window_call(f, over)?.id))
+        Ok(BExpr::ColRef(self.bind_window_call(f, over)?))
     }
     fn bind_subquery(&self, e: &Expr) -> Result<HirExpr, GnitzSqlError> {
         self.inner.bind_subquery(e)
@@ -546,137 +621,6 @@ fn frame_is_whole(frame: Option<&WindowFrame>) -> Result<bool, GnitzSqlError> {
              BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING are supported",
         )),
     }
-}
-
-// ── Desugar ─────────────────────────────────────────────────────────────────────
-
-/// The weight slots a QUALIFY conjunct `rn <= n`, `rn < n` or `rn = n` over placeholder `rn` keeps of each
-/// partition, the literal on either side; `None` for any other predicate, or a
-/// bound keeping no slot.
-fn row_number_bound(conjunct: &HirExpr, rn: ColId) -> Option<WeightSlots> {
-    let BExpr::BinOp(l, op, r) = conjunct else {
-        return None;
-    };
-    let is_rn = |e: &HirExpr| matches!(e, BExpr::ColRef(id) if *id == rn);
-    // Normalize to `rn OP n`; `x OP y` ⟺ `y OP.converse() x`.
-    let (op, n) = match (l.as_ref(), r.as_ref()) {
-        (lhs, BExpr::LitInt(n)) if is_rn(lhs) => (*op, *n),
-        (BExpr::LitInt(n), rhs) if is_rn(rhs) => (op.converse(), *n),
-        _ => return None,
-    };
-    // The row numbered `n` fills slot `n - 1`.
-    let (limit, offset) = match op {
-        BinOp::Le => (n, 0),
-        BinOp::Lt => (n.saturating_sub(1), 0),
-        BinOp::Eq => (1, n.saturating_sub(1)),
-        _ => return None,
-    };
-    (n >= 1 && limit >= 1).then_some(WeightSlots { skip: offset as u64, keep: limit as u64 })
-}
-
-/// The body's top-N cut: a ROW_NUMBER with an order, bounded by one QUALIFY
-/// conjunct and read by nothing else — its index in `calls`, that conjunct's in
-/// `qualify`, and the slots the bound keeps.
-fn top_n_cut(calls: &[Call], items: &[ProjEntry], qualify: &[HirExpr]) -> Option<(usize, usize, WeightSlots)> {
-    calls.iter().enumerate().find_map(|(ci, call)| {
-        if call.func != WinFunc::RowNumber || call.order.is_empty() {
-            return None;
-        }
-        let rn = call.out.id;
-        let reads = |e: &HirExpr| {
-            let mut found = false;
-            e.for_each_ref(&mut |id| found |= *id == rn);
-            found
-        };
-        let (qi, slots) = qualify
-            .iter()
-            .enumerate()
-            .find_map(|(i, c)| Some((i, row_number_bound(c, rn)?)))?;
-        let others = qualify.iter().enumerate().filter(|(i, _)| *i != qi).map(|(_, c)| c);
-        let mut elsewhere = items.iter().map(|it| &it.expr).chain(others);
-        (!elsewhere.any(reads)).then_some((ci, qi, slots))
-    })
-}
-
-/// One window specification of the desugar: its keys as `W` columns, and the
-/// calls it serves. `order` is empty for a whole-partition specification.
-struct Spec {
-    partition: Vec<ColId>,
-    order: Vec<OrderCol>,
-    calls: Vec<Call>,
-}
-
-/// `rows` under an ordered specification's running values, and each of its
-/// calls' values into `values` under the call's placeholder id.
-fn running_values(
-    ids: &ColIdGen,
-    rows: Rc<RelExpr>,
-    spec: Spec,
-    values: &mut HashMap<ColId, HirExpr>,
-) -> Result<Rc<RelExpr>, GnitzSqlError> {
-    let Spec { partition, order, calls } = spec;
-    let cols = rows.cols();
-    let mut aggs = Vec::new();
-    let (mut rank, mut dense_rank) = (None, None);
-    let number = |col: &mut Option<HirCol>| {
-        let def = || ColumnDef::new("_win", TypeCode::I64, false);
-        BExpr::ColRef(col.get_or_insert_with(|| HirCol::new(ids.next(), def())).id)
-    };
-    for c in &calls {
-        let value = match c.func {
-            // A row's own frame holds the row, so no aggregate is one over no rows.
-            WinFunc::Agg(func) => HirAgg::push_value(ids, &cols, false, &mut aggs, func, c.arg)?,
-            // ROW_NUMBER's order is total over a set, so each row is its own peer
-            // group and its number is its RANK.
-            WinFunc::Rank | WinFunc::RowNumber => number(&mut rank),
-            WinFunc::DenseRank => number(&mut dense_rank),
-        };
-        values.insert(c.out.id, value);
-    }
-    let op = OrderedOp::Window {
-        aggs: HirAgg::physical(&aggs),
-        rank,
-        dense_rank,
-    };
-    RelExpr::ordered(rows, partition, order, op)
-}
-
-/// An unordered specification's `γ_P(W)` and its key columns in partition order,
-/// and each of its calls' values into `values` under the call's placeholder id.
-fn partition_values(
-    ids: &ColIdGen,
-    w: &Rc<RelExpr>,
-    spec: &Spec,
-    values: &mut HashMap<ColId, HirExpr>,
-) -> Result<(Rc<RelExpr>, Vec<ColId>), GnitzSqlError> {
-    // A fresh read of `w`, and its column for each of `w`'s.
-    let in_cols = w.cols();
-    let wf = RelExpr::alias(ids, Rc::clone(w), in_cols.iter().map(|c| c.def.clone()));
-    let cols = wf.cols();
-    let at: HashMap<ColId, ColId> = in_cols.iter().map(|c| c.id).zip(cols.iter().map(|c| c.id)).collect();
-    let keys: Vec<ColId> = spec.partition.iter().map(|k| at[k]).collect();
-    let mut aggs = Vec::new();
-    for c in &spec.calls {
-        let value = match c.func {
-            WinFunc::Agg(func) => {
-                let arg = c.arg.map(|a| at[&a]);
-                HirAgg::push_value(ids, &cols, keys.is_empty(), &mut aggs, func, arg)?
-            }
-            // Nothing orders the partition, so every row of it is first.
-            _ => BExpr::LitInt(1),
-        };
-        values.insert(c.out.id, value);
-    }
-    // A partition exists only while it holds a row: the join onto it pairs each
-    // row with its own partition's values, so none is owed over no rows.
-    let reduce = RelExpr::reduce(
-        Rc::clone(&wf),
-        keys.clone(),
-        HirAgg::physical(&aggs),
-        ReduceKind::Groups,
-        "window PARTITION BY",
-    )?;
-    Ok((reduce, keys))
 }
 
 #[cfg(test)]

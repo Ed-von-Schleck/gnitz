@@ -530,12 +530,9 @@ pub(super) fn bind_select(
         };
         let mut preds = bind_conjuncts(where_expr, &leaf).map_err(|e| e.in_clause("WHERE"))?;
         if let Some(now) = &now {
-            let reads_now = |p: &HirExpr| {
-                let mut hit = false;
-                p.for_each_ref(&mut |id| hit |= *id == now.id);
-                hit
-            };
-            let reading: Vec<usize> = (0..preds.len()).filter(|&i| reads_now(&preds[i])).collect();
+            let reading: Vec<usize> = (0..preds.len())
+                .filter(|&i| preds[i].any_ref(|id| *id == now.id))
+                .collect();
             let &[at] = &reading[..] else {
                 return Err(GnitzSqlError::rejected(format!(
                     "{stmt}: NOW() may be read by one WHERE conjunct of a SELECT, not {}; \
