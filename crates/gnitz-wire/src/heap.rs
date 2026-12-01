@@ -196,28 +196,20 @@ fn coded_extent(codes: &[u8], at: usize) -> Option<(&[u8], usize)> {
     Some((&codes[i..end], end))
 }
 
-/// The longest code count, LEB128.
-const COUNT_ROOM: usize = usize::BITS.div_ceil(7) as usize;
-
-/// `n` as LEB128, in the first of the bytes it returns as many.
+/// Append `n` to `dst`, LEB128.
 #[inline]
-fn count_bytes(mut n: usize) -> ([u8; COUNT_ROOM], usize) {
-    let (mut count, mut k) = ([0u8; COUNT_ROOM], 0);
-    loop {
-        count[k] = (n & 0x7F) as u8 | if n > 0x7F { 0x80 } else { 0 };
-        k += 1;
+fn push_count(dst: &mut Vec<u8>, mut n: usize) {
+    while n > 0x7F {
+        dst.push(n as u8 | 0x80);
         n >>= 7;
-        if n == 0 {
-            return (count, k);
-        }
     }
+    dst.push(n as u8);
 }
 
 /// Append a coded value to `dst`: its code count, then `codes`.
 #[inline]
 pub fn push_codes(dst: &mut Vec<u8>, codes: &[u8]) {
-    let (count, k) = count_bytes(codes.len());
-    dst.extend_from_slice(&count[..k]);
+    push_count(dst, codes.len());
     dst.extend_from_slice(codes);
 }
 
@@ -225,14 +217,14 @@ pub fn push_codes(dst: &mut Vec<u8>, codes: &[u8]) {
 /// appends.
 #[inline]
 pub fn push_coded(dst: &mut Vec<u8>, write: impl FnOnce(&mut Vec<u8>)) {
-    // Room for the longest count, closed up once the codes are known.
     let at = dst.len();
-    dst.resize(at + COUNT_ROOM, 0);
     write(dst);
-    let (count, k) = count_bytes(dst.len() - at - COUNT_ROOM);
-    dst.copy_within(at + COUNT_ROOM.., at + k);
-    dst[at..at + k].copy_from_slice(&count[..k]);
-    dst.truncate(dst.len() - (COUNT_ROOM - k));
+    let n = dst.len() - at;
+    push_count(dst, n);
+    // The count is known only once the codes are written: appended after
+    // them, it is rotated to their front.
+    let value = &mut dst[at..];
+    value.rotate_right(value.len() - n);
 }
 
 /// One long value of a heap, not yet read.
