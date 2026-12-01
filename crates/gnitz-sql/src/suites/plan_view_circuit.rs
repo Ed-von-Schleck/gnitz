@@ -730,8 +730,9 @@ fn a_subquery_over_a_join_body_plans_as_its_derived_table_spelling() {
 }
 
 /// An INNER join of three or more relations starts from the one a constant
-/// filter narrows, joins no relation before something compares it to the
-/// prefix, and keeps the written order where nothing tells two orders apart.
+/// filter narrows, or from the dimensions others' keys reference, joins no
+/// relation before something compares it to the prefix, and keeps the written
+/// order where nothing tells two orders apart.
 #[test]
 fn an_inner_join_of_many_relations_is_ordered_by_its_filters_and_keys() {
     let (i, s, f) = (TypeCode::I64, TypeCode::String, TypeCode::F64);
@@ -779,9 +780,13 @@ fn an_inner_join_of_many_relations_is_ordered_by_its_filters_and_keys() {
     let joined = "SELECT l_order FROM item JOIN orders ON l_order = o_key JOIN customer ON o_cust = c_key \
                   JOIN nation ON c_nation = n_key JOIN region ON n_region = r_key WHERE r_name = 'EUROPE'";
     assert_eq!(first_segment(joined), vec![40, 41]);
-    // Nothing filters: the written order stands.
+    // Nothing filters: the dimensions join first, their prefix the smaller.
     let chain = "SELECT l_order FROM item, orders, customer WHERE l_order = o_key AND o_cust = c_key";
-    assert_eq!(first_segment(chain), vec![43, 44]);
+    assert_eq!(first_segment(chain), vec![42, 43]);
+    // Nothing filters, and no relation is a dimension of another: the written
+    // order stands.
+    let peers = "SELECT l_order FROM item, orders, customer WHERE l_qty = o_cust AND o_cust = c_nation";
+    assert_eq!(first_segment(peers), vec![43, 44]);
     // Written with a step no comparison keys, which the order chosen has none of.
     let crossed = "SELECT l_order FROM item, customer, orders WHERE l_order = o_key AND o_cust = c_key";
     assert_eq!(total(&view(&cat, crossed), CrossJoin), 0);

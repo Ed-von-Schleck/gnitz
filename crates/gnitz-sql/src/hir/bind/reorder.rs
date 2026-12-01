@@ -7,9 +7,10 @@
 //! The estimates are structural: a conjunct comparing a column to a constant
 //! narrows its relation by a fixed fraction, a comparison between two relations
 //! is a key some step can join them on, and a step whose equalities cover a
-//! side's unique key matches each row of the other side at most once. Every
-//! relation counts as the same size, so where nothing tells two orders apart the
-//! written one stands.
+//! side's unique key matches each row of the other side at most once. A relation
+//! whose unique key another relation's columns are equated to is taken for a
+//! dimension of it, a fixed fraction of its size; every other relation counts as
+//! the same size, so where nothing tells two orders apart the written one stands.
 
 use super::super::{ColId, ColIdGen, HirExpr, JoinType, RelExpr};
 use crate::error::GnitzSqlError;
@@ -89,6 +90,11 @@ const RANGE: f64 = 0.33;
 const NOT_EQ: f64 = 0.9;
 const OTHER: f64 = 0.5;
 
+/// The size a relation is taken to have per row of a relation whose columns are
+/// equated to its unique key: each row of the referencing relation names one of
+/// its rows, and a dimension is smaller than what references it.
+const DIMENSION: f64 = 0.1;
+
 /// What `p` says, `None` where it reads no estimate.
 fn fact(owner: &FxHashMap<ColId, usize>, p: &HirExpr) -> Option<Fact> {
     let is_const = |e: &HirExpr| !e.any_ref(|_| true);
@@ -154,23 +160,35 @@ fn choose<'a>(
     }
     let unique: Vec<Option<Vec<ColId>>> = leaves.iter().map(|l| l.unique_key()).collect();
     let covers = |leaf: usize, by: &[ColId]| unique[leaf].as_ref().is_some_and(|k| k.iter().all(|c| by.contains(c)));
-    // A prefix's size, in rows of one relation, once `next` joins it.
+    // Each leaf's size, in rows of a relation nothing takes for a dimension: a
+    // fraction of the smallest relation it is a dimension of. One round per
+    // leaf settles every chain of dimensions, and stops a cycle of them.
+    let mut rows = vec![1.0f64; n];
+    for _ in 0..n {
+        for i in 0..n {
+            for j in 0..n {
+                if covers(j, &eq[j][i]) && !covers(i, &eq[i][j]) {
+                    rows[j] = rows[j].min(rows[i] * DIMENSION);
+                }
+            }
+        }
+    }
+    let kept: Vec<f64> = (0..n).map(|i| rows[i] * keeps[i]).collect();
+    // A prefix's size, in rows, once `next` joins it.
     let grown = |set: &[bool], size: f64, next: usize| -> f64 {
         let prefix = || (0..n).filter(move |&i| set[i]);
         if !prefix().any(|i| linked[next][i]) {
-            return size * keeps[next] * CROSS;
+            return size * kept[next] * CROSS;
         }
-        // Each prefix row meets at most one row of `next`.
+        // The key values the step joins on: as many as a side whose unique key
+        // its equalities cover has rows, and no fewer than the smaller side's.
         let on_next: Vec<ColId> = prefix().flat_map(|i| eq[next][i].iter().copied()).collect();
-        if covers(next, &on_next) {
-            return size * keeps[next];
-        }
-        // Each row of `next` meets at most one row of a leaf in the prefix, whose
-        // rows the prefix narrows as a whole.
-        match prefix().any(|i| covers(i, &eq[i][next])) {
-            true => keeps[next] * size.min(1.0),
-            false => size.max(keeps[next]),
-        }
+        let distinct = prefix()
+            .filter(|&i| covers(i, &eq[i][next]))
+            .map(|i| rows[i])
+            .chain(covers(next, &on_next).then_some(rows[next]))
+            .fold(size.min(kept[next]), f64::max);
+        size * kept[next] / distinct
     };
     // The order from `start` — each step the lowest leaf left, or with `greedy`
     // the one giving the smallest next prefix — and the summed sizes of its
@@ -178,7 +196,7 @@ fn choose<'a>(
     let walk = |start: usize, greedy: bool| -> (f64, Vec<usize>) {
         let mut set = vec![false; n];
         set[start] = true;
-        let (mut order, mut size, mut total) = (vec![start], keeps[start], 0.0);
+        let (mut order, mut size, mut total) = (vec![start], kept[start], 0.0);
         while order.len() < n {
             let mut left = (0..n).filter(|&j| !set[j]).map(|j| (grown(&set, size, j), j));
             let (s, j) = match greedy {
