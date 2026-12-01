@@ -13,12 +13,11 @@ use std::collections::VecDeque;
 use std::io::{IoSlice, Write};
 use std::mem::MaybeUninit;
 use std::net::Shutdown;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
-use std::os::unix::io::RawFd;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::time::Instant;
 
-use gnitz_wire::{AuthStatus, ClientVerb, Deframer, HelloError};
+use gnitz_wire::{AuthStatus, ClientVerb, Deframer, FRAME_LEN_PREFIX_BYTES, HelloError};
 use smallvec::SmallVec;
 
 use crate::recording::{Direction, Tap};
@@ -37,13 +36,10 @@ pub struct ClientTransport {
     /// A read ended with bytes of it unfed, so the stream has lost its framing.
     torn: bool,
     queue: OutBuf,
-    /// What is queued behind `queue`, in send order, and goes into it once it
-    /// is written: a write past the frame ceiling is encoded a frame at a
-    /// time, so beside its rows it holds the frame being written, and what is
-    /// queued behind such a write waits its turn.
+    /// The writes queued behind `queue` whose frames are not all encoded, in
+    /// send order: a write's frames are encoded one at a time, each once
+    /// `queue` is written.
     owed: VecDeque<Owed>,
-    /// The bytes of every [`Owed::Framed`].
-    owed_bytes: usize,
     /// Where this connection records its frames, when its process records.
     tap: Option<Tap>,
     /// The payload bytes past which a write is cut into several frames
@@ -67,6 +63,15 @@ impl Inner {
             Inner::Tls(t) => t.sock.as_fd(),
         }
     }
+}
+
+/// A write whose frames from `next` on are not yet encoded, and the frames
+/// queued after it and ahead of the next owed write, each behind its length
+/// prefix.
+struct Owed {
+    write: SpanningWrite,
+    next: usize,
+    behind: Vec<u8>,
 }
 
 /// One non-blocking socket write: `EINTR` retried, a zero-byte write refused;
@@ -122,23 +127,6 @@ impl Interest {
     pub fn is_empty(self) -> bool {
         self == Interest::NONE
     }
-
-    /// The `poll(2)` event mask to wait for.
-    fn poll_events(self) -> libc::c_short {
-        (if self.read { libc::POLLIN } else { 0 }) | (if self.write { libc::POLLOUT } else { 0 })
-    }
-
-    /// What a `poll(2)` wakeup says is ready. `POLLHUP`, `POLLERR` and
-    /// `POLLNVAL` fold into `read`: they arrive whether requested or not, and
-    /// the read that follows surfaces the EOF, the reset or the `EBADF`; a
-    /// driver that ignored them would park forever on a dead peer, or spin on
-    /// a closed fd.
-    fn from_revents(revents: libc::c_short) -> Interest {
-        Interest {
-            read: revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0,
-            write: revents & libc::POLLOUT != 0,
-        }
-    }
 }
 
 /// One `poll(2)` on `fd` for `want` until `until`, and what is ready; `None`
@@ -170,7 +158,7 @@ pub(crate) fn poll_fd_or_cancel(
     let mut pfds = [
         libc::pollfd {
             fd: fd.as_raw_fd(),
-            events: want.poll_events(),
+            events: (if want.read { libc::POLLIN } else { 0 }) | (if want.write { libc::POLLOUT } else { 0 }),
             revents: 0,
         },
         libc::pollfd {
@@ -185,7 +173,14 @@ pub(crate) fn poll_fd_or_cancel(
         rc if rc < 0 => Err(std::io::Error::last_os_error()),
         0 => Err(timed_out()),
         _ if pfds[1].revents != 0 => Ok(None),
-        _ => Ok(Some(Interest::from_revents(pfds[0].revents))),
+        // `POLLHUP`, `POLLERR` and `POLLNVAL` fold into `read`: they arrive
+        // whether requested or not, and the read that follows surfaces the
+        // EOF, the reset or the `EBADF`; a driver that ignored them would park
+        // forever on a dead peer, or spin on a closed fd.
+        _ => Ok(Some(Interest {
+            read: pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0,
+            write: pfds[0].revents & libc::POLLOUT != 0,
+        })),
     }
 }
 
@@ -206,7 +201,6 @@ impl ClientTransport {
             torn: false,
             queue: OutBuf::default(),
             owed: VecDeque::new(),
-            owed_bytes: 0,
             tap: None,
             write_frame_bytes: gnitz_foundation::env::env_num_in(
                 "GNITZ_WRITE_FRAME_BYTES",
@@ -252,22 +246,21 @@ impl ClientTransport {
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 polled => polled?,
             };
-            let mut frames = Vec::new();
-            let read = self.read(|frame| {
-                frames.push(frame.into_owned());
-                Ok(())
-            });
-            let reply = match &frames[..] {
-                [] => {
-                    read?;
-                    continue;
+            let mut reply = None;
+            let read = self.read(|frame| match reply {
+                None => {
+                    reply = Some(frame.into_owned());
+                    Ok(())
                 }
-                [reply] => reply,
-                _ => return Err(ProtocolError::DecodeError("a frame behind the server's HELLO".into()).into()),
+                Some(_) => Err(ProtocolError::DecodeError("a frame behind the server's HELLO".into())),
+            });
+            let Some(reply) = reply else {
+                read?;
+                continue;
             };
             // Ahead of `read`'s own failure: a server refusing the version or
             // the token answers, then hangs up.
-            match gnitz_wire::read_server_hello(reply) {
+            match gnitz_wire::read_server_hello(&reply) {
                 Ok(AuthStatus::Accepted) => {}
                 Ok(AuthStatus::Refused) if token.is_empty() => {
                     return Err(ClientError::from(format!(
@@ -301,29 +294,21 @@ impl ClientTransport {
     /// its length. Nothing is written here; `flush` ships the queue. A
     /// recording connection records the frame as it goes into the queue.
     pub(crate) fn frame(&mut self, encode: impl FnOnce(&mut Vec<u8>)) -> Result<(), usize> {
-        if self.owed.is_empty() {
-            return self.queue.frame(self.tap.as_ref(), encode);
-        }
-        self.owe_frame(encode)
-    }
-
-    /// Queue the frame `encode`'s payload makes behind what is owed.
-    fn owe_frame(&mut self, encode: impl FnOnce(&mut Vec<u8>)) -> Result<(), usize> {
-        if !matches!(self.owed.back(), Some(Owed::Framed(_))) {
-            self.owed.push_back(Owed::Framed(Vec::new()));
-        }
-        let Some(Owed::Framed(framed)) = self.owed.back_mut() else {
-            unreachable!("a framed run was just made last")
+        let out = match self.owed.back_mut() {
+            Some(owed) => &mut owed.behind,
+            None => self.queue.tail(),
         };
-        let at = framed.len();
-        if let Err(len) = append_framed(framed, encode) {
-            // A refused frame leaves no run of its own.
-            if framed.is_empty() {
-                self.owed.pop_back();
+        let at = out.len();
+        if let Err(len) = append_framed(out, encode) {
+            // Refused into an empty buffer, it takes the allocation it grew.
+            if at == 0 {
+                release(out);
             }
             return Err(len);
         }
-        self.owed_bytes += framed.len() - at;
+        if let Some(tap) = &self.tap {
+            tap.note(Direction::Sent, &out[at + FRAME_LEN_PREFIX_BYTES..]);
+        }
         Ok(())
     }
 
@@ -339,44 +324,30 @@ impl ClientTransport {
     /// encoded once what is ahead of it is written — its first at once when
     /// nothing is owed ahead of it. A frame past
     /// [`gnitz_wire::MAX_FRAME_PAYLOAD`] is refused with its length, and
-    /// nothing is queued.
+    /// nothing is queued. A recording connection records every frame of it
+    /// here.
     pub(crate) fn write(&mut self, verb: ClientVerb, families: SmallVec<[PushFamily; 1]>) -> Result<(), usize> {
         let write = SpanningWrite::cut(verb, families, self.write_frame_bytes)?;
-        let mut next = 0;
-        if self.owed.is_empty() {
-            let first = self.queue.frame(self.tap.as_ref(), |out| write.encode(0, out));
-            first.expect("a frame cut within the ceiling");
-            next = 1;
-        }
+        let next = if self.owed.is_empty() {
+            self.frame(|out| write.encode(0, out))
+                .expect("a frame cut within the ceiling");
+            1
+        } else {
+            0
+        };
         if next < write.frames() {
-            self.owed.push_back(Owed::Write { write, next });
+            if let Some(tap) = &self.tap {
+                let mut payload = Vec::new();
+                for at in next..write.frames() {
+                    payload.clear();
+                    write.encode(at, &mut payload);
+                    tap.note(Direction::Sent, &payload);
+                }
+                gnitz_wire::frame_buf::recycle(payload);
+            }
+            self.owed.push_back(Owed { write, next, behind: Vec::new() });
         }
         Ok(())
-    }
-
-    /// Move what is owed next into the written queue; false when nothing is.
-    fn refill(&mut self) -> bool {
-        let Some(owed) = self.owed.front_mut() else {
-            return false;
-        };
-        let tap = self.tap.as_ref();
-        let done = match owed {
-            Owed::Write { write, next } => {
-                let frame = self.queue.frame(tap, |out| write.encode(*next, out));
-                frame.expect("a frame cut within the ceiling");
-                *next += 1;
-                *next == write.frames()
-            }
-            Owed::Framed(framed) => {
-                self.owed_bytes -= framed.len();
-                self.queue.extend_framed(tap, framed);
-                true
-            }
-        };
-        if done {
-            self.owed.pop_front();
-        }
-        true
     }
 
     /// Write what the fd accepts from the queue cursor. Never parks; what is
@@ -390,8 +361,23 @@ impl ClientTransport {
                     return Ok(());
                 }
             }
-            if self.queue.is_empty() && !self.refill() {
-                return Ok(());
+            if self.queue.pending().is_empty() {
+                let Some(owed) = self.owed.front_mut() else {
+                    return Ok(());
+                };
+                if owed.next < owed.write.frames() {
+                    let frame = append_framed(self.queue.tail(), |out| owed.write.encode(owed.next, out));
+                    frame.expect("a frame cut within the ceiling");
+                    owed.next += 1;
+                } else {
+                    // Its last frame is written: what was queued behind it
+                    // becomes the queue, uncopied.
+                    let done = self.owed.pop_front().expect("the front was just read");
+                    if !done.behind.is_empty() {
+                        self.queue.buf = done.behind;
+                    }
+                    continue;
+                }
             }
             let bytes = self.queue.pending();
             // The Unix arm writes `bytes` as one `writev` slice, so a syscall
@@ -412,14 +398,16 @@ impl ClientTransport {
     /// Frame bytes encoded and not yet written; an owed write counts only
     /// the frames it has encoded.
     pub(crate) fn queued_bytes(&self) -> usize {
-        self.queue.pending().len() + self.owed_bytes
+        self.queue.pending().len() + self.owed.iter().map(|o| o.behind.len()).sum::<usize>()
     }
 
     /// Frames queued, or ciphertext rustls still holds for the socket: the
     /// `WRITE` half of a driver's interest. On TLS the ciphertext can outlast
     /// the queue that emptied into it.
     pub fn wants_write(&self) -> bool {
-        !self.queue.is_empty() || !self.owed.is_empty() || matches!(&self.inner, Inner::Tls(t) if t.conn.wants_write())
+        !self.queue.pending().is_empty()
+            || !self.owed.is_empty()
+            || matches!(&self.inner, Inner::Tls(t) if t.conn.wants_write())
     }
 
     /// Shut the socket down so the peer sees EOF, and drop every queued frame.
@@ -431,7 +419,6 @@ impl ClientTransport {
         };
         self.queue = OutBuf::default();
         self.owed.clear();
-        self.owed_bytes = 0;
     }
 
     /// One read of the socket, handing `on_frame` every frame it completes.
@@ -486,22 +473,13 @@ impl ClientTransport {
     }
 }
 
-// ── Framing: the outbound queue ──────────────────────────────────────────────
-
-/// What the outbound queue is owed: a write's frames from frame `next` on, or
-/// frames already encoded, each behind its length prefix.
-enum Owed {
-    Write { write: SpanningWrite, next: usize },
-    Framed(Vec<u8>),
-}
-
 /// Append to `out` the frame whose payload `encode` appends to it: its length
 /// prefix, then the payload. A payload past [`gnitz_wire::MAX_FRAME_PAYLOAD`]
 /// is taken back out and refused with its length.
 #[inline(always)]
 fn append_framed(out: &mut Vec<u8>, encode: impl FnOnce(&mut Vec<u8>)) -> Result<(), usize> {
     let at = out.len();
-    let body = at + gnitz_wire::FRAME_LEN_PREFIX_BYTES;
+    let body = at + FRAME_LEN_PREFIX_BYTES;
     out.resize(body, 0);
     encode(out);
     let len = out.len() - body;
@@ -529,74 +507,41 @@ struct OutBuf {
 }
 
 impl OutBuf {
-    fn is_empty(&self) -> bool {
-        self.off == self.buf.len()
-    }
-
     /// The bytes queued and not yet written.
     fn pending(&self) -> &[u8] {
         &self.buf[self.off..]
     }
 
-    /// Append the frame `encode`'s payload makes, as [`ClientTransport::frame`]
-    /// queues it, recording it on `tap`.
-    fn frame(&mut self, tap: Option<&Tap>, encode: impl FnOnce(&mut Vec<u8>)) -> Result<(), usize> {
-        self.compact();
-        let at = self.buf.len();
-        if let Err(len) = append_framed(&mut self.buf, encode) {
-            if self.is_empty() {
-                self.settle();
-            }
-            return Err(len);
-        }
-        if let Some(tap) = tap {
-            tap.note(Direction::Sent, &self.buf[at + gnitz_wire::FRAME_LEN_PREFIX_BYTES..]);
-        }
-        Ok(())
-    }
-
-    /// Append `framed`, whole frames each behind its length prefix as
-    /// [`append_framed`] writes them, recording each on `tap`.
-    fn extend_framed(&mut self, tap: Option<&Tap>, framed: &[u8]) {
-        self.compact();
-        gnitz_wire::frame_buf::reserve(&mut self.buf, framed.len());
-        self.buf.extend_from_slice(framed);
-        let Some(tap) = tap else { return };
-        let mut rest = framed;
-        while let Some((prefix, tail)) = rest.split_first_chunk::<{ gnitz_wire::FRAME_LEN_PREFIX_BYTES }>() {
-            let (frame, after) = tail.split_at(u32::from_le_bytes(*prefix) as usize);
-            tap.note(Direction::Sent, frame);
-            rest = after;
-        }
-    }
-
-    /// Advance the cursor by `n` written bytes.
-    fn advance(&mut self, n: usize) {
-        // Total by construction: `n` is what the sink took of `pending`.
-        debug_assert!(n <= self.buf.len() - self.off);
-        self.off += n;
-        if self.is_empty() {
-            self.settle();
-        }
-    }
-
-    /// Drop the written bytes once they are at least as many as the unwritten
-    /// ones, so the unwritten bytes it moves are never more than were written.
-    fn compact(&mut self) {
+    /// The buffer to append frames to, its written bytes dropped first once
+    /// they are at least as many as the unwritten ones, so the unwritten bytes
+    /// it moves are never more than were written.
+    fn tail(&mut self) -> &mut Vec<u8> {
         if self.off > 0 && self.off >= self.buf.len() - self.off {
             self.buf.drain(..self.off);
             self.off = 0;
         }
+        &mut self.buf
     }
 
-    /// Empty the buffer, giving an allocation past `OUT_RETAIN_BYTES` back to
-    /// the frame-buffer pool.
-    fn settle(&mut self) {
-        self.buf.clear();
-        self.off = 0;
-        if self.buf.capacity() > OUT_RETAIN_BYTES {
-            gnitz_wire::frame_buf::recycle(std::mem::take(&mut self.buf));
+    /// Advance the cursor by `n` written bytes, emptying the buffer with
+    /// [`release`] once everything is written.
+    fn advance(&mut self, n: usize) {
+        // Total by construction: `n` is what the sink took of `pending`.
+        debug_assert!(n <= self.buf.len() - self.off);
+        self.off += n;
+        if self.off == self.buf.len() {
+            release(&mut self.buf);
+            self.off = 0;
         }
+    }
+}
+
+/// Empty an outbound buffer, giving an allocation past `OUT_RETAIN_BYTES`
+/// back to the frame-buffer pool.
+fn release(buf: &mut Vec<u8>) {
+    buf.clear();
+    if buf.capacity() > OUT_RETAIN_BYTES {
+        gnitz_wire::frame_buf::recycle(std::mem::take(buf));
     }
 }
 

@@ -101,7 +101,7 @@ impl Tap {
     }
 
     /// The tap of a connection to `target`, recording into `dir`.
-    fn open_in(dir: &Path, target: &str) -> Tap {
+    pub(crate) fn open_in(dir: &Path, target: &str) -> Tap {
         /// A recording's file, and the connections opened onto it.
         struct Recording {
             file: Arc<Mutex<File>>,

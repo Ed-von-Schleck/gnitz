@@ -77,10 +77,10 @@ fn an_oversize_frame_is_refused_and_leaves_the_queue_as_it_was() {
     t.enqueue(b"queued").unwrap();
     assert_eq!(t.frame(oversize), Err(len));
     assert_eq!(t.queue.pending(), framed(b"queued"));
-    t.queue.advance(t.queued_bytes());
+    t.flush().unwrap();
     // Refused into an empty queue, it takes its allocation with it.
     assert_eq!(t.frame(oversize), Err(len));
-    assert!(t.queue.is_empty());
+    assert!(!t.wants_write());
     assert_eq!(t.queue.buf.capacity(), 0);
 }
 
@@ -94,7 +94,7 @@ fn a_written_queue_past_its_retained_size_goes_to_the_pool() {
     t.queue.buf = Vec::with_capacity(cap);
     t.queue.buf.extend_from_slice(b"sent");
     let at = t.queue.buf.as_ptr();
-    t.queue.advance(4);
+    t.flush().unwrap();
     assert_eq!(t.queue.buf.capacity(), 0);
     let again = gnitz_wire::frame_buf::try_alloc(cap).unwrap();
     assert_eq!((again.as_ptr(), again.capacity()), (at, cap), "the buffer given back");
@@ -348,4 +348,43 @@ fn eof_mid_payload_is_an_error() {
         matches!(&end, Err(ProtocolError::IoError(e)) if e.kind() == ErrorKind::UnexpectedEof && e.to_string().contains("mid-frame")),
         "{end:?}"
     );
+}
+
+/// A recording connection records the frames it sends as it queues them, in
+/// the order they go on the wire — a write cut into several frames, and a
+/// frame queued behind it — including those a closed connection never wrote.
+#[test]
+fn a_recording_holds_the_queued_frames_in_wire_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut t, _peer) = transport_pair();
+    t.tap = Some(Tap::open_in(dir.path(), "target"));
+    t.set_write_frame_bytes(1024);
+    let rows: Vec<_> = (0..200).map(|pk| (pk, pk as i64, 1)).collect();
+    let family = PushFamily {
+        target: 4.into(),
+        batch: std::sync::Arc::new(crate::test_support::kv_rows(&rows)),
+        mode: gnitz_wire::WireConflictMode::Update,
+        basis: None,
+    };
+    let write = SpanningWrite::cut(ClientVerb::Push, smallvec::smallvec![family.clone()], 1024).unwrap();
+    assert!(write.frames() > 1, "the write goes as several frames");
+    let mut sent: Vec<Vec<u8>> = (0..write.frames())
+        .map(|at| {
+            let mut frame = Vec::new();
+            write.encode(at, &mut frame);
+            frame
+        })
+        .collect();
+    sent.push(b"behind".to_vec());
+    t.write(ClientVerb::Push, smallvec::smallvec![family]).unwrap();
+    t.enqueue(b"behind").unwrap();
+    t.close();
+    let file = std::fs::read_dir(dir.path()).unwrap().next().unwrap().unwrap().path();
+    let bytes = std::fs::read(file).unwrap();
+    let recorded: Vec<_> = crate::recording::read(&bytes)
+        .unwrap()
+        .iter()
+        .map(|r| r.frame.to_vec())
+        .collect();
+    assert_eq!(recorded, sent);
 }
