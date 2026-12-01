@@ -8,9 +8,8 @@
 use gnitz_wire::multi_frame::ReadBasis;
 use gnitz_wire::{
     CTRL_HEADER_SIZE, ClientVerb, ControlHeader, MAX_FRAME_PAYLOAD, Target, WireConflictMode, append_frame,
-    encode_frame_head,
 };
-use gnitz_zset::repr::WireCut;
+use gnitz_zset::repr::{WireCut, append_rows_frame};
 use smallvec::SmallVec;
 use std::sync::Arc;
 
@@ -148,29 +147,16 @@ impl SpanningWrite {
         for chunk in &self.chunks[first..end] {
             let f = &self.families[chunk.family];
             let (blob, view) = (f.batch.schema().shape_record(), f.batch.view());
-            let mut hdr = ControlHeader::item(self.verb, f.target, 0, f.mode);
+            let mut hdr = ControlHeader::naming(self.verb, f.target, 0);
+            hdr.flags.conflict_mode = f.mode;
             match txn {
                 true => ReadBasis::stamp(f.basis, &mut hdr),
                 false => hdr.flags.continuation = more,
             }
-            let Some(rows) = chunk.rows.map(|cut| view.wire_cut(cut)) else {
-                append_frame(out, &hdr, blob, txn.then(|| view.regions()).as_deref());
-                continue;
-            };
-            let item = out.len();
-            let len = CTRL_HEADER_SIZE + blob.len() + rows.byte_size();
-            // SAFETY: the frame's `size` bytes are reserved above, and the
-            // item's are written whole below: the control header and blob by
-            // `encode_frame_head`, the block by `WireRows::encode`, which
-            // fills every byte of its `byte_size` (gnitz-zset's
-            // `DirectWriter`).
-            #[allow(clippy::uninit_vec)]
-            unsafe {
-                out.set_len(item + len);
+            match chunk.rows {
+                Some(cut) => append_rows_frame(out, &hdr, blob, Some(view.wire_cut(cut))),
+                None => append_frame(out, &hdr, blob, txn.then(|| view.regions()).as_deref()),
             }
-            let block = item + encode_frame_head(&mut out[item..], &hdr, blob, true);
-            let written = rows.encode(&mut out[block..]);
-            debug_assert_eq!(block + written, out.len(), "a chunk encodes to its size");
         }
         debug_assert_eq!(out.len() - start, size, "a frame encodes to its size");
     }

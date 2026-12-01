@@ -1,5 +1,5 @@
-//! Replication: the `REPL_POLL` request and the header of each frame of its
-//! reply train.
+//! Replication: the `REPL_OPEN` answer, the `REPL_POLL` request and the
+//! header of each frame of its reply train.
 //!
 //! A replication position is the primary's own: it orders the zones its log
 //! committed, across checkpoints and restarts, and means nothing to another
@@ -8,6 +8,38 @@
 
 use crate::codec::{Writer, decode_all};
 use crate::control::{ControlHeader, WireFlags};
+
+/// What `REPL_OPEN` pinned: a snapshot of every base table and system family,
+/// at replication position `position` of history `history`, durable on the
+/// primary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplCut {
+    pub history: u64,
+    pub snapshot: u64,
+    pub position: u64,
+}
+
+impl ReplCut {
+    /// The answer's header: the history in `target_id`, the snapshot in
+    /// `arg0`, the position in `arg1`.
+    pub fn header(&self) -> ControlHeader {
+        ControlHeader {
+            target_id: self.history,
+            arg0: self.snapshot,
+            arg1: self.position,
+            ..Default::default()
+        }
+    }
+
+    /// The cut a [`Self::header`] carries.
+    pub fn read(hdr: &ControlHeader) -> ReplCut {
+        ReplCut {
+            history: hdr.target_id,
+            snapshot: hdr.arg0,
+            position: hdr.arg1,
+        }
+    }
+}
 
 /// What a follower asks a primary for: the zones committed after `after` in
 /// `history`, up to about `budget` bytes of rows — always at least one whole

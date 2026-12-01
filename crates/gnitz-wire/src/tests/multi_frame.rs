@@ -1,10 +1,11 @@
 use super::*;
-use crate::{WireFlags, peek_control_block};
+use crate::control::Section;
+use crate::{CTRL_HEADER_SIZE, WireFlags, peek_control_block};
 use crate::{WireLane, WireStatus};
 
 /// [`decode_items`] of a whole item list.
 fn items(body: &[u8], verb: ClientVerb) -> Result<Vec<DecodedControl>, String> {
-    decode_items(body, 0..body.len(), verb)
+    decode_items(body, 0..body.len(), verb)?.collect()
 }
 
 /// The frame `encode` appends to an empty buffer.
@@ -51,18 +52,8 @@ fn block() -> Vec<u8> {
     buf
 }
 
-fn ddl_item<'a>(tid: u64) -> FrameItem<'a> {
-    FrameItem {
-        target: tid.into(),
-        conflict_mode: WireConflictMode::default(),
-        basis: 0,
-        blob: &[],
-        data: regions(),
-    }
-}
-
-fn family(tid: u64, conflict_mode: WireConflictMode, basis: u64, schema: &[u8]) -> FrameItem<'_> {
-    FrameItem {
+fn family(tid: u64, conflict_mode: WireConflictMode, basis: Option<ReadBasis>, schema: &[u8]) -> PushTxnItem<'_> {
+    PushTxnItem {
         target: Target { tid, token: !tid },
         conflict_mode,
         basis,
@@ -101,37 +92,50 @@ fn peeked<'a, T>(frame: &'a [u8], decode: impl Fn(&'a [u8]) -> Result<T, String>
 #[test]
 fn txn_frames_roundtrip_every_item_in_order() {
     let (s0, s1, d) = (b"schema 0".to_vec(), b"schema one".to_vec(), block());
-    let w = 0x0102_0304_0506_0708;
-    for (verb, items) in [
-        (ClientVerb::DdlTxn, vec![ddl_item(WIDE_TID), ddl_item(2)]),
+    let basis = ReadBasis {
+        lsn: 0x0102_0304_0506_0708,
+        whole_table: true,
+    };
+    let families = [
+        family(16, WireConflictMode::Error, None, &s0),
+        family(WIDE_TID, WireConflictMode::Update, Some(basis), &s1),
+    ];
+    let push_hdr = |it: &PushTxnItem<'_>, arg0, whole_read| ControlHeader {
+        flags: WireFlags {
+            verb: Some(ClientVerb::PushTxn),
+            conflict_mode: it.conflict_mode,
+            whole_read,
+            ..Default::default()
+        },
+        ..ControlHeader::naming(ClientVerb::PushTxn, it.target, arg0)
+    };
+    let ddl = [SysFamily::Table, SysFamily::Column];
+    for (frame, want) in [
         (
-            ClientVerb::PushTxn,
+            encoded(|out| encode_ddl_txn(out, ddl.map(|f| (f, regions())))),
+            ddl.map(|f| (ControlHeader::naming(ClientVerb::DdlTxn, f.into(), 0), &[][..]))
+                .to_vec(),
+        ),
+        (
+            encoded(|out| encode_push_txn(out, &families)),
             vec![
-                family(16, WireConflictMode::Error, BLIND, &s0),
-                family(WIDE_TID, WireConflictMode::Update, w, &s1),
+                (push_hdr(&families[0], BLIND, false), &s0[..]),
+                (push_hdr(&families[1], basis.lsn, true), &s1[..]),
             ],
         ),
     ] {
-        let frame = encoded(|out| encode_items(out, verb, &items));
         let ctrl = peek_control_block(&frame).unwrap();
-        let got = decode_items(&frame, ctrl.body.clone(), verb).unwrap();
-        assert_eq!(got.len(), items.len());
+        let verb = ctrl.client_verb().unwrap();
+        let got: Vec<_> = decode_items(&frame, ctrl.body.clone(), verb)
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(got.len(), want.len());
         let mut at = ctrl.body.start;
-        for (c, it) in got.iter().zip(&items) {
-            let flags = WireFlags {
-                verb: Some(verb),
-                conflict_mode: it.conflict_mode,
-                ..Default::default()
-            };
-            assert_eq!(
-                c.hdr,
-                ControlHeader {
-                    flags,
-                    ..ControlHeader::naming(verb, it.target, it.basis)
-                }
-            );
+        for (c, (hdr, blob)) in got.iter().zip(&want) {
+            assert_eq!(c.hdr, *hdr);
             assert_eq!(c.blob.start, at + CTRL_HEADER_SIZE, "each item follows the one before");
-            assert_eq!(&frame[c.blob.clone()], it.blob);
+            assert_eq!(&frame[c.blob.clone()], *blob);
             assert_eq!(&frame[c.data.clone().unwrap()], &d[..]);
             assert!(c.body.is_empty());
             at = c.body.end;
@@ -232,7 +236,7 @@ fn a_delta_poll_refuses_view_id_zero() {
 fn a_delta_poll_refuses_a_blob_shorter_than_a_cursor() {
     let hdr = ControlHeader::naming(ClientVerb::DeltaPoll, Target { tid: 7, token: 3 }, 9);
     let err = delta_items(&one_item(hdr, b"", false)).expect_err("no blob");
-    assert!(err.contains("lacks the blob"), "{err:?}");
+    assert!(err.contains("blob or data block"), "{err:?}");
     for len in [1, 15] {
         let err = delta_items(&one_item(hdr, &[0u8; 15][..len], false)).expect_err("a short blob");
         assert!(err.contains("carries no cursor"), "{len}: {err:?}");
@@ -267,22 +271,18 @@ fn one_item(hdr: ControlHeader, blob: &[u8], data: bool) -> Vec<u8> {
 /// not read.
 #[test]
 fn decode_items_enforces_each_verbs_item_rules() {
-    let multi: Vec<ClientVerb> = ClientVerb::ALL
-        .iter()
-        .copied()
-        .filter(|&v| VerbShape::of(v).items.is_some())
+    let multi: Vec<_> = (ClientVerb::ALL.iter())
+        .filter_map(|&v| v.shape().1.map(|cap| (v, v.shape().0, cap)))
         .collect();
     assert_eq!(multi.len(), 4);
-    for verb in multi {
-        let VerbShape { sections, items: shape, .. } = VerbShape::of(verb);
-        let cap = shape.unwrap().cap;
+    for (verb, [blob_rule, data_rule], cap) in multi {
         let hdr = ControlHeader::naming(verb, 7.into(), 0);
         let refused = |body: &[u8], want: &str| {
             let err = items(body, verb).expect_err(want);
             assert!(err.contains(want), "{verb:?}: {err:?} does not name {want:?}");
         };
-        let blob: &[u8] = if sections.blob == Section::Must { b"blob" } else { b"" };
-        let data = sections.data == Section::Must;
+        let blob: &[u8] = if blob_rule == Section::Must { b"blob" } else { b"" };
+        let data = data_rule == Section::Must;
         let one = one_item(hdr, blob, data);
 
         let n = cap.min(3);
@@ -301,7 +301,7 @@ fn decode_items_enforces_each_verbs_item_rules() {
             let got = items(&one_item(hdr, b, d), verb);
             assert_eq!(
                 got.is_ok(),
-                sections.blob.admits(!b.is_empty()) && sections.data.admits(d),
+                blob_rule.admits(!b.is_empty()) && data_rule.admits(d),
                 "{verb:?} blob {b:?} data {d}: {got:?}"
             );
             if let Err(err) = got {
@@ -309,17 +309,17 @@ fn decode_items_enforces_each_verbs_item_rules() {
             }
         }
         let other = ControlHeader::naming(ClientVerb::Push, 7.into(), 0);
-        refused(&one_item(other, blob, data), "names verb");
+        refused(&one_item(other, blob, data), "another verb");
         refused(
             &one_item(ControlHeader { status: WireStatus::Error, ..hdr }, b"boom", data),
-            "status",
+            "header word",
         );
         for flags in [
             WireFlags { continuation: true, ..hdr.flags },
             WireFlags { scan_last: true, ..hdr.flags },
             WireFlags { lane: WireLane::PushedTrain, ..hdr.flags },
         ] {
-            refused(&one_item(ControlHeader { flags, ..hdr }, blob, data), "flag");
+            refused(&one_item(ControlHeader { flags, ..hdr }, blob, data), "header word");
         }
         let error_mode = ControlHeader {
             flags: WireFlags {
@@ -328,20 +328,20 @@ fn decode_items_enforces_each_verbs_item_rules() {
             },
             ..hdr
         };
-        if sections.conflict_mode {
+        if verb == ClientVerb::PushTxn {
             assert!(items(&one_item(error_mode, blob, data), verb).is_ok());
         } else {
-            refused(&one_item(error_mode, blob, data), "conflict mode");
+            refused(&one_item(error_mode, blob, data), "header word");
         }
         let whole = ControlHeader {
             flags: WireFlags { whole_read: true, ..hdr.flags },
             ..hdr
         };
-        if sections.whole_read {
+        if verb == ClientVerb::PushTxn {
             let got = items(&one_item(whole, blob, data), verb).unwrap();
             assert!(got[0].hdr.flags.whole_read, "{verb:?}");
         } else {
-            refused(&one_item(whole, blob, data), "whole-relation read");
+            refused(&one_item(whole, blob, data), "header word");
         }
     }
     let err = items(&one_item(ControlHeader::default(), b"", false), ClientVerb::Push).unwrap_err();

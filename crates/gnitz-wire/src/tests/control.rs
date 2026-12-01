@@ -22,12 +22,10 @@ fn probe_header() -> ControlHeader {
 /// A one-row canonical region list.
 const ROW: [&[u8]; 4] = [b"a data region", &[1, 0, 0, 0, 0, 0, 0, 0], &[0; 8], &[]];
 
-/// A whole frame, sized exactly by `frame_size`.
+/// A whole frame.
 fn frame(hdr: &ControlHeader, blob: &[u8], data: bool) -> Vec<u8> {
-    let data = data.then_some(&ROW[..]);
     let mut out = Vec::new();
-    append_frame(&mut out, hdr, blob, data);
-    assert_eq!(out.len(), frame_size(blob, data));
+    append_frame(&mut out, hdr, blob, data.then_some(&ROW[..]));
     out
 }
 
@@ -67,7 +65,7 @@ fn peek_locates_the_data_block_the_head_announced() {
     for (data, want_data) in [(false, None), (true, Some(head..head + db))] {
         let buf = frame(&hdr, b"abc", data);
         let dec = peek_control_block(&buf).expect("decode");
-        assert_eq!(dec.hdr, hdr, "the data bit is not a flags field");
+        assert_eq!(dec.hdr, hdr);
         assert_eq!(dec.data, want_data);
         assert_eq!(dec.body, buf.len()..buf.len(), "the body starts past the last section");
     }
@@ -101,7 +99,7 @@ fn client_verb_refuses_sections_the_verb_does_not_carry() {
         got.is_ok()
     };
     for &verb in ClientVerb::ALL {
-        let VerbShape { sections, items, .. } = VerbShape::of(verb);
+        let ([blob_rule, data_rule], items) = verb.shape();
         if items.is_some() {
             assert!(accepts(verb, 0, b"", false, b"items"), "{verb:?} items");
             assert!(!accepts(verb, 0, b"blob", false, b"items"), "{verb:?} with a blob");
@@ -112,11 +110,11 @@ fn client_verb_refuses_sections_the_verb_does_not_carry() {
         for (blob, data) in [(&b""[..], false), (b"blob", false), (b"", true), (b"blob", true)] {
             assert_eq!(
                 accepts(verb, 7, blob, data, b""),
-                sections.blob.admits(!blob.is_empty()) && sections.data.admits(data),
+                blob_rule.admits(!blob.is_empty()) && data_rule.admits(data),
                 "{verb:?} blob {blob:?} data {data}"
             );
         }
-        let blob: &[u8] = if sections.blob == Section::Must { b"blob" } else { b"" };
+        let blob: &[u8] = if blob_rule == Section::Must { b"blob" } else { b"" };
         assert!(!accepts(verb, 0, blob, false, b"items"), "{verb:?} tail");
     }
     // A request naming no verb is a reply's header.
@@ -132,11 +130,11 @@ fn client_verb_refuses_sections_the_verb_does_not_carry() {
 #[test]
 fn client_verb_refuses_a_header_word_the_verb_does_not_carry() {
     let verdict = |hdr: ControlHeader| {
-        let shape = VerbShape::of(hdr.flags.verb.unwrap());
-        let tail: &[u8] = if shape.items.is_some() { b"items" } else { b"" };
+        let ([blob_rule, _], items) = hdr.flags.verb.unwrap().shape();
+        let tail: &[u8] = if items.is_some() { b"items" } else { b"" };
         // A multi-item prologue carries no blob, whatever its items carry.
-        let blob: &[u8] = match (hdr.status, shape.sections.blob) {
-            (WireStatus::Ok, Section::Must) if shape.items.is_none() => b"blob",
+        let blob: &[u8] = match (hdr.status, blob_rule) {
+            (WireStatus::Ok, Section::Must) if items.is_none() => b"blob",
             (WireStatus::Ok, _) => b"",
             _ => b"why",
         };
@@ -145,7 +143,7 @@ fn client_verb_refuses_a_header_word_the_verb_does_not_carry() {
         peek_control_block(&buf).unwrap().client_verb()
     };
     for &verb in ClientVerb::ALL {
-        let multi = VerbShape::of(verb).items.is_some();
+        let multi = verb.shape().1.is_some();
         let hdr = ControlHeader {
             flags: WireFlags { verb: Some(verb), ..Default::default() },
             ..Default::default()
@@ -163,17 +161,17 @@ fn client_verb_refuses_a_header_word_the_verb_does_not_carry() {
         ];
         for flags in flagged {
             let err = verdict(ControlHeader { flags, ..hdr }).unwrap_err();
-            assert!(err.contains("flag"), "{verb:?} {flags:?}: {err}");
+            assert!(err.contains("header word"), "{verb:?} {flags:?}: {err}");
         }
         let err = verdict(ControlHeader { status: WireStatus::Error, ..hdr }).unwrap_err();
-        assert!(err.contains("status"), "{verb:?}: {err}");
+        assert!(err.contains("header word"), "{verb:?}: {err}");
         let flags = WireFlags {
             conflict_mode: WireConflictMode::Error,
             ..hdr.flags
         };
         assert_eq!(
             verdict(ControlHeader { flags, ..hdr }).is_ok(),
-            !multi && VerbShape::of(verb).sections.conflict_mode,
+            verb == ClientVerb::Push,
             "{verb:?} conflict mode"
         );
         let flags = WireFlags { whole_read: true, ..hdr.flags };
@@ -211,14 +209,15 @@ fn peek_rejects_an_unreadable_header_word() {
     }
 }
 
-/// Every combination of field values survives `unpack(pack())`, so a field
-/// bleeding into a neighbour's bits shows up as a wrong neighbour.
+/// Every combination of flags field values reads back as written, so a field
+/// bleeding into a neighbour's bits — or into the data block bit — shows up as
+/// a wrong neighbour.
 #[test]
 fn wire_flags_roundtrip_every_combination() {
     for verb in ClientVerb::ALL.iter().copied().map(Some).chain([None]) {
         for &conflict_mode in WireConflictMode::ALL {
             for (bits, &lane) in (0..8u8).flat_map(|bits| WireLane::ALL.iter().map(move |l| (bits, l))) {
-                let f = WireFlags {
+                let flags = WireFlags {
                     verb,
                     conflict_mode,
                     continuation: bits & 1 != 0,
@@ -226,36 +225,39 @@ fn wire_flags_roundtrip_every_combination() {
                     lane,
                     whole_read: bits & 4 != 0,
                 };
-                assert_eq!(WireFlags::unpack(f.pack()), Ok(f), "{f:?}");
+                let hdr = ControlHeader { flags, ..Default::default() };
+                for data in [false, true] {
+                    let dec = peek_control_block(&frame(&hdr, b"", data)).unwrap();
+                    assert_eq!((dec.hdr.flags, dec.data.is_some()), (flags, data), "{flags:?}");
+                }
             }
         }
     }
 }
 
-/// A word naming a verb or mode this build does not define, or setting a bit
-/// outside the layout, is refused rather than coerced — coercing would turn a
-/// mode the server does not implement into a silent upsert on a client's push.
+/// A flags word naming a verb or mode this build does not define, or setting a
+/// bit outside the layout, is refused rather than coerced — coercing would turn
+/// a mode the server does not implement into a silent upsert on a client's push.
 #[test]
 fn wire_flags_reject_unknown() {
     // Every word but the unknown verb's names a defined verb, so the field
     // under test is the one refused.
-    let verb = WireFlags {
-        verb: Some(ClientVerb::Push),
-        ..Default::default()
-    }
-    .pack();
+    let push = ControlHeader::naming(ClientVerb::Push, 0.into(), 0);
+    let verb = u64::from_le_bytes(frame(&push, b"", false)[..8].try_into().unwrap());
+    let peek = |word: u64| {
+        let mut buf = frame(&push, b"", false);
+        buf[..8].copy_from_slice(&word.to_le_bytes());
+        peek_control_block(&buf).map(|c| c.hdr.flags)
+    };
     for bit in 22..64 {
         assert_eq!(
-            WireFlags::unpack(verb | 1 << bit),
-            Err("flags: reserved bits set"),
+            peek(verb | 1 << bit),
+            Err("flags: reserved bits set".into()),
             "bit {bit}"
         );
     }
-    // The data block bit is the frame codec's, so the flags word neither
-    // refuses nor carries it.
-    assert_eq!(WireFlags::unpack(FLAG_HAS_DATA), Ok(WireFlags::default()));
     // A verb of 0 is none: a reply's.
-    assert_eq!(WireFlags::unpack(0).map(|f| f.verb), Ok(None));
+    assert_eq!(peek(0).map(|f| f.verb), Ok(None));
     // The two-bit lane leaves one value unused.
     let lane = u64::from(crate::outside(WireLane::from_wire));
     assert!(lane < 4, "a two-bit field holds no unknown value");
@@ -265,12 +267,12 @@ fn wire_flags_reject_unknown() {
             "unknown request verb",
         ),
         (
-            verb | u64::from(crate::outside(WireConflictMode::from_wire)) << 8,
+            verb | u64::from(crate::outside(WireConflictMode::from_wire)) << CONFLICT_MODE_SHIFT,
             "unknown conflict mode",
         ),
         (verb | lane << LANE_SHIFT, "unknown lane"),
     ] {
-        assert_eq!(WireFlags::unpack(w), Err(format!("flags: {want}").as_str()), "{w:#x}");
+        assert_eq!(peek(w), Err(format!("flags: {want}")), "{w:#x}");
     }
 }
 
@@ -339,6 +341,36 @@ fn a_malformed_server_lane_is_refused() {
         lane(ControlHeader { arg0: 0, ..opener }, &[], false),
         Err("a pushed train names no subscription")
     );
+    for hdr in [
+        ControlHeader { arg1: 1, ..opener },
+        ControlHeader {
+            flags: WireFlags { scan_last: true, ..opener.flags },
+            ..opener
+        },
+    ] {
+        assert_eq!(lane(hdr, &[], false), bare);
+    }
+    // No server frame, of any lane, sets a request's flag.
+    for hdr in [
+        ControlHeader::ack(7, 1),
+        opener,
+        ControlHeader::sync_answer(WireStatus::Ok),
+    ] {
+        for flags in [
+            WireFlags {
+                verb: Some(ClientVerb::Push),
+                ..hdr.flags
+            },
+            WireFlags {
+                conflict_mode: WireConflictMode::Error,
+                ..hdr.flags
+            },
+            WireFlags { whole_read: true, ..hdr.flags },
+        ] {
+            let got = lane(ControlHeader { flags, ..hdr }, &[], false);
+            assert_eq!(got, Err("a server frame sets a request's flag"), "{flags:?}");
+        }
+    }
     let mut trailing = frame(&opener, &[], false);
     trailing.push(0);
     assert_eq!(peek_control_block(&trailing).unwrap().server_lane(), bare);
@@ -358,4 +390,10 @@ fn a_malformed_server_lane_is_refused() {
         ),
         not_one
     );
+    for hdr in [ControlHeader { arg0: 1, ..answer }, ControlHeader { arg1: 1, ..answer }] {
+        assert_eq!(lane(hdr, &[], false), not_one);
+    }
+    let mut trailing = frame(&answer, &[], false);
+    trailing.push(0);
+    assert_eq!(peek_control_block(&trailing).unwrap().server_lane(), not_one);
 }

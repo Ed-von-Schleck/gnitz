@@ -220,10 +220,10 @@ fn wire_layout_samples() -> Vec<u8> {
         group: 7,
         zone_end: true,
     };
-    let hdr = piece.header();
-    for w in [hdr.flags.pack(), hdr.target_id, hdr.arg0, hdr.arg1] {
-        out.extend(w.to_le_bytes());
-    }
+    // The header's four words.
+    let mut frame = Vec::new();
+    crate::append_frame(&mut frame, &piece.header(), &[], None);
+    out.extend(&frame[..32]);
 
     out.extend(&client_hello(b"token")[HELLO.len()..]);
     for &status in AuthStatus::ALL {

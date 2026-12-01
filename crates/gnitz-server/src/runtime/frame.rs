@@ -2,7 +2,7 @@
 //! client reply.
 
 use gnitz_wire::{ControlHeader, WireFault};
-use gnitz_zset::repr::{Batch, MemBatch, WireRows};
+use gnitz_zset::repr::{Batch, MemBatch, WireRows, append_rows_frame, encode_rows_frame, rows_frame_size};
 
 // ---------------------------------------------------------------------------
 // WireMsg
@@ -81,7 +81,7 @@ impl<'a> WireMsg<'a> {
         ends: bool,
     ) -> Result<(Self, usize), WireFault> {
         // A frame is its control header, its blob and its rows.
-        let data = rows.wire_rows_within(from, budget.saturating_sub(gnitz_wire::CTRL_HEADER_SIZE + blob.len()));
+        let data = rows.wire_rows_within(from, budget.saturating_sub(rows_frame_size(blob, None)));
         let next = from + data.map_or(0, |r| r.rows());
         let msg = WireMsg {
             hdr: hdr(ends && next == rows.len()),
@@ -94,7 +94,7 @@ impl<'a> WireMsg<'a> {
 
     /// Total encoded size, without allocating.
     pub fn size(&self) -> usize {
-        gnitz_wire::CTRL_HEADER_SIZE + self.blob.len() + self.data.map_or(0, |d| d.byte_size())
+        rows_frame_size(self.blob, self.data)
     }
 
     /// Refuse a frame past [`gnitz_wire::MAX_FRAME_PAYLOAD`], with the fault the
@@ -113,34 +113,17 @@ impl<'a> WireMsg<'a> {
 
     /// Encode into `out`, which must be exactly [`size`](WireMsg::size) bytes.
     pub fn encode(&self, out: &mut [u8]) {
-        let mut pos = gnitz_wire::encode_frame_head(out, &self.hdr, self.blob, self.data.is_some());
-
-        if let Some(d) = self.data {
-            pos += d.encode(&mut out[pos..]);
-        }
-
-        assert_eq!(pos, out.len(), "WireMsg::size and encode disagree");
+        let written = encode_rows_frame(out, &self.hdr, self.blob, self.data);
+        assert_eq!(written, out.len(), "WireMsg::size and encode disagree");
     }
 
     /// Append `self`'s framed bytes — its length prefix, then its payload — to
     /// `out`, so a corked reply never passes through a buffer of its own.
     pub(crate) fn encode_framed(&self, out: &mut Vec<u8>) {
-        const PFX: usize = gnitz_wire::FRAME_LEN_PREFIX_BYTES;
         let sz = self.size();
-        let base = out.len();
-        let total = base + PFX + sz;
-        out.reserve(PFX + sz);
-        // SAFETY: `encode` writes every payload byte. The control header's fields
-        // tile it, the blob follows it, and a data block is its header, then its
-        // regions and heap end to end, each row of which its writer fills whole
-        // (gnitz-zset's `DirectWriter`). The length prefix is written immediately
-        // below.
-        #[allow(clippy::uninit_vec)]
-        unsafe {
-            out.set_len(total);
-        }
-        out[base..base + PFX].copy_from_slice(&gnitz_wire::frame_len_prefix(sz));
-        self.encode(&mut out[base + PFX..total]);
+        out.reserve(gnitz_wire::FRAME_LEN_PREFIX_BYTES + sz);
+        out.extend_from_slice(&gnitz_wire::frame_len_prefix(sz));
+        append_rows_frame(out, &self.hdr, self.blob, self.data);
     }
 }
 

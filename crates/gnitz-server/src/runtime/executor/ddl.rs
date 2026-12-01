@@ -37,6 +37,7 @@ pub(super) fn decode_bundle(frame: &[u8], body: Range<usize>) -> Result<DdlBundl
     let items = gnitz_wire::multi_frame::decode_items(frame, body, ClientVerb::DdlTxn).map_err(decode_fault)?;
     let mut families = DdlBundle::default();
     for ctrl in items {
+        let ctrl = ctrl.map_err(decode_fault)?;
         let tid = ctrl.hdr.target_id;
         let family = SysFamily::from_id(tid).ok_or_else(|| format!("DDL_TXN: {tid} is not a system family"))?;
         let block = &frame[ctrl.data.expect("a DDL_TXN item carries a data block")];

@@ -18,7 +18,7 @@ use crate::runtime::reactor::{Budget, Charge, RecvBuf};
 use crate::runtime::sync::{AsyncRwLock, ReadGuard, WriteGuard};
 use gnitz_store::relation::RelationKind;
 use gnitz_wire::multi_frame::ReadBasis;
-use gnitz_wire::{ClientVerb, DecodedControl, WireConflictMode, WireFault, WireStatus};
+use gnitz_wire::{ClientVerb, ControlHeader, DecodedControl, WireConflictMode, WireFault, WireFlags, WireStatus};
 use gnitz_zset::repr::{CertifiedBlock, MemBatch};
 
 /// One table's write-serialization state, from the first write that locks it
@@ -184,6 +184,9 @@ pub(super) type WriteFrames = SmallVec<[(RecvBuf, DecodedControl); 1]>;
 /// not yet arrived. They arrive back to back: the connection takes no other
 /// request until the last.
 pub(super) struct OpenWrite {
+    /// The head frame's header but for `continuation`, which every frame of
+    /// the write carries.
+    head: ControlHeader,
     /// Each frame so far with its charge to the budget every connection's
     /// open writes share; or why the write is refused, its frames dropped from
     /// then on as they arrive, and its last answered with this.
@@ -191,33 +194,57 @@ pub(super) struct OpenWrite {
 }
 
 impl OpenWrite {
-    pub(super) fn new() -> Self {
-        OpenWrite { held: Ok(Vec::new()) }
+    /// Open the write `ctrl`, a client frame setting `continuation`, heads,
+    /// its frame charged to `spans`.
+    pub(super) fn new(buf: RecvBuf, ctrl: DecodedControl, spans: &Rc<Budget>) -> Self {
+        let mut head = ctrl.hdr;
+        head.flags.continuation = false;
+        let mut write = OpenWrite { head, held: Ok(Vec::new()) };
+        write.hold(buf, ctrl, spans);
+        write
     }
 
-    /// Hold the next frame of the write, charged to `spans`; or refuse the
-    /// write: a frame of its verb that does not decode, or one `spans` has no
-    /// room for. Whether more frames of the write follow.
-    pub(super) fn take(&mut self, buf: RecvBuf, ctrl: DecodedControl, spans: &Rc<Budget>) -> bool {
+    /// Take the next frame of the write, charged to `spans`, refusing the
+    /// write for a frame that is not a client frame of the head's header but
+    /// for `continuation`, or one `spans` has no room for. Whether more frames
+    /// of the write follow; `None` for a frame that does not decode or names
+    /// another verb, which breaks the write off.
+    pub(super) fn take(&mut self, buf: RecvBuf, spans: &Rc<Budget>) -> Option<bool> {
+        let ctrl = gnitz_wire::peek_control_block(buf.as_slice()).ok();
+        let ctrl = ctrl.filter(|c| c.hdr.flags.verb == self.head.flags.verb)?;
         let more = ctrl.hdr.flags.continuation;
-        let Ok(held) = &mut self.held else { return more };
-        let why = match ctrl.client_verb() {
-            Err(e) => decode_fault(e),
-            Ok(_) => match spans.charge(buf.as_slice().len()) {
-                Some(charge) => {
-                    held.push((buf, ctrl, charge));
-                    return more;
-                }
-                None => format!(
+        let hdr = ControlHeader {
+            flags: WireFlags { continuation: false, ..ctrl.hdr.flags },
+            ..ctrl.hdr
+        };
+        match ctrl.client_verb() {
+            _ if self.held.is_err() => {}
+            Err(e) => self.held = Err(decode_fault(e)),
+            Ok(_) if hdr != self.head => {
+                self.held = Err(decode_fault(
+                    "every frame of a write carries its head's header but for continuation",
+                ))
+            }
+            Ok(_) => self.hold(buf, ctrl, spans),
+        }
+        Some(more)
+    }
+
+    /// Hold `ctrl`'s frame, charged to `spans`, or refuse the write where
+    /// `spans` has no room for it.
+    fn hold(&mut self, buf: RecvBuf, ctrl: DecodedControl, spans: &Rc<Budget>) {
+        let Ok(held) = &mut self.held else { return };
+        match spans.charge(buf.as_slice().len()) {
+            Some(charge) => held.push((buf, ctrl, charge)),
+            None => {
+                self.held = Err(format!(
                     "the writes over several frames would hold more than the server's {}-byte limit \
                      together; nothing was written",
                     spans.cap()
                 )
-                .into(),
-            },
-        };
-        self.held = Err(why);
-        more
+                .into())
+            }
+        }
     }
 
     /// The write's frames, its last one taken, their charges released; or why
@@ -323,15 +350,14 @@ pub(super) async fn commit_write(
 
 /// The families of a `verb` write of `frames`, in frame order, a `PUSH_TXN`
 /// item's carrying the read it was built from. Each `PUSH_TXN` item is judged
-/// as a transactional write. The frames of a `PUSH` name one relation, token and conflict mode,
-/// and its stream rule names a row by its index in the whole write.
+/// as a transactional write. A `PUSH`'s stream rule names a row by its index
+/// in the whole write.
 pub(super) fn admit_write(
     cat: &CatalogEngine,
     verb: ClientVerb,
     frames: WriteFrames,
 ) -> Result<Vec<TxnFamily>, WireFault> {
     let mut families = Vec::new();
-    let first = frames[0].1.hdr;
     let mut rows = 0;
     for (buf, ctrl) in frames {
         // The families hold the frame, so it is freed once they are laid out.
@@ -340,6 +366,7 @@ pub(super) fn admit_write(
             let items = gnitz_wire::multi_frame::decode_items(frame.as_slice(), ctrl.body, ClientVerb::PushTxn)
                 .map_err(decode_fault)?;
             for item in items {
+                let item = item.map_err(decode_fault)?;
                 let (read, tid) = (ReadBasis::of_item(&item.hdr), item.hdr.target_id);
                 let mut family = admit_push(cat, &frame, item, None)
                     .map_err(|e| e.in_context(format_args!("a transaction's write to relation {tid}")))?
@@ -348,12 +375,6 @@ pub(super) fn admit_write(
                 families.push(family);
             }
             continue;
-        }
-        let h = &ctrl.hdr;
-        if h.target() != first.target() || h.flags.conflict_mode != first.flags.conflict_mode {
-            return Err(decode_fault(
-                "the frames of a push name one relation, token and conflict mode",
-            ));
         }
         if let Some(family) = admit_push(cat, &frame, ctrl, Some(rows))? {
             rows += family.rows.view().len();

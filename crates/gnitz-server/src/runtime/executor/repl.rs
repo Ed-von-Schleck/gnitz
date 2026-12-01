@@ -10,7 +10,7 @@ use crate::runtime::frame::WireMsg;
 use crate::runtime::reactor::Peer;
 use crate::runtime::sal::{expired, word_epoch};
 use crate::runtime::sync::select2;
-use gnitz_wire::repl::ReplPoll;
+use gnitz_wire::repl::{ReplCut, ReplPoll};
 use gnitz_wire::{ControlHeader, WireFault};
 
 /// The bytes of rows one poll answers with at most, whatever it asks; a zone
@@ -40,7 +40,7 @@ pub(super) async fn open(shared: &Shared, peer: &mut Peer, held: &mut HeldSnapsh
     cork_msg(
         peer,
         WireMsg {
-            hdr: ControlHeader::repl_cut(history, id, position),
+            hdr: ReplCut { history, snapshot: id, position }.header(),
             ..Default::default()
         },
     );

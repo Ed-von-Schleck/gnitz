@@ -28,7 +28,7 @@ use gnitz_fuzz::input::Input;
 use gnitz_fuzz::seed::{Frame, SEEDS_ENV, Seed, Seeds};
 use gnitz_store::read::Probe;
 use gnitz_store::relation::{RelationKind, Snapshot};
-use gnitz_wire::multi_frame::{FrameItem, ScanItem, decode_scan_multi, encode_items};
+use gnitz_wire::multi_frame::{PushTxnItem, ScanItem, decode_scan_multi, encode_ddl_txn, encode_push_txn};
 use gnitz_wire::{ControlHeader, PkKeys, ReadSpec, append_frame};
 use gnitz_zset::repr::{Batch, BatchBuilder, MemBatch};
 
@@ -110,31 +110,30 @@ impl Session {
         if self.closed.contains(&conn) {
             return;
         }
-        let ctrl = gnitz_wire::peek_control_block(frame);
         if let Some((verb, mut write)) = self.open.remove(&conn) {
-            // A frame of another verb, or one that does not decode, breaks the
-            // write off and closes the connection.
-            let Some(ctrl) = ctrl.ok().filter(|c| c.hdr.flags.verb == Some(verb)) else {
-                self.closed.insert(conn);
-                return;
-            };
-            if write.take(RecvBuf::detached(frame), ctrl, &self.spans) {
-                self.open.insert(conn, (verb, write));
-            } else if let Ok(frames) = write.finish() {
-                self.write(verb, frames);
+            match write.take(RecvBuf::detached(frame), &self.spans) {
+                // A frame of another verb, or one that does not decode, breaks
+                // the write off and closes the connection.
+                None => drop(self.closed.insert(conn)),
+                Some(true) => drop(self.open.insert(conn, (verb, write))),
+                Some(false) => {
+                    if let Ok(frames) = write.finish() {
+                        self.write(verb, frames);
+                    }
+                }
             }
             return;
         }
-        let Ok(ctrl) = ctrl else { return };
+        let Ok(ctrl) = gnitz_wire::peek_control_block(frame) else {
+            return;
+        };
         let Ok(verb) = ctrl.client_verb() else { return };
         let body = &frame[ctrl.body.clone()];
         let buf = RecvBuf::detached(frame);
         match verb {
             ClientVerb::DdlTxn => self.ddl(frame, ctrl.body.clone()),
             ClientVerb::Push | ClientVerb::PushTxn if ctrl.hdr.flags.continuation => {
-                let mut write = OpenWrite::new();
-                write.take(buf, ctrl, &self.spans);
-                self.open.insert(conn, (verb, write));
+                self.open.insert(conn, (verb, OpenWrite::new(buf, ctrl, &self.spans)));
             }
             ClientVerb::Push | ClientVerb::PushTxn => self.write(verb, smallvec::smallvec![(buf, ctrl)]),
             ClientVerb::ScanMulti => {
@@ -340,18 +339,11 @@ fn eight_rows(session: &Session, tid: u64) -> Batch {
 /// A `DDL_TXN` of `blocks`, one item per family.
 fn ddl_frame(blocks: impl IntoIterator<Item = (SysFamily, Batch)>) -> Vec<u8> {
     let blocks: Vec<(SysFamily, Batch)> = blocks.into_iter().collect();
-    let items: Vec<FrameItem> = blocks
-        .iter()
-        .map(|(family, batch)| FrameItem {
-            target: (*family).into(),
-            conflict_mode: Default::default(),
-            basis: 0,
-            blob: &[],
-            data: batch.regions(),
-        })
-        .collect();
     let mut frame = Vec::new();
-    encode_items(&mut frame, ClientVerb::DdlTxn, &items);
+    encode_ddl_txn(
+        &mut frame,
+        blocks.iter().map(|(family, batch)| (*family, batch.regions())),
+    );
     frame
 }
 
@@ -382,17 +374,17 @@ fn a_push_txn_reads_each_family_where_it_lies() {
     let base = gnitz_wire::FIRST_USER_TABLE_ID;
     let tables = [base, base + 1];
     let batches = tables.map(|tid| eight_rows(&session, tid));
-    let items: Vec<FrameItem> = (0..2)
-        .map(|i| FrameItem {
+    let items: Vec<PushTxnItem> = (0..2)
+        .map(|i| PushTxnItem {
             target: Target::from(tables[i]),
             conflict_mode: Default::default(),
-            basis: 0,
+            basis: None,
             blob: session.cat.shape_target(tables[i]).unwrap().1,
             data: batches[i].regions(),
         })
         .collect();
     let mut frame = Vec::new();
-    encode_items(&mut frame, ClientVerb::PushTxn, &items);
+    encode_push_txn(&mut frame, &items);
     drop(items);
     session.request(&frame);
     assert_eq!(session.filled.len(), 2, "both families were admitted");

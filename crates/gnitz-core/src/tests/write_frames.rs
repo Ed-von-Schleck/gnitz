@@ -123,6 +123,7 @@ fn a_push_txn_is_cut_into_whole_txn_frames_keeping_family_order() {
         assert_eq!(ctrl.client_verb(), Ok(ClientVerb::PushTxn));
         assert_eq!(ctrl.hdr.flags.continuation, i + 1 < frames.len());
         for item in decode_items(f, ctrl.body.clone(), ClientVerb::PushTxn).unwrap() {
+            let item = item.unwrap();
             let basis = item.hdr.arg0;
             let fam = &fams[(basis - 11) as usize];
             assert_eq!(item.hdr.target(), fam.target);
@@ -182,7 +183,7 @@ fn an_empty_family_fits_its_frame_at_every_ceiling() {
             assert!(f.len() <= ceiling, "ceiling {ceiling}: frame {i} is {} bytes", f.len());
             let ctrl = peek_control_block(f).unwrap();
             let items = decode_items(f, ctrl.body.clone(), ClientVerb::PushTxn).unwrap();
-            bases.extend(items.iter().map(|item| item.hdr.arg0));
+            bases.extend(items.map(|item| item.unwrap().hdr.arg0));
         }
         bases.dedup();
         assert_eq!(bases, [11, 12, 13], "ceiling {ceiling}");

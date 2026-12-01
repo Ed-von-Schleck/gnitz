@@ -4,7 +4,7 @@ use crate::runtime::reactor::test_support::{train_lease, train_of};
 use crate::runtime::test_support::read_nonblocking;
 use crate::runtime::test_support::{try_poll_once, within};
 use crate::test_support::{certified, col_def, empty_catalog, make_batch, make_schema_u64_i64};
-use gnitz_wire::multi_frame::{BLIND, FrameItem, encode_items};
+use gnitz_wire::multi_frame::{PushTxnItem, encode_push_txn};
 use gnitz_wire::{TableDistribution, TableProps, TypeCode, WireConflictMode, append_frame};
 use std::io::Write;
 
@@ -93,14 +93,14 @@ fn a_push_is_acked_only_once_it_is_durable() {
             let hdr = ControlHeader::naming(ClientVerb::Push, tid.into(), 0);
             append_frame(&mut push, &hdr, record, Some(&rows.regions()));
             let mut push_txn = Vec::new();
-            let item = FrameItem {
+            let item = PushTxnItem {
                 target: tid.into(),
                 conflict_mode: WireConflictMode::Update,
-                basis: BLIND,
+                basis: None,
                 blob: record,
                 data: rows.regions(),
             };
-            encode_items(&mut push_txn, ClientVerb::PushTxn, &[item]);
+            encode_push_txn(&mut push_txn, &[item]);
             (push, push_txn)
         };
 

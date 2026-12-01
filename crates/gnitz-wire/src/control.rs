@@ -15,7 +15,7 @@ use crate::codec::Reader;
 use crate::multi_frame::{DeltaCursor, SubId};
 
 // Layout (all little-endian), each word naturally aligned:
-//   [0,8)   FLAGS      u64   `WireFlags::pack`
+//   [0,8)   FLAGS      u64   `WireFlags`
 //   [8,16)  TARGET_ID  u64
 //   [16,24) ARG0       u64
 //   [24,32) ARG1       u64
@@ -23,9 +23,6 @@ use crate::multi_frame::{DeltaCursor, SubId};
 //   [36,40) BLOB_LEN   u32
 //   [40, 40+BLOB_LEN)  blob; under a non-`Ok` STATUS, the UTF-8 error text
 //   then a self-sizing data block, present iff FLAGS bit 16 is set
-
-/// The FLAGS bit the codec owns: a data block follows the blob.
-const FLAG_HAS_DATA: u64 = 1 << 16;
 
 pub const CTRL_HEADER_SIZE: usize = 40;
 
@@ -73,14 +70,6 @@ impl ControlHeader {
         }
     }
 
-    /// The header of one family of a `PUSH` or a transaction's item: `verb`
-    /// naming `target` at `basis`, its rows written under `mode`.
-    pub fn item(verb: ClientVerb, target: Target, basis: u64, mode: WireConflictMode) -> Self {
-        let mut hdr = ControlHeader::naming(verb, target, basis);
-        hdr.flags.conflict_mode = mode;
-        hdr
-    }
-
     /// The relation a [`Self::naming`] header names.
     pub fn target(&self) -> Target {
         Target { tid: self.target_id, token: self.arg1 }
@@ -112,17 +101,6 @@ impl ControlHeader {
                 scan_last: last,
                 ..Default::default()
             },
-            ..Default::default()
-        }
-    }
-
-    /// The answer to `REPL_OPEN`: snapshot `snapshot` pinned at replication
-    /// position `position` of history `history`.
-    pub fn repl_cut(history: u64, snapshot: u64, position: u64) -> Self {
-        ControlHeader {
-            target_id: history,
-            arg0: snapshot,
-            arg1: position,
             ..Default::default()
         }
     }
@@ -171,20 +149,6 @@ impl ControlHeader {
             ..Default::default()
         }
     }
-
-    /// Refuses a header no client writes: a status other than `Ok`, or a flag
-    /// only the engine sets. `continuation` is refused unless `spans`: the
-    /// header heads a frame of a write that may span several.
-    pub(crate) fn check_client_authored(&self, spans: bool) -> Result<(), &'static str> {
-        let WireFlags { continuation, scan_last, lane, .. } = self.flags;
-        if self.status != WireStatus::Ok {
-            return Err("a request carries a status");
-        }
-        if continuation && !spans || scan_last || lane != WireLane::Reply {
-            return Err("a request sets a flag only a reply carries");
-        }
-        Ok(())
-    }
 }
 
 #[derive(Debug)]
@@ -200,48 +164,70 @@ pub struct DecodedControl {
 }
 
 impl DecodedControl {
-    /// The verb a client frame names, refusing a header no client writes and
-    /// a section or prologue word that verb does not carry. A multi-item
-    /// frame's items are checked as they are decoded.
+    /// The verb a client frame names, refusing a header word or a section that
+    /// verb does not read. A multi-item frame's items are checked as they are
+    /// decoded.
     pub fn client_verb(&self) -> Result<ClientVerb, &'static str> {
-        let hdr = &self.hdr;
-        let verb = hdr.flags.verb.ok_or("a request names no verb")?;
-        let shape = VerbShape::of(verb);
-        hdr.check_client_authored(shape.spans)?;
-        match shape.items {
-            None => {
-                shape.sections.check(self)?;
-                if !self.body.is_empty() {
-                    return Err("frame carries bytes past its last section");
-                }
-            }
-            Some(items) => {
-                if !self.blob.is_empty()
-                    || self.data.is_some()
-                    || hdr.target_id != 0
-                    || hdr.flags.conflict_mode != WireConflictMode::default()
-                    || hdr.flags.whole_read
-                {
-                    return Err("a multi-item frame carries nothing but its items");
-                }
-                if hdr.arg1 != 0 || hdr.arg0 != 0 && !items.reads_arg0 {
-                    return Err("a multi-item prologue sets an argument its verb does not read");
-                }
-            }
-        }
+        let verb = self.hdr.flags.verb.ok_or("a request names no verb")?;
+        self.check_request(verb, verb.shape().1.is_some())?;
         Ok(verb)
     }
 
-    /// The lane a server frame answers on, refusing a pushed-train opener that
-    /// is not a bare head naming a subscription, and a sync answer that is not
-    /// one frame without a data block naming `0`.
+    /// Refuse a frame of `verb` — a multi-item frame's `prologue`, or else a
+    /// single-item frame or an item — that sets a status, a flag, or a
+    /// prologue's argument the verb does not set there, carries a section the
+    /// verb does not read or lacks one it requires, or carries bytes past its
+    /// last section but for a prologue's items.
+    pub(crate) fn check_request(&self, verb: ClientVerb, prologue: bool) -> Result<(), &'static str> {
+        if self.hdr.flags.verb != Some(verb) {
+            return Err("an item names another verb");
+        }
+        // Clear every header word the frame may set: the rest is the default.
+        let mut rest = self.hdr;
+        rest.flags.verb = None;
+        if prologue {
+            match verb {
+                ClientVerb::DeltaPoll => rest.arg0 = 0,
+                ClientVerb::PushTxn => rest.flags.continuation = false,
+                _ => {}
+            }
+        } else {
+            (rest.target_id, rest.arg0, rest.arg1) = (0, 0, 0);
+            match verb {
+                ClientVerb::Push => (rest.flags.conflict_mode, rest.flags.continuation) = Default::default(),
+                ClientVerb::PushTxn => (rest.flags.conflict_mode, rest.flags.whole_read) = Default::default(),
+                _ => {}
+            }
+        }
+        if rest != ControlHeader::default() {
+            return Err("a request sets a header word its verb does not read");
+        }
+        let [blob, data] = if prologue { [Section::Never; 2] } else { verb.shape().0 };
+        if !blob.admits(!self.blob.is_empty()) || !data.admits(self.data.is_some()) {
+            return Err("a request's blob or data block does not fit its verb");
+        }
+        if !prologue && !self.body.is_empty() {
+            return Err("frame carries bytes past its last section");
+        }
+        Ok(())
+    }
+
+    /// The lane a server frame answers on, refusing a frame setting a request's
+    /// flag, a pushed-train opener that is not a bare head naming a
+    /// subscription, and a sync answer that is not one frame without a data
+    /// block naming nothing.
     pub fn server_lane(&self) -> Result<ServerLane, &'static str> {
-        let h = &self.hdr;
+        let h = self.hdr;
+        // Clear every word a reply of any lane may set: the rest is the default.
+        let flags = WireFlags { lane: WireLane::Reply, ..h.flags };
+        if flags.verb.is_some() || flags.conflict_mode != WireConflictMode::default() || flags.whole_read {
+            return Err("a server frame sets a request's flag");
+        }
         match h.flags.lane {
             WireLane::Reply => Ok(ServerLane::Reply),
             WireLane::PushedTrain => {
-                if h.flags.continuation
-                    || h.status != WireStatus::Ok
+                let rest = ControlHeader { target_id: 0, arg0: 0, flags, ..h };
+                if rest != ControlHeader::default()
                     || self.data.is_some()
                     || !self.blob.is_empty()
                     || !self.body.is_empty()
@@ -252,7 +238,8 @@ impl DecodedControl {
                 Ok(ServerLane::PushedTrain { view: h.target_id, sub })
             }
             WireLane::SyncAnswer => {
-                if h.target_id != 0 || h.flags.continuation || self.data.is_some() {
+                let rest = ControlHeader { status: WireStatus::Ok, flags, ..h };
+                if rest != ControlHeader::default() || self.data.is_some() || !self.body.is_empty() {
                     return Err("a sync answer is one empty frame naming 0");
                 }
                 Ok(ServerLane::SyncAnswer)
@@ -281,18 +268,15 @@ pub enum ServerLane {
     SyncAnswer,
 }
 
-/// Bytes of one frame with these sections.
-pub(crate) fn frame_size(blob: &[u8], data: Option<&[&[u8]]>) -> usize {
-    CTRL_HEADER_SIZE + blob.len() + data.map_or(0, crate::wal::block_size)
-}
-
 /// Append one frame — header, blob, optional data block over a canonical region
 /// list — to `out`.
 pub fn append_frame(out: &mut Vec<u8>, hdr: &ControlHeader, blob: &[u8], data: Option<&[&[u8]]>) {
-    crate::frame_buf::reserve(out, frame_size(blob, data));
-    let at = out.len();
-    out.resize(at + CTRL_HEADER_SIZE + blob.len(), 0);
-    encode_frame_head(&mut out[at..], hdr, blob, data.is_some());
+    crate::frame_buf::reserve(
+        out,
+        CTRL_HEADER_SIZE + blob.len() + data.map_or(0, crate::wal::block_size),
+    );
+    out.extend_from_slice(&frame_head(hdr, blob.len(), data.is_some()));
+    out.extend_from_slice(blob);
     if let Some(regions) = data {
         // A client sends 0 as its dead-heap bound whatever its arena holds; every reader of a
         // client block recomputes it.
@@ -307,26 +291,35 @@ pub fn encode_frame_head(out: &mut [u8], hdr: &ControlHeader, blob: &[u8], has_d
     let (head, tail) = out
         .split_first_chunk_mut::<CTRL_HEADER_SIZE>()
         .expect("the caller sized `out` for the header and blob");
-    debug_assert!(
-        hdr.status == WireStatus::Ok || !blob.is_empty(),
-        "a fault frame names its cause"
-    );
-    let flags = hdr.flags.pack() | if has_data { FLAG_HAS_DATA } else { 0 };
-    // The header's words in layout order.
-    let mut at = 0;
-    let mut put = |b: &[u8]| {
-        head[at..at + b.len()].copy_from_slice(b);
-        at += b.len();
-    };
-    put(&flags.to_le_bytes());
-    put(&hdr.target_id.to_le_bytes());
-    put(&hdr.arg0.to_le_bytes());
-    put(&hdr.arg1.to_le_bytes());
-    put(&hdr.status.as_wire().to_le_bytes());
-    put(&(blob.len() as u32).to_le_bytes());
-    debug_assert_eq!(at, CTRL_HEADER_SIZE);
+    *head = frame_head(hdr, blob.len(), has_data);
     tail[..blob.len()].copy_from_slice(blob);
     CTRL_HEADER_SIZE + blob.len()
+}
+
+/// The control header of a frame whose blob is `blob_len` bytes.
+#[inline]
+pub(crate) fn frame_head(hdr: &ControlHeader, blob_len: usize, has_data: bool) -> [u8; CTRL_HEADER_SIZE] {
+    debug_assert!(
+        hdr.status == WireStatus::Ok || blob_len != 0,
+        "a fault frame names its cause"
+    );
+    let f = hdr.flags;
+    let flags = u64::from(f.verb.map_or(0, ClientVerb::as_wire))
+        | u64::from(f.conflict_mode.as_wire()) << CONFLICT_MODE_SHIFT
+        | u64::from(has_data) << HAS_DATA_SHIFT
+        | u64::from(f.continuation) << CONTINUATION_SHIFT
+        | u64::from(f.scan_last) << SCAN_LAST_SHIFT
+        | u64::from(f.lane.as_wire()) << LANE_SHIFT
+        | u64::from(f.whole_read) << WHOLE_READ_SHIFT;
+    let mut head = [0; CTRL_HEADER_SIZE];
+    // The header's words in layout order.
+    let words = [flags, hdr.target_id, hdr.arg0, hdr.arg1];
+    for (at, w) in head.as_chunks_mut::<8>().0.iter_mut().zip(words) {
+        *at = w.to_le_bytes();
+    }
+    head[32..36].copy_from_slice(&hdr.status.as_wire().to_le_bytes());
+    head[36..].copy_from_slice(&(blob_len as u32).to_le_bytes());
+    head
 }
 
 /// Decode the control header at the front of the whole frame `data`, and locate
@@ -355,8 +348,23 @@ pub(crate) fn read_control(r: &mut Reader<'_>) -> Result<DecodedControl, String>
     let blob_len = r.bytes32().map_err(|_| "control blob runs past the frame")?.len();
     let blob = r.pos() - blob_len..r.pos();
     let status = WireStatus::from_wire(status).ok_or("control header names no status")?;
-    let flags = WireFlags::unpack(word)?;
-    let data_block = if word & FLAG_HAS_DATA != 0 {
+    if word & !DEFINED_BITS != 0 {
+        return Err("flags: reserved bits set".into());
+    }
+    let bit = |b: u32| (word >> b) & 1 != 0;
+    let flags = WireFlags {
+        verb: match word as u8 {
+            0 => None,
+            v => Some(ClientVerb::from_wire(v).ok_or("flags: unknown request verb")?),
+        },
+        conflict_mode: WireConflictMode::from_wire((word >> CONFLICT_MODE_SHIFT) as u8)
+            .ok_or("flags: unknown conflict mode")?,
+        continuation: bit(CONTINUATION_SHIFT),
+        scan_last: bit(SCAN_LAST_SHIFT),
+        lane: WireLane::from_wire(((word >> LANE_SHIFT) & 3) as u8).ok_or("flags: unknown lane")?,
+        whole_read: bit(WHOLE_READ_SHIFT),
+    };
+    let data_block = if bit(HAS_DATA_SHIFT) {
         let at = r.pos();
         r.take(crate::wal::block_slice(r.rest())?.len())?;
         Some(at..r.pos())
@@ -443,9 +451,8 @@ wire_enum! {
         /// the server was started with, as the entry the blob names.
         Backup = 17,
         /// Pin every base table and system family at a point of the log that is
-        /// durable, for a follower's bootstrap. The reply ([`ControlHeader::repl_cut`])
-        /// names the snapshot in `arg0`, the replication position of the cut in
-        /// `arg1` and the server's history in `target_id`. The snapshot is the
+        /// durable, for a follower's bootstrap, answered with the
+        /// [`crate::repl::ReplCut`] it pinned. The snapshot is the
         /// connection's, as [`Self::SnapshotOpen`]'s is.
         ReplOpen = 18,
         /// The committed zones after a replication position, the blob a
@@ -464,8 +471,37 @@ wire_enum! {
     }
 }
 
-/// Whether a frame of a verb carries a section. A blob is present when it is
-/// not empty.
+impl ClientVerb {
+    /// What a frame of the verb carries: its blob and data block — each
+    /// item's, for a multi-item verb — and, for a multi-item verb, the most
+    /// items one frame holds behind its bare prologue.
+    pub(crate) const fn shape(self) -> ([Section; 2], Option<usize>) {
+        use Section::*;
+        const ANY: Option<usize> = Some(usize::MAX);
+        match self {
+            // The blob is the shape record of the rows.
+            ClientVerb::Push => ([Must, May], None),
+            ClientVerb::PushTxn => ([Must, Must], ANY),
+            ClientVerb::DdlTxn => ([Never, Must], ANY),
+            ClientVerb::ScanMulti => ([May, Never], Some(SCAN_MULTI_MAX_RELATIONS)),
+            // A `DELTA_POLL` item's blob is its cursor, then its `ReadSpec`.
+            ClientVerb::DeltaPoll => ([Must, Never], ANY),
+            ClientVerb::Resolve | ClientVerb::SyncPushed | ClientVerb::SnapshotPage | ClientVerb::Backup => {
+                ([May, Never], None)
+            }
+            ClientVerb::ReplPoll => ([Must, Never], None),
+            ClientVerb::AllocIds
+            | ClientVerb::AllocSerialRange
+            | ClientVerb::SnapshotOpen
+            | ClientVerb::SnapshotClose
+            | ClientVerb::ReplOpen
+            | ClientVerb::ReplStatus
+            | ClientVerb::Promote => ([Never, Never], None),
+        }
+    }
+}
+
+/// Whether a frame carries a section. A blob is present when it is not empty.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Section {
     Never,
@@ -484,124 +520,17 @@ impl Section {
     }
 }
 
-/// What a single-item verb's frame, or each item of a multi-item verb, carries.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Sections {
-    pub(crate) blob: Section,
-    pub(crate) data: Section,
-    /// Whether `flags.conflict_mode` is read: the frame pushes rows to a user
-    /// relation.
-    pub(crate) conflict_mode: bool,
-    /// Whether `flags.whole_read` is read: the frame carries a read basis.
-    pub(crate) whole_read: bool,
-}
-
-impl Sections {
-    /// Refuse a frame carrying a section or a flag its verb never reads, or
-    /// lacking a section its verb requires.
-    pub(crate) fn check(self, ctrl: &DecodedControl) -> Result<(), &'static str> {
-        if !self.conflict_mode && ctrl.hdr.flags.conflict_mode != WireConflictMode::default() {
-            return Err("a conflict mode on a request that pushes nothing");
-        }
-        if !self.whole_read && ctrl.hdr.flags.whole_read {
-            return Err("a whole-relation read on a request that carries no read basis");
-        }
-        let blob = !ctrl.blob.is_empty();
-        if !self.blob.admits(blob) {
-            return Err(if blob {
-                "frame carries a blob its verb does not read"
-            } else {
-                "frame lacks the blob its verb requires"
-            });
-        }
-        let data = ctrl.data.is_some();
-        if !self.data.admits(data) {
-            return Err(if data {
-                "frame carries a data block its verb does not read"
-            } else {
-                "frame lacks the data block its verb requires"
-            });
-        }
-        Ok(())
-    }
-}
-
-/// A multi-item verb's frame: a bare prologue, then its items.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Items {
-    /// The most items one frame holds.
-    pub(crate) cap: usize,
-    /// Whether the prologue's `arg0` is read; every other prologue word is zero.
-    pub(crate) reads_arg0: bool,
-}
-
-/// What a frame of a verb carries.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct VerbShape {
-    pub(crate) sections: Sections,
-    /// `None` for a single-item verb.
-    pub(crate) items: Option<Items>,
-    /// Whether one request of the verb may span several frames, each but the
-    /// last setting `continuation` on its head.
-    pub(crate) spans: bool,
-}
-
 /// Maximum relations in one `SCAN_MULTI`. The master holds one scan lease and
 /// one reply train of bookkeeping per relation; a handful of related tables
 /// covers a realistic consistent snapshot.
 pub const SCAN_MULTI_MAX_RELATIONS: usize = 16;
 
-impl VerbShape {
-    pub(crate) const fn of(verb: ClientVerb) -> VerbShape {
-        use Section::*;
-        const fn items(cap: usize, reads_arg0: bool) -> Option<Items> {
-            Some(Items { cap, reads_arg0 })
-        }
-        // (blob, data block, conflict mode read, items)
-        let (blob, data, conflict_mode, items) = match verb {
-            // The blob is the shape record of the rows.
-            ClientVerb::Push => (Must, May, true, None),
-            ClientVerb::Resolve | ClientVerb::SyncPushed | ClientVerb::SnapshotPage | ClientVerb::Backup => {
-                (May, Never, false, None)
-            }
-            ClientVerb::AllocIds
-            | ClientVerb::AllocSerialRange
-            | ClientVerb::SnapshotOpen
-            | ClientVerb::SnapshotClose
-            | ClientVerb::ReplOpen
-            | ClientVerb::ReplStatus
-            | ClientVerb::Promote => (Never, Never, false, None),
-            ClientVerb::ReplPoll => (Must, Never, false, None),
-            ClientVerb::DdlTxn => (Never, Must, false, items(usize::MAX, false)),
-            // The blob is the shape record of the family's rows.
-            ClientVerb::PushTxn => (Must, Must, true, items(usize::MAX, false)),
-            ClientVerb::ScanMulti => (May, Never, false, items(SCAN_MULTI_MAX_RELATIONS, false)),
-            // The blob is the item's cursor, then its `ReadSpec`.
-            ClientVerb::DeltaPoll => (Must, Never, false, items(usize::MAX, true)),
-        };
-        VerbShape {
-            // Only a `PUSH_TXN` item carries a read basis.
-            sections: Sections {
-                blob,
-                data,
-                conflict_mode,
-                whole_read: matches!(verb, ClientVerb::PushTxn),
-            },
-            items,
-            spans: matches!(verb, ClientVerb::Push | ClientVerb::PushTxn),
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // The flags word
 // ---------------------------------------------------------------------------
 
-/// The control header's `flags` word. `pack`/`unpack` are the only code that knows
-/// the bit layout, so no two fields can overlap and no consumer re-derives one.
-///
-/// Bit 16 says a data block follows the blob; the frame codec sets and reads it,
-/// so `pack` leaves it clear and `unpack` ignores it.
+/// The control header's `flags` word, whose bit layout [`encode_frame_head`]
+/// and [`read_control`] alone know.
 ///
 /// A request sets `verb`, on a push `conflict_mode`, on a `PUSH_TXN` item
 /// `whole_read`, and on a write spanning several frames `continuation`; the
@@ -628,53 +557,13 @@ pub struct WireFlags {
 }
 
 const CONFLICT_MODE_SHIFT: u32 = 8;
+const HAS_DATA_SHIFT: u32 = 16;
 const CONTINUATION_SHIFT: u32 = 17;
 const SCAN_LAST_SHIFT: u32 = 18;
 const LANE_SHIFT: u32 = 19;
 const WHOLE_READ_SHIFT: u32 = 21;
-
-/// The bits a field occupies, contiguous from bit 0: `verb` and
-/// `conflict_mode` (0-15), the data block bit (16), `continuation` (17),
-/// `scan_last` (18), the two `lane` bits (19-20) and `whole_read` (21).
-const DEFINED_BITS: u64 = crate::low_bits_mask(22);
-/// Every bit no field occupies.
-const RESERVED_BITS: u64 = !DEFINED_BITS;
-
-impl WireFlags {
-    pub(crate) const fn pack(self) -> u64 {
-        let verb = match self.verb {
-            Some(v) => v.as_wire(),
-            None => 0,
-        };
-        verb as u64
-            | (self.conflict_mode as u64) << CONFLICT_MODE_SHIFT
-            | (self.continuation as u64) << CONTINUATION_SHIFT
-            | (self.scan_last as u64) << SCAN_LAST_SHIFT
-            | (self.lane as u64) << LANE_SHIFT
-            | (self.whole_read as u64) << WHOLE_READ_SHIFT
-    }
-
-    /// Rejects a word naming a verb or mode this build does not define, or setting a
-    /// bit outside the layout.
-    pub(crate) fn unpack(w: u64) -> Result<Self, &'static str> {
-        if w & RESERVED_BITS != 0 {
-            return Err("flags: reserved bits set");
-        }
-        let bit = |b: u32| (w >> b) & 1 != 0;
-        Ok(WireFlags {
-            verb: match w as u8 {
-                0 => None,
-                v => Some(ClientVerb::from_wire(v).ok_or("flags: unknown request verb")?),
-            },
-            conflict_mode: WireConflictMode::from_wire((w >> CONFLICT_MODE_SHIFT) as u8)
-                .ok_or("flags: unknown conflict mode")?,
-            continuation: bit(CONTINUATION_SHIFT),
-            scan_last: bit(SCAN_LAST_SHIFT),
-            lane: WireLane::from_wire(((w >> LANE_SHIFT) & 3) as u8).ok_or("flags: unknown lane")?,
-            whole_read: bit(WHOLE_READ_SHIFT),
-        })
-    }
-}
+/// The bits the flags word defines; a word setting another is refused.
+const DEFINED_BITS: u64 = crate::low_bits_mask(WHOLE_READ_SHIFT as usize + 1);
 
 // ---------------------------------------------------------------------------
 // The modes the flags word carries

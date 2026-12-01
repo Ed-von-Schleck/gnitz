@@ -348,7 +348,7 @@ async fn handle_message(
     let (body, blob) = (&data[ctrl.body.clone()], &data[ctrl.blob.clone()]);
     let answered = match ctrl.client_verb() {
         Ok(verb @ (ClientVerb::Push | ClientVerb::PushTxn)) => {
-            let Some(frames) = receive_write(peer, verb, buf, ctrl).await else {
+            let Some(frames) = receive_write(peer, buf, ctrl).await else {
                 let broken = "a write's frames were broken off by another request; nothing was written, and the \
                               connection is closed";
                 cork_fault(peer, hdr.target_id, &broken.into());
@@ -409,24 +409,20 @@ async fn handle_message(
     true
 }
 
-/// The frames of the `verb` write `buf` heads: `buf` alone, or, where it sets
+/// The frames of the write `buf` heads: `buf` alone, or, where it sets
 /// `continuation`, it and each frame after it up to the first that does not,
 /// held as [`OpenWrite`] holds them. `None` once a frame of another verb, or
 /// one that does not decode, broke them off, or the client is gone.
 async fn receive_write(
     peer: &mut Peer,
-    verb: ClientVerb,
-    mut buf: RecvBuf,
-    mut ctrl: gnitz_wire::DecodedControl,
+    buf: RecvBuf,
+    ctrl: gnitz_wire::DecodedControl,
 ) -> Option<Result<write::WriteFrames, WireFault>> {
     if !ctrl.hdr.flags.continuation {
         return Some(Ok(smallvec::smallvec![(buf, ctrl)]));
     }
-    let mut write = OpenWrite::new();
-    while write.take(buf, ctrl, peer.write_spans()) {
-        buf = peer.next_request().await?;
-        ctrl = (gnitz_wire::peek_control_block(buf.as_slice()).ok()).filter(|c| c.hdr.flags.verb == Some(verb))?;
-    }
+    let mut write = OpenWrite::new(buf, ctrl, peer.write_spans());
+    while write.take(peer.next_request().await?, peer.write_spans())? {}
     Some(write.finish())
 }
 

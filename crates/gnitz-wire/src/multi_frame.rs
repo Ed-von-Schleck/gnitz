@@ -4,8 +4,9 @@
 //! A frame is a prologue header naming the verb (`target_id = 0`), then items to
 //! the end of the frame, each a control frame of that verb. A `DELTA_POLL`'s
 //! prologue `arg0` is the first subscription id its items are kept under
-//! ([`DeltaPoll::keep`]); every other prologue field is zero, which
-//! [`DecodedControl::client_verb`] checks. The sections each verb's items
+//! ([`DeltaPoll::keep`]), and a `PUSH_TXN` spanning several frames sets
+//! `continuation` on each prologue but its last; every other prologue field is
+//! zero, which [`DecodedControl::client_verb`] checks. The sections each verb's items
 //! carry are [`decode_items`]'s to check.
 //!
 //! | Verb         | Item header                                              | Sections                  |
@@ -26,7 +27,7 @@
 //! `DELTA_POLL` item and terminal carry, and the held-ids blob ([`encode_held`])
 //! of a `SYNC_PUSHED` request, a single-item verb.
 
-use crate::control::{Section, VerbShape, frame_size, read_control};
+use crate::control::{frame_head, read_control};
 use crate::region::Regions;
 use crate::{
     CTRL_HEADER_SIZE, ClientVerb, ControlHeader, DecodedControl, Reader, SysFamily, Target, WireConflictMode, Writer,
@@ -68,93 +69,92 @@ impl ReadBasis {
     }
 }
 
-/// One family of a `PUSH_TXN` or `DDL_TXN`: the relation it writes, a
-/// `PUSH_TXN` family's conflict mode, basis and shape record, and its rows.
-pub struct FrameItem<'a> {
+/// One family of a `PUSH_TXN`: the relation it writes, its conflict mode, the
+/// read it was built from, its relation's shape record, and its rows.
+pub struct PushTxnItem<'a> {
     pub target: Target,
     pub conflict_mode: WireConflictMode,
-    pub basis: u64,
-    /// A `PUSH_TXN` family's relation's shape record, which names no column;
-    /// empty for a `DDL_TXN` family.
+    pub basis: Option<ReadBasis>,
+    /// The relation's shape record, which names no column.
     pub blob: &'a [u8],
     pub data: Regions<'a>,
 }
 
-/// Append a multi-item `verb` frame to `out`: a prologue of `arg0` as given and
-/// every other field zero, then the items `items` appends, which are `body`
-/// bytes exactly, so appending them never reallocates.
-fn multi_frame(out: &mut Vec<u8>, verb: ClientVerb, arg0: u64, body: usize, items: impl FnOnce(&mut Vec<u8>)) {
-    let at = out.len();
-    crate::frame_buf::reserve(out, CTRL_HEADER_SIZE + body);
+/// Append the prologue of a multi-item `verb` frame to `out`: `arg0` as given,
+/// every other field zero.
+fn prologue(out: &mut Vec<u8>, verb: ClientVerb, arg0: u64) {
     append_frame(out, &ControlHeader::naming(verb, Target::from(0), arg0), &[], None);
-    items(out);
-    debug_assert_eq!(out.len() - at, CTRL_HEADER_SIZE + body, "{verb:?} frame missized");
 }
 
-/// Append a `PUSH_TXN` or `DDL_TXN` frame to `out`, without the 4-byte frame
+/// Append a `PUSH_TXN` frame of one frame to `out`, without the 4-byte frame
 /// length prefix.
-pub fn encode_items(out: &mut Vec<u8>, verb: ClientVerb, items: &[FrameItem<'_>]) {
-    let shape = VerbShape::of(verb);
-    debug_assert!(
-        shape.items.is_some() && shape.sections.data == Section::Must,
-        "{verb:?} items carry no data block"
-    );
-    let body = items.iter().map(|it| frame_size(it.blob, Some(&it.data[..]))).sum();
-    multi_frame(out, verb, 0, body, |out| {
-        for it in items {
-            let hdr = ControlHeader::item(verb, it.target, it.basis, it.conflict_mode);
-            append_frame(out, &hdr, it.blob, Some(&it.data[..]));
-        }
-    })
+pub fn encode_push_txn(out: &mut Vec<u8>, items: &[PushTxnItem<'_>]) {
+    prologue(out, ClientVerb::PushTxn, 0);
+    for it in items {
+        let mut hdr = ControlHeader::naming(ClientVerb::PushTxn, it.target, 0);
+        hdr.flags.conflict_mode = it.conflict_mode;
+        ReadBasis::stamp(it.basis, &mut hdr);
+        append_frame(out, &hdr, it.blob, Some(&it.data[..]));
+    }
 }
 
 /// Append a `DDL_TXN` frame to `out`: one item per system family, named by its
 /// table id alone, its block in `rows`.
 pub fn encode_ddl_txn<'a>(out: &mut Vec<u8>, families: impl IntoIterator<Item = (SysFamily, Regions<'a>)>) {
-    let items: Vec<FrameItem<'a>> = families
-        .into_iter()
-        .map(|(family, data)| FrameItem {
-            target: Target::from(family),
-            conflict_mode: WireConflictMode::default(),
-            basis: 0,
-            blob: &[],
-            data,
-        })
-        .collect();
-    encode_items(out, ClientVerb::DdlTxn, &items)
+    prologue(out, ClientVerb::DdlTxn, 0);
+    for (family, data) in families {
+        let hdr = ControlHeader::naming(ClientVerb::DdlTxn, family.into(), 0);
+        append_frame(out, &hdr, &[], Some(&data[..]));
+    }
 }
 
-/// Split the item list at `body` of the multi-item `verb` frame `frame` into
-/// its items, in send order: each item's peeked control, its ranges indexing
-/// `frame`. An item's `body` is the empty range at its end.
-pub fn decode_items(frame: &[u8], body: Range<usize>, verb: ClientVerb) -> Result<Vec<DecodedControl>, String> {
-    let shape = VerbShape::of(verb);
-    let Some(items) = shape.items else {
+/// The items of the item list at `body` of the multi-item `verb` frame
+/// `frame`, in send order: each item's peeked control, its ranges indexing
+/// `frame`. An item's `body` is the empty range at its end. `Err` for a verb
+/// that is not multi-item, or an empty list.
+pub fn decode_items(frame: &[u8], body: Range<usize>, verb: ClientVerb) -> Result<Items<'_>, String> {
+    let Some(cap) = verb.shape().1 else {
         return Err(format!("{verb:?} is not a multi-item verb"));
-    };
-    let item = |r: &mut Reader<'_>| -> Result<DecodedControl, String> {
-        let ctrl = read_control(r)?;
-        // `continuation` is the frame's, on its prologue.
-        ctrl.hdr.check_client_authored(false)?;
-        if ctrl.hdr.flags.verb != Some(verb) {
-            return Err(format!("an item names verb {:?}", ctrl.hdr.flags.verb));
-        }
-        shape.sections.check(&ctrl)?;
-        Ok(ctrl)
     };
     if body.is_empty() {
         return Err(format!("{verb:?}: empty item list"));
     }
     let mut r = Reader::new(&frame[..body.end]);
     r.take(body.start)?;
-    let mut out = Vec::new();
-    while r.remaining() > 0 {
-        if out.len() == items.cap {
-            return Err(format!("{verb:?}: too many items (max {})", items.cap));
+    Ok(Items { r, verb, cap, read: 0 })
+}
+
+/// The items [`decode_items`] reads, each checked as it is read. The first
+/// `Err` ends them.
+pub struct Items<'a> {
+    r: Reader<'a>,
+    verb: ClientVerb,
+    cap: usize,
+    /// The items read so far.
+    read: usize,
+}
+
+impl Iterator for Items<'_> {
+    type Item = Result<DecodedControl, String>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.r.remaining() == 0 {
+            return None;
         }
-        out.push(item(&mut r).map_err(|e| format!("{verb:?} item {}: {e}", out.len()))?);
+        let (verb, n) = (self.verb, self.read);
+        self.read += 1;
+        let item = if n == self.cap {
+            Err(format!("{verb:?}: too many items (max {})", self.cap))
+        } else {
+            read_control(&mut self.r)
+                .and_then(|c| c.check_request(verb, false).map_err(String::from).map(|()| c))
+                .map_err(|e| format!("{verb:?} item {n}: {e}"))
+        };
+        if item.is_err() {
+            self.r = Reader::new(&[]);
+        }
+        Some(item)
     }
-    Ok(out)
 }
 
 /// One scan: the encoded `ReadSpec` `spec` over `target`, replied in the layout
@@ -170,25 +170,24 @@ pub struct ScanItem<'a> {
 /// Append a `SCAN_MULTI` frame to `out`, without the 4-byte frame length
 /// prefix.
 pub fn encode_scan_multi(out: &mut Vec<u8>, scans: &[ScanItem<'_>]) {
-    let body = scans.iter().map(|s| frame_size(s.spec, None)).sum();
-    multi_frame(out, ClientVerb::ScanMulti, 0, body, |out| {
-        for s in scans {
-            let hdr = ControlHeader::naming(ClientVerb::ScanMulti, s.target, s.reply_layout);
-            append_frame(out, &hdr, s.spec, None);
-        }
-    })
+    prologue(out, ClientVerb::ScanMulti, 0);
+    for s in scans {
+        let hdr = ControlHeader::naming(ClientVerb::ScanMulti, s.target, s.reply_layout);
+        append_frame(out, &hdr, s.spec, None);
+    }
 }
 
 /// Decode a `SCAN_MULTI` frame body into its items, in request order.
 pub fn decode_scan_multi(body: &[u8]) -> Result<Vec<ScanItem<'_>>, String> {
-    Ok(decode_items(body, 0..body.len(), ClientVerb::ScanMulti)?
-        .into_iter()
-        .map(|c| ScanItem {
-            target: c.hdr.target(),
-            reply_layout: c.hdr.arg0,
-            spec: &body[c.blob],
+    decode_items(body, 0..body.len(), ClientVerb::ScanMulti)?
+        .map(|c| {
+            c.map(|c| ScanItem {
+                target: c.hdr.target(),
+                reply_layout: c.hdr.arg0,
+                spec: &body[c.blob],
+            })
         })
-        .collect())
+        .collect()
 }
 
 /// Bytes [`DeltaCursor::write_opt`] writes: two words.
@@ -275,21 +274,18 @@ impl fmt::Display for SubId {
 /// Append a `DELTA_POLL` frame to `out`, without the 4-byte frame length
 /// prefix. Item `i` is kept as the subscription [`kept_as`]`(keep, i)`.
 pub fn encode_delta_poll(out: &mut Vec<u8>, views: &[DeltaPollItem<'_>], keep: Option<SubId>) {
-    let body = views
-        .iter()
-        .map(|v| CTRL_HEADER_SIZE + DELTA_CURSOR_BYTES + v.spec.len())
-        .sum();
-    let widest = views.iter().map(|v| v.spec.len()).max().unwrap_or(0);
-    let mut blob = Writer::with_capacity(DELTA_CURSOR_BYTES + widest);
-    multi_frame(out, ClientVerb::DeltaPoll, keep.map_or(0, SubId::get), body, |out| {
-        for v in views {
-            blob.clear();
-            DeltaCursor::write_opt(&mut blob, v.from);
-            blob.raw(v.spec);
-            let hdr = ControlHeader::naming(ClientVerb::DeltaPoll, v.view, v.reply_layout);
-            append_frame(out, &hdr, blob.as_slice(), None);
-        }
-    })
+    prologue(out, ClientVerb::DeltaPoll, keep.map_or(0, SubId::get));
+    for v in views {
+        // The blob is the cursor's two words, then the spec.
+        let blob_len = DELTA_CURSOR_BYTES + v.spec.len();
+        crate::frame_buf::reserve(out, CTRL_HEADER_SIZE + blob_len);
+        let hdr = ControlHeader::naming(ClientVerb::DeltaPoll, v.view, v.reply_layout);
+        out.extend_from_slice(&frame_head(&hdr, blob_len, false));
+        let (tag, tick) = v.from.map_or((0, 0), DeltaCursor::pair);
+        out.extend_from_slice(&tag.to_le_bytes());
+        out.extend_from_slice(&tick.to_le_bytes());
+        out.extend_from_slice(v.spec);
+    }
 }
 
 /// The subscription id item `item` of a `DELTA_POLL` keeping from `first` is
@@ -335,8 +331,8 @@ impl DeltaPoll<'_> {
 /// whose kept ids would run past `u64::MAX`.
 pub fn decode_delta_poll<'a>(body: &'a [u8], prologue: &ControlHeader) -> Result<DeltaPoll<'a>, String> {
     let items = decode_items(body, 0..body.len(), ClientVerb::DeltaPoll)?
-        .into_iter()
         .map(|c| {
+            let c = c?;
             if c.hdr.target_id == 0 {
                 return Err("DeltaPoll: view id 0 names no view".to_string());
             }
@@ -367,3 +363,7 @@ pub fn decode_delta_poll<'a>(body: &'a [u8], prologue: &ControlHeader) -> Result
 #[cfg(test)]
 #[path = "tests/multi_frame.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "benches/multi_frame.rs"]
+mod bench;

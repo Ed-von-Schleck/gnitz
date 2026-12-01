@@ -1189,7 +1189,10 @@ fn push_txn_families_carry_their_own_schema_and_batch() {
     let payload = one_frame(Request::PushTxn(&families));
 
     let ctrl = peek_control_block(&payload).unwrap();
-    let decoded = gnitz_wire::multi_frame::decode_items(&payload, ctrl.body, ClientVerb::PushTxn).unwrap();
+    let decoded: Vec<_> = gnitz_wire::multi_frame::decode_items(&payload, ctrl.body, ClientVerb::PushTxn)
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
     assert_eq!(decoded.len(), families.len());
     for (fam, want) in decoded.iter().zip(&families) {
         let got = (
@@ -1327,21 +1330,21 @@ fn a_write_within_the_ceiling_is_the_wire_encoders_frame() {
         batch: Arc::clone(batch),
         mode: WireConflictMode::Update,
     };
-    let hdr = ControlHeader::item(ClientVerb::Push, 3.into(), 0, WireConflictMode::Update);
+    let hdr = ControlHeader::naming(ClientVerb::Push, 3.into(), 0);
     for batch in [&rows, &empty] {
         let want = encode_frame(hdr, schema.shape_record(), Some(&**batch));
         assert_eq!(one_frame(push(batch)), want);
     }
     let items: Vec<_> = (families.iter())
-        .map(|f| gnitz_wire::multi_frame::FrameItem {
+        .map(|f| gnitz_wire::multi_frame::PushTxnItem {
             target: f.target,
             conflict_mode: f.mode,
-            basis: gnitz_wire::multi_frame::BLIND,
+            basis: f.basis,
             blob: f.batch.schema().shape_record(),
             data: f.batch.regions(),
         })
         .collect();
     let mut want = Vec::new();
-    gnitz_wire::multi_frame::encode_items(&mut want, ClientVerb::PushTxn, &items);
+    gnitz_wire::multi_frame::encode_push_txn(&mut want, &items);
     assert_eq!(one_frame(Request::PushTxn(&families)), want);
 }

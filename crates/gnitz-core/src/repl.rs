@@ -8,22 +8,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gnitz_wire::ClientVerb;
-use gnitz_wire::repl::{Piece, ReplPoll};
+use gnitz_wire::repl::{Piece, ReplCut, ReplPoll};
 
 use gnitz_wire::FrameBytes;
 
 use crate::connection::{Request, Train};
 use crate::{ClientError, GnitzClient, ProtocolError, Schema, ZSetBatch};
-
-/// What `REPL_OPEN` pinned: a snapshot of every base table and system family,
-/// at replication position `position` of history `history`, durable on the
-/// primary.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ReplCut {
-    pub history: u64,
-    pub snapshot: u64,
-    pub position: u64,
-}
 
 /// The rows one member of a committed zone carries: of a base table, or of a
 /// system family when `target` is below [`gnitz_wire::FIRST_USER_TABLE_ID`].
@@ -152,12 +142,7 @@ impl GnitzClient {
     /// Pin a snapshot at a durable replication position, for a bootstrap.
     pub async fn repl_open(&mut self) -> Result<ReplCut, ClientError> {
         let sent = self.session.submit_header(ClientVerb::ReplOpen, 0, 0, &[]);
-        let hdr = self.wait(sent).await?;
-        Ok(ReplCut {
-            history: hdr.target_id,
-            snapshot: hdr.arg0,
-            position: hdr.arg1,
-        })
+        Ok(ReplCut::read(&self.wait(sent).await?))
     }
 
     /// The zones committed after `poll.after` of `poll.history`. Refused

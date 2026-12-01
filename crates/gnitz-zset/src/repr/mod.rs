@@ -34,7 +34,7 @@ mod writer;
 
 pub use batch::{Batch, MemBatch, RowOrigins, uninit_bytes};
 pub use batch_builder::BatchBuilder;
-pub use batch_wire::{CertifiedBlock, WireCut, WireRows};
+pub use batch_wire::{CertifiedBlock, WireCut, WireRows, append_rows_frame, encode_rows_frame, rows_frame_size};
 pub use merge::merge_consolidated;
 
 pub(crate) use batch::runs_where_zip;

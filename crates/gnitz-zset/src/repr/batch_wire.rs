@@ -11,7 +11,7 @@ use super::writer::DirectWriter;
 use crate::schema::SchemaDescriptor;
 use gnitz_expr::ColumnLocator;
 use gnitz_wire::wal;
-use gnitz_wire::{RowSource, TypeCode};
+use gnitz_wire::{ControlHeader, RowSource, TypeCode};
 use std::ops::Range;
 
 /// One or more rows of a batch as one WAL block: which rows, and the heap
@@ -62,6 +62,34 @@ impl WireRows<'_> {
                 .expect("a sized selection fits the bytes its size reserved"),
         }
     }
+}
+
+/// Write one frame — `hdr`, `blob`, then `rows` as its data block — into the
+/// front of `out`, returning its bytes: [`rows_frame_size`]`(blob, rows)`.
+pub fn encode_rows_frame(out: &mut [u8], hdr: &ControlHeader, blob: &[u8], rows: Option<WireRows<'_>>) -> usize {
+    let block = gnitz_wire::encode_frame_head(out, hdr, blob, rows.is_some());
+    block + rows.map_or(0, |r| r.encode(&mut out[block..]))
+}
+
+/// Append [`encode_rows_frame`]'s frame to `out`.
+pub fn append_rows_frame(out: &mut Vec<u8>, hdr: &ControlHeader, blob: &[u8], rows: Option<WireRows<'_>>) {
+    let (at, len) = (out.len(), rows_frame_size(blob, rows));
+    out.reserve(len);
+    // SAFETY: the `len` bytes are reserved above, and `encode_rows_frame` writes
+    // every one: the control header's fields tile it, the blob follows it, and
+    // a data block is its header, then its regions and heap end to end, each
+    // row of which its writer fills whole (`DirectWriter`).
+    #[allow(clippy::uninit_vec)]
+    unsafe {
+        out.set_len(at + len);
+    }
+    let written = encode_rows_frame(&mut out[at..], hdr, blob, rows);
+    debug_assert_eq!(written, len, "a frame encodes to its size");
+}
+
+/// Bytes of [`encode_rows_frame`]'s frame.
+pub fn rows_frame_size(blob: &[u8], rows: Option<WireRows<'_>>) -> usize {
+    gnitz_wire::CTRL_HEADER_SIZE + blob.len() + rows.map_or(0, |r| r.byte_size())
 }
 
 /// The rows a [`WireRows`] holds, without the batch it borrows:
