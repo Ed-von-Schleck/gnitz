@@ -147,7 +147,7 @@ impl ValueIndex {
 
         for (j, a) in self.aggs.iter().enumerate() {
             // A NULL has no image: MIN/MAX skips it.
-            let runs = delta.runs_without_nulls(a.image.loc.null_bit());
+            let runs = mb.runs_without_nulls(a.image.loc.null_bit());
             let rows = range_rows(&runs);
             out.write_rows(rows, |w| {
                 match &shared {
@@ -159,7 +159,7 @@ impl ValueIndex {
                     }
                     None => self.prefix.write(&mb, &runs, w.pk_mut(), width),
                 }
-                copy_runs::<8>(delta.weight(), w.weight_mut(), &runs, 8);
+                copy_runs::<8>(mb.weight(), w.weight_mut(), &runs, 8);
                 w.null_bmp_mut().fill(0);
                 let (keys, mut cells, blob) = w.pk_and_payload_mut(IMAGE_SLOT..IMAGE_SLOT + has_payload as usize);
                 // The image cells, where the index has them, hold the whole

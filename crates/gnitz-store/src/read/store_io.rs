@@ -10,7 +10,7 @@ use crate::relation::{Cut, Relation, RelationRegistry};
 use crate::storage::Table;
 use gnitz_expr::{ColumnLocator, RowFilter};
 use gnitz_trace::runs::{PkSetGather, ReadCursor, StoredRow, empty_cursor};
-use gnitz_wire::{KeyRange, PkColList, PkKeys, ReadBound};
+use gnitz_wire::{KeyRange, PkColList, PkKeys, ReadBound, RowSource};
 use gnitz_zset::repr::Batch;
 use gnitz_zset::schema::{SchemaDescriptor, pk_keys, project_schema};
 use std::collections::VecDeque;
@@ -358,7 +358,9 @@ fn project_unique(table: &Table, keys: &PkKeys, read: u64, out_schema: &SchemaDe
     let mut out = Batch::with_capacity(out_schema, keys.len());
     for stored in keys.iter().filter_map(|k| table.unique_live_row_at(k)) {
         let (src, row) = stored.source();
-        out.append_projected_row(&locs, src, row, 1);
+        out.begin_row(src.get_pk_bytes(row), 1);
+        out.append_cells_from(&locs, src, row);
+        out.commit_row();
     }
     // One row per key, in ascending key order.
     out.certify_consolidated();

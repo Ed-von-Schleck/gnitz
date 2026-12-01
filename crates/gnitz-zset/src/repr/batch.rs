@@ -67,27 +67,6 @@ pub unsafe fn uninit_bytes(size: usize) -> Vec<u8> {
     buf
 }
 
-/// A fresh arena of `cap` rows under `schema` holding the `count` rows of
-/// `src`, an arena of `src_cap` rows; the rows past `count` are uninitialized.
-fn arena_copy(schema: &SchemaDescriptor, src: &[u8], src_cap: usize, count: usize, cap: usize) -> Vec<u8> {
-    // SAFETY: the copies below write the `count` rows a `Batch` reads.
-    let mut dst = unsafe { uninit_bytes(cap * schema.row_width()) };
-    if src_cap == cap {
-        // Arenas of one capacity hold every region at the same place, so they
-        // copy as one run.
-        let last = schema.num_fixed_regions() - 1;
-        let used = schema.region_start(last, cap) + count * schema.region_stride(last);
-        dst[..used].copy_from_slice(&src[..used]);
-        return dst;
-    }
-    for r in 0..schema.num_fixed_regions() {
-        let len = count * schema.region_stride(r);
-        let (s, d) = (schema.region_start(r, src_cap), schema.region_start(r, cap));
-        dst[d..d + len].copy_from_slice(&src[s..s + len]);
-    }
-    dst
-}
-
 /// Which row of a batch before [`Batch::consolidate_recording`] each row after
 /// it was.
 pub enum RowOrigins {
@@ -164,11 +143,32 @@ impl Batch {
     /// heap starts empty, for [`Self::reserve_blob`] to size.
     pub fn with_capacity(schema: &SchemaDescriptor, rows: usize) -> Self {
         let mut b = Self::empty_with_schema(schema);
-        b.capacity = schema.arena_rows(rows);
-        // SAFETY: a `Batch` reads no row at or past `count`, which is 0.
-        b.data = unsafe { uninit_bytes(b.capacity * schema.row_width()) };
-        b.debug_poison_rows(0..b.capacity);
+        b.set_arena(&[], 0, 0, schema.arena_rows(rows));
         b
+    }
+
+    /// Hold the `count` rows of `src`, an arena of `src_cap` rows, in a fresh
+    /// arena of `cap` rows; the rows past `count` are uninitialized (poisoned
+    /// in debug builds).
+    fn set_arena(&mut self, src: &[u8], src_cap: usize, count: usize, cap: usize) {
+        let schema = &self.schema;
+        // SAFETY: the copies below write the `count` rows a `Batch` reads.
+        let mut dst = unsafe { uninit_bytes(cap * schema.row_width()) };
+        if count == src_cap && count == cap {
+            // Full arenas of one capacity hold every region at the same place,
+            // with no unwritten row between them, so they copy as one run.
+            dst.copy_from_slice(&src[..cap * schema.row_width()]);
+        } else {
+            for r in 0..schema.num_fixed_regions() {
+                let len = count * schema.region_stride(r);
+                let (s, d) = (schema.region_start(r, src_cap), schema.region_start(r, cap));
+                dst[d..d + len].copy_from_slice(&src[s..s + len]);
+            }
+        }
+        self.data = dst;
+        self.capacity = cap;
+        self.count = count;
+        self.debug_poison_rows(count..cap);
     }
 
     /// A batch of `rows` rows, every one written in place by `write_fn` through
@@ -298,10 +298,6 @@ impl Batch {
         self.as_mem_batch().null_bmp()
     }
 
-    /// [`MemBatch::runs_without_nulls`].
-    pub fn runs_without_nulls(&self, mask: u64) -> Vec<(usize, usize)> {
-        self.as_mem_batch().runs_without_nulls(mask)
-    }
     /// [`MemBatch::col_data`].
     #[inline]
     pub fn col_data(&self, pi: usize) -> &[u8] {
@@ -377,11 +373,9 @@ impl Batch {
         if self.count + n <= self.capacity {
             return;
         }
-        let schema = &self.schema;
-        let new_cap = schema.arena_rows((self.capacity * 2).max(8).max(self.count + n));
-        self.data = arena_copy(schema, &self.data, self.capacity, self.count, new_cap);
-        self.capacity = new_cap;
-        self.debug_poison_rows(self.count..new_cap);
+        let cap = self.schema.arena_rows((self.capacity * 2).max(8).max(self.count + n));
+        let src = std::mem::take(&mut self.data);
+        self.set_arena(&src, self.capacity, self.count, cap);
     }
 
     /// In debug builds, fill `rows` of every region with `0xA5`, so reading a row
@@ -395,19 +389,30 @@ impl Batch {
         }
     }
 
-    /// The open row's cell of region `r`, whose cells are `stride` bytes.
+    /// The open row's `width`-byte cell of region `r`, and the heap a German
+    /// cell's long value lands in.
     #[inline(always)]
-    fn row_cell_mut(&mut self, r: usize, stride: usize) -> &mut [u8] {
+    fn row_cell(&mut self, r: usize, width: usize) -> (&mut [u8], &mut Vec<u8>) {
         debug_assert!(self.count < self.capacity, "no row is open: `begin_row` makes its room");
-        let off = self.region_start(r) + self.count * stride;
-        &mut self.data[off..off + stride]
+        debug_assert_eq!(width, self.schema.region_stride(r), "a cell of another width");
+        let off = self.region_start(r) + self.count * width;
+        (&mut self.data[off..off + width], &mut self.blob)
     }
 
-    /// Write `src` into the open row's cell of region `r`. The common widths copy
-    /// at a constant width, a load and a store; any other is a runtime-length copy.
+    /// Payload column `pi`'s cell of the open row, to write whole, and the heap a
+    /// German cell's long value lands in.
+    #[inline(always)]
+    pub(crate) fn open_cell_mut(&mut self, pi: usize) -> (&mut [u8], &mut Vec<u8>) {
+        let r = REG_PAYLOAD_START + pi;
+        self.row_cell(r, self.schema.region_stride(r))
+    }
+
+    /// Write `src`, a whole cell, into the open row's cell of region `r`. The
+    /// common widths copy at a constant width, a load and a store; any other is
+    /// a runtime-length copy.
     #[inline(always)]
     fn put_row_cell(&mut self, r: usize, src: &[u8]) {
-        let dst = self.row_cell_mut(r, src.len());
+        let dst = self.row_cell(r, src.len()).0;
         if let (Ok(d), Ok(s)) = (<&mut [u8; 8]>::try_from(&mut *dst), <&[u8; 8]>::try_from(src)) {
             *d = *s;
         } else if let (Ok(d), Ok(s)) = (<&mut [u8; 16]>::try_from(&mut *dst), <&[u8; 16]>::try_from(src)) {
@@ -417,16 +422,10 @@ impl Batch {
         }
     }
 
-    /// Write `d`, one cell, into payload column `pi` of the open row.
+    /// Write `d`, one whole cell, into payload column `pi` of the open row.
     #[inline(always)]
     pub fn extend_col(&mut self, pi: usize, d: &[u8]) {
-        let r = REG_PAYLOAD_START + pi;
-        debug_assert_eq!(
-            d.len(),
-            self.schema.region_stride(r),
-            "extend_col: a cell of another width"
-        );
-        self.put_row_cell(r, d);
+        self.put_row_cell(REG_PAYLOAD_START + pi, d);
     }
 
     /// [`Self::extend_col`] for a STRING/BLOB column: `content` is encoded into
@@ -440,21 +439,8 @@ impl Batch {
     /// NULL in payload column `pi` of the open row: a zeroed cell under its bit.
     #[inline]
     pub fn put_null(&mut self, pi: usize) {
-        let r = REG_PAYLOAD_START + pi;
-        let width = self.schema.region_stride(r);
-        self.row_cell_mut(r, width).fill(0);
-        self.row_cell_mut(REG_NULL_BMP, FIXED_REGION_BYTES)[pi / 8] |= 1 << (pi % 8);
-    }
-
-    /// Payload column `pi`'s cell of the open row, to write whole, and the heap a
-    /// German cell's long value lands in.
-    #[inline(always)]
-    pub(crate) fn open_cell_mut(&mut self, pi: usize) -> (&mut [u8], &mut Vec<u8>) {
-        let r = REG_PAYLOAD_START + pi;
-        debug_assert!(self.count < self.capacity, "no row is open: `begin_row` makes its room");
-        let width = self.schema.region_stride(r);
-        let off = self.region_start(r) + self.count * width;
-        (&mut self.data[off..off + width], &mut self.blob)
+        self.open_cell_mut(pi).0.fill(0);
+        self.row_cell(REG_NULL_BMP, FIXED_REGION_BYTES).0[pi / 8] |= 1 << (pi % 8);
     }
 
     /// Open a row: its key (exactly `pk_stride` OPK bytes), its weight, and a
@@ -478,10 +464,8 @@ impl Batch {
             self.reserve_rows(1);
         }
         self.put_row_cell(REG_PK, pk_bytes);
-        self.row_cell_mut(REG_WEIGHT, FIXED_REGION_BYTES)
-            .copy_from_slice(&weight.to_le_bytes());
-        self.row_cell_mut(REG_NULL_BMP, FIXED_REGION_BYTES)
-            .copy_from_slice(&null_word.to_le_bytes());
+        self.put_row_cell(REG_WEIGHT, &weight.to_le_bytes());
+        self.put_row_cell(REG_NULL_BMP, &null_word.to_le_bytes());
     }
 
     /// Close the row [`Self::begin_row`] opened.
@@ -807,14 +791,6 @@ impl Batch {
         self.push_ranges(src, ranges, &mut cache);
     }
 
-    /// Append row `row` of `src` at `weight`: its key, then its columns at `locs`
-    /// as this batch's payload columns, in order, a NULL one as a NULL.
-    pub fn append_projected_row<S: RowSource>(&mut self, locs: &[ColumnLocator], src: &S, row: usize, weight: i64) {
-        self.begin_row(src.get_pk_bytes(row), weight);
-        self.append_cells_from(locs, src, row);
-        self.commit_row();
-    }
-
     /// One row per key of `pks`, whole `schema` PKs back to back, each at
     /// `weight`, every payload cell a zeroed non-NULL filler: at `-1`, the
     /// retraction a base table's unique-PK rule resolves by key alone.
@@ -1030,7 +1006,7 @@ impl Batch {
             self.certify_consolidated();
             return;
         }
-        *self = with_picks(|picks| self.consolidated_from(picks));
+        with_picks(|picks| *self = self.consolidated_from(picks));
     }
 
     /// Consolidate this batch: rows that stand in consolidated order are
@@ -1092,32 +1068,31 @@ impl Batch {
         string_heap::heap_is_wasteful(self.dead_heap, self.blob.len())
     }
 
-    /// `self`, or a tight copy when its buffers are not [`is_tight`] for its rows
-    /// — a [`Self::compacted`] one when its heap is wasteful.
+    /// `self`, a wasteful heap [compacted](Self::compacted), or [`Self::shrunk`]
+    /// when its buffers are not [`is_tight`] for its rows.
     pub fn trimmed(mut self) -> Batch {
         if self.heap_is_wasteful() {
-            return self.compacted();
+            self = self.compacted();
         }
         let need = self.schema.arena_rows(self.count) * self.schema.row_width() + self.blob.len();
-        if is_tight(self.data.capacity() + self.blob.capacity(), need) {
-            return self;
+        if is_tight(self.allocated_bytes(), need) {
+            self
+        } else {
+            self.shrunk()
         }
-        Batch::clone(&self)
     }
 
-    /// `self` in buffers of exactly what its rows take, with a wasteful heap
-    /// compacted first. The arena is copied, since its regions start at offsets
-    /// of its capacity; the heap is shrunk in place.
+    /// `self` in buffers of exactly what its rows take, a wasteful heap
+    /// [compacted](Self::compacted). The arena is copied, since its regions
+    /// start at offsets of its capacity; a heap kept is shrunk in place.
     pub fn shrunk(mut self) -> Batch {
         if self.heap_is_wasteful() {
             self = self.compacted();
         }
         let cap = self.schema.arena_rows(self.count);
-        let need = cap * self.schema.row_width();
-        if self.data.capacity() != need {
-            self.data = arena_copy(&self.schema, &self.data, self.capacity, self.count, cap);
-            self.capacity = cap;
-            self.debug_poison_rows(self.count..cap);
+        if self.capacity != cap {
+            let src = std::mem::take(&mut self.data);
+            self.set_arena(&src, self.capacity, self.count, cap);
         }
         self.blob.shrink_to_fit();
         self
@@ -1125,10 +1100,11 @@ impl Batch {
 
     /// A tight copy with every long string relocated, so its heap holds no
     /// dead bytes; a copy left with no rows or no long strings holds no heap
-    /// buffer at all.
+    /// buffer at all. Called once [`Self::heap_is_wasteful`] has measured the
+    /// dead bytes, so the live ones size the new heap.
     fn compacted(&self) -> Batch {
         let (n, mb) = (self.count, self.as_mem_batch());
-        let mut out = Self::write_new(&self.schema, n, self.blob.len(), |w| {
+        let mut out = Self::write_new(&self.schema, n, self.blob.len() - self.dead_heap, |w| {
             copy_ranges(&mb, None, &[(0, n)], w)
         });
         out.inherit_consolidated(self);
@@ -1238,16 +1214,14 @@ impl<'a> MemBatch<'a> {
     /// [`Self::to_batch`] with room for `rows` more rows and `heap` more heap
     /// bytes. The heap is copied verbatim, so its cell offsets still hold.
     pub fn to_batch_with_room(&self, rows: usize, heap: usize) -> Batch {
-        let schema = self.schema;
-        let mut b = Batch::empty_with_schema(schema);
-        let cap = schema.arena_rows(self.count + rows);
-        b.data = arena_copy(schema, self.data, self.cap, self.count, cap);
-        b.blob = Vec::with_capacity(self.blob.len() + heap);
-        b.blob.extend_from_slice(self.blob);
-        b.dead_heap = self.dead_heap;
-        b.capacity = cap;
-        b.count = self.count;
-        b.debug_poison_rows(self.count..cap);
+        let mut b = Batch::empty_with_schema(self.schema);
+        b.set_arena(
+            self.data,
+            self.cap,
+            self.count,
+            self.schema.arena_rows(self.count + rows),
+        );
+        b.adopt_heap(self.blob, self.dead_heap, heap);
         b
     }
 
