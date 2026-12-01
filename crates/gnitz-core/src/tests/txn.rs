@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_support::{kv_rows, kv_schema, wide_rows, wide_schema};
+use crate::test_support::{Peer, client_pair, kv_rows, kv_schema, wide_rows, wide_schema};
 use WireConflictMode::{Error, Update};
 use gnitz_wire::{ColumnDef, TypeCode, payload_u64};
 
@@ -10,21 +10,13 @@ fn del(pk: u64) -> ZSetBatch {
 
 /// `(pk, v, weight)` of a `kv_schema(I64)` batch, sorted.
 fn contents(b: &ZSetBatch) -> Vec<(u64, i64, i64)> {
-    let mut out: Vec<_> = (0..b.len())
-        .map(|i| {
-            (
-                b.pk(i) as u64,
-                payload_u64(&b.view(), i, 0) as i64,
-                b.view().get_weight(i),
-            )
-        })
-        .collect();
+    let mut out = in_order(b);
     out.sort();
     out
 }
 
 /// A read of `tid` in `schema` under `spec` as `buf` sees it, `committed` the
-/// rows a server holds under `spec`: the [split](TxnBuffer::split_read) read,
+/// rows a server holds under `spec`: the [split](split_read) read,
 /// with the server's part answered off `committed` by its bound's keys and
 /// exclusion, and the transaction's partial appended.
 fn read_as_seen(
@@ -35,7 +27,7 @@ fn read_as_seen(
     reply: &Arc<Schema>,
     committed: ZSetBatch,
 ) -> Result<ZSetBatch, ClientError> {
-    let (ask, own) = buf.split_read(tid, schema, spec, reply)?;
+    let (ask, own) = split_read(Some(buf), tid, schema, spec, reply)?;
     let Some(ask) = ask else {
         return Ok(own);
     };
@@ -77,7 +69,20 @@ fn overlay_of(
 
 /// The families COMMIT would ship, in order.
 fn families(buf: &TxnBuffer) -> Vec<&PushFamily> {
-    buf.tables.iter().flat_map(|t| &t.runs).collect()
+    buf.tables.iter().flat_map(|t| t.runs()).collect()
+}
+
+/// A client over no server, with a transaction open: buffered writes send
+/// nothing.
+fn in_txn() -> (GnitzClient, Peer) {
+    let (mut c, peer) = client_pair();
+    c.txn_begin().unwrap();
+    (c, peer)
+}
+
+/// The open transaction's buffer.
+fn buf(c: &mut GnitzClient) -> &mut TxnBuffer {
+    c.txn.as_mut().expect("a transaction is open")
 }
 
 /// [`overlay_of`] every row of an empty committed read.
@@ -254,12 +259,12 @@ fn a_read_without_a_live_op_asks_the_server_for_all_of_it() {
     let s = kv_schema(TypeCode::I64);
     let spec = ReadSpec::all_rows(ReadBound::None);
     let mut buf = TxnBuffer::default();
-    let (ask, own) = buf.split_read(16, &s, spec.clone(), &s).unwrap();
+    let (ask, own) = split_read(Some(&mut buf), 16, &s, spec.clone(), &s).unwrap();
     assert_eq!(ask.as_ref(), Some(&spec), "an untouched relation");
     assert!(own.is_empty());
 
     buf.push(16, kv_rows(&[(1, 10, 0)]), Update, None).unwrap();
-    let (ask, own) = buf.split_read(16, &s, spec.clone(), &s).unwrap();
+    let (ask, own) = split_read(Some(&mut buf), 16, &s, spec.clone(), &s).unwrap();
     assert_eq!(ask.as_ref(), Some(&spec), "only a weight-0 op");
     assert!(own.is_empty());
 }
@@ -269,7 +274,7 @@ fn a_read_without_a_live_op_asks_the_server_for_all_of_it() {
 /// read waits for the next read.
 #[test]
 fn the_read_index_is_built_on_read() {
-    let indexed = |buf: &TxnBuffer| buf.tables.iter().map(|t| t.last_op.len()).sum::<usize>();
+    let indexed = |buf: &TxnBuffer| buf.tables.iter().map(TableWrites::indexed_keys).sum::<usize>();
     let mut buf = TxnBuffer::default();
     buf.push(17, kv_rows(&[(9, 90, 1)]), Error, None).unwrap();
     for pk in 1..=4 {
@@ -306,7 +311,7 @@ fn a_tid_refuses_a_second_layout() {
     let shape: Vec<_> = families(&buf).iter().map(|f| (f.target.tid, f.batch.len())).collect();
     assert_eq!(shape, [(16, 1)], "the refused batch left no trace");
     let spec = ReadSpec::all_rows(ReadBound::None);
-    assert!(buf.split_read(16, &wide, spec, &wide).is_err());
+    assert!(split_read(Some(&mut buf), 16, &wide, spec, &wide).is_err());
 
     // Another tid is independent.
     buf.push(17, wide_row(), Error, None).unwrap();
@@ -392,7 +397,8 @@ fn in_order(b: &ZSetBatch) -> Vec<(u64, i64, i64)> {
 #[test]
 fn live_rows_are_each_written_keys_last_insert() {
     let s = kv_schema(TypeCode::I64);
-    let deletes_blind = |buf: &mut TxnBuffer, tid| buf.table_mut(tid).is_some_and(TableWrites::deletes_blind);
+    let deletes_blind =
+        |buf: &mut TxnBuffer, tid| (buf.table_mut(tid)).is_some_and(|t| t.indexed().1.blind_deletes > 0);
     let mut buf = TxnBuffer::default();
     buf.push(7, kv_rows(&[(4, 40, 2), (1, 10, 1), (3, 30, 1)]), Error, None)
         .unwrap();
@@ -423,7 +429,7 @@ fn live_rows_are_each_written_keys_last_insert() {
     buf.push(7, del(2), Update, None).unwrap();
     buf.release_savepoint(at).unwrap();
 
-    let mut split = |bound| buf.split_read(7, &s, ReadSpec::all_rows(bound), &s).unwrap();
+    let mut split = |bound| split_read(Some(&mut buf), 7, &s, ReadSpec::all_rows(bound), &s).unwrap();
     let (ask, live) = split(ReadBound::None);
     assert_eq!(in_order(&live), [(1, 10, 1), (3, 33, 1), (4, 40, 1), (6, 61, 1)]);
     let written = s.pk_keys([[1], [2], [3], [4], [5], [6]]);
@@ -435,7 +441,7 @@ fn live_rows_are_each_written_keys_last_insert() {
     let (ask, none) = split(ReadBound::PkSet(s.pk_keys([[2], [5]])));
     assert!(ask.is_none() && none.is_empty(), "every key the bound names is written");
 
-    let (ask, _) = buf.split_read(8, &s, ReadSpec::all_rows(ReadBound::None), &s).unwrap();
+    let (ask, _) = split_read(Some(&mut buf), 8, &s, ReadSpec::all_rows(ReadBound::None), &s).unwrap();
     assert_eq!(ask.unwrap().exclude, None);
 }
 
@@ -447,7 +453,14 @@ fn the_own_partial_keeps_what_the_read_keeps() {
     let s = kv_schema(TypeCode::I64);
     // `v > 15`, over the source schema's column indices.
     let over_15 = gnitz_zset_testkit::cmp_all(&[(gnitz_expr::CmpOp::Gt, 1, 15)]).to_blob_bytes();
-    let live = || kv_rows(&[(1, 10, 1), (2, 20, 1), (5, 50, 1), (6, 60, 1)]).into_batch();
+    let mut buf = TxnBuffer::default();
+    buf.push(
+        7,
+        kv_rows(&[(1, 10, 1), (2, 20, 1), (5, 50, 1), (6, 60, 1)]),
+        Update,
+        None,
+    )
+    .unwrap();
     let range = ReadBound::Range(KeyRange::new(PkColList::from_slice(&[0]), &[], 2, 5));
     for (what, bound, predicate, want) in [
         (
@@ -471,12 +484,12 @@ fn the_own_partial_keeps_what_the_read_keeps() {
             predicate,
             sink: ReadSink::all_rows(),
         };
-        let got = own_partial(&s, &spec, live(), &s).unwrap();
+        let (_, got) = split_read(Some(&mut buf), 7, &s, spec, &s).unwrap();
         assert_eq!(in_order(&got), want, "{what}");
     }
     let (keys_only, _) = key_reply(&s);
     let spec = ReadSpec::all_rows(ReadBound::None);
-    assert!(own_partial(&s, &spec, live(), &keys_only).is_err());
+    assert!(split_read(Some(&mut buf), 7, &s, spec, &keys_only).is_err());
 }
 
 /// A descriptor of class `class` under id `tid`, reading the tables `reads`
@@ -505,7 +518,6 @@ fn reach_desc(tid: u64, class: RelClass, reads: &[u64], cascaded_from: &[u64]) -
 #[test]
 fn a_read_is_refused_where_the_transactions_writes_cannot_reach_it() {
     use RelClass::{FedView, Stream, Table, View};
-    let name = |id: u64| format!("s.r{id}");
     // `t2` is reached from `t1`, `t3` from both; `v10` reads `t5`, `v12` `t3`.
     let t2 = reach_desc(2, Table, &[], &[1]);
     let t3 = reach_desc(3, Table, &[], &[1, 2]);
@@ -513,36 +525,51 @@ fn a_read_is_refused_where_the_transactions_writes_cannot_reach_it() {
     let v10 = reach_desc(10, View, &[5], &[]);
     let v12 = reach_desc(12, FedView, &[3], &[1, 2]);
     let s = reach_desc(13, Stream, &[], &[]);
-    let refused = |d: &RelDescriptor, written: &[u64], deleting: &[u64]| unseen_writes(d, written, deleting, name);
+    let statement = Some(ReadBasis { lsn: 1, whole_table: false });
+    let refused = |c: &mut GnitzClient, d: &RelDescriptor| c.txn_refuse_unseen(d).err().map(|e| e.to_string());
 
+    let (mut c, _peer) = in_txn();
+    buf(&mut c).push(5, kv_rows(&[(1, 10, 1)]), Error, None).unwrap();
     for d in [&t2, &t3, &t5, &v12, &s] {
-        assert_eq!(refused(d, &[5], &[]), None, "relation {}, t5 written", d.tid);
+        assert_eq!(refused(&mut c, d), None, "relation {}, t5 written", d.tid);
     }
-    let why = refused(&v10, &[5], &[]).expect("a view over t5");
+    let why = refused(&mut c, &v10).expect("a view over t5");
     assert!(
-        why.contains("view 's.r10'") && why.contains("this transaction has written 's.r5'"),
+        why.contains("view 'relation 10'") && why.contains("this transaction has written 'relation 5'"),
         "{why}"
     );
-    for d in [&t2, &t3, &t5, &v10] {
-        assert_eq!(refused(d, &[1, 2, 3], &[]), None, "relation {}, t1 deleted from", d.tid);
+
+    let (mut c, _peer) = in_txn();
+    for t in [1, 2, 3] {
+        buf(&mut c).push(t, del(1), Update, statement).unwrap();
     }
-    let why = refused(&v12, &[1, 2, 3], &[]).expect("a view over t3, which the cascade wrote");
-    assert!(why.contains("this transaction has written 's.r3'"), "{why}");
+    for d in [&t2, &t3, &t5, &v10] {
+        assert_eq!(refused(&mut c, d), None, "relation {}, t1 deleted from", d.tid);
+    }
+    let why = refused(&mut c, &v12).expect("a view over t3, which the cascade wrote");
+    assert!(why.contains("this transaction has written 'relation 3'"), "{why}");
+
+    let (mut c, _peer) = in_txn();
+    buf(&mut c).push(1, kv_rows(&[(2, 20, 1)]), Error, None).unwrap();
+    for d in [&t2, &t3, &v12] {
+        assert_eq!(refused(&mut c, d), None, "relation {}, t1 inserted into", d.tid);
+    }
+    buf(&mut c).push(1, del(1), Update, None).unwrap();
     for d in [&t2, &t3] {
-        let why = refused(d, &[1], &[1]).expect("reached by the cascade");
-        assert!(why.contains(&format!("table 's.r{}'", d.tid)), "{why}");
+        let why = refused(&mut c, d).expect("reached by the cascade");
+        assert!(why.contains(&format!("table 'relation {}'", d.tid)), "{why}");
         assert!(
-            why.contains("a delete pushed to 's.r1' in this transaction cascades to"),
+            why.contains("a delete pushed to 'relation 1' in this transaction cascades to"),
             "{why}"
         );
     }
-    let why = refused(&v12, &[1], &[1]).expect("reads a table the cascade reaches");
+    let why = refused(&mut c, &v12).expect("reads a table the cascade reaches");
     assert!(
-        why.contains("view 's.r12'") && why.contains("cascades to a table it reads"),
+        why.contains("view 'relation 12'") && why.contains("cascades to a table it reads"),
         "{why}"
     );
     for d in [&t5, &v10, &s] {
-        assert_eq!(refused(d, &[1], &[1]), None, "relation {}, t1 deleted blind", d.tid);
+        assert_eq!(refused(&mut c, d), None, "relation {}, t1 deleted blind", d.tid);
     }
 }
 
@@ -617,7 +644,7 @@ fn a_read_after_a_rollback_sees_no_discarded_row() {
     assert_eq!(overlaid(&mut buf, 16), [(1, 10, 1)]);
     let s = kv_schema(TypeCode::I64);
     let spec = ReadSpec::all_rows(ReadBound::PkSet(s.pk_keys([[1u128], [2], [3]])));
-    let (ask, _) = buf.split_read(16, &s, spec, &s).unwrap();
+    let (ask, _) = split_read(Some(&mut buf), 16, &s, spec, &s).unwrap();
     assert!(
         matches!(ask.unwrap().bound, ReadBound::PkSet(k) if k.len() == 2),
         "only pk 1 is written"

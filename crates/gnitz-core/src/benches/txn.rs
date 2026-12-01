@@ -56,7 +56,7 @@ fn txn_statement_savepoint_bench() {
                         predicate: Vec::new(),
                         sink,
                     };
-                    std::hint::black_box(buf.split_read(1, &s, spec, &reply).unwrap());
+                    std::hint::black_box(split_read(Some(&mut buf), 1, &s, spec, &reply).unwrap());
                     let row = crate::test_support::kv_rows(&[(pk, 1, 1)]);
                     let basis = read.then_some(ReadBasis { lsn: pk, whole_table: false });
                     buf.push(1, row, WireConflictMode::Error, basis).unwrap();
