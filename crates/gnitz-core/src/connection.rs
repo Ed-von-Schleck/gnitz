@@ -377,9 +377,12 @@ impl Inbox {
         self.pending.len() + self.syncing.len()
     }
 
-    /// Fail every unanswered request, and the pushed train being read, with `why`.
+    /// Fail every unanswered request with `why`, and drop the pushed train
+    /// being read. What completed before stands: a subscription stays at its
+    /// last whole train, and learns of `why` from the next sync, as a request.
     fn fail_all(&mut self, why: &ClientError) {
-        for mut slot in self.pending.drain(..).chain(self.pushed.take()) {
+        self.pushed = None;
+        for mut slot in self.pending.drain(..) {
             slot.fail(why.clone(), &mut self.polls);
         }
         for (mut to, _) in self.syncing.drain(..) {

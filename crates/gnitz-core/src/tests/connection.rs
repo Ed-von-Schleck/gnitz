@@ -870,11 +870,13 @@ fn a_train_cut_off_by_a_sync_parks_nothing() {
     assert!(s.take_pushed(sub).is_err(), "nobody holds it");
 }
 
-/// A connection lost in the middle of a pushed train ends its subscription.
+/// A connection lost in the middle of a pushed train drops the train alone:
+/// its subscription stays at its last whole train, and the next sync ends it.
 #[test]
-fn a_train_cut_off_by_the_connection_ends_its_subscription() {
+fn a_train_cut_off_by_the_connection_is_dropped() {
     let (mut s, peer) = pair();
     let sub = subscribe(&mut s, &peer);
+    let (_, at) = s.take_pushed(sub).expect("held");
     let synced = s.submit_sync(&[sub], Duration::ZERO);
     let mut head = framed(&pushed_marker(40, sub));
     head.extend(framed(&delta_frame(40, Some(&batch_a(&[1])), None)));
@@ -884,8 +886,10 @@ fn a_train_cut_off_by_the_connection_ends_its_subscription() {
         await_reply(&mut s, synced),
         Err(ClientError::ConnectionLost(_))
     ));
-    assert!(s.inbox.polls.reading.is_empty());
-    assert!(matches!(s.take_pushed(sub), Err(ClientError::ConnectionLost(_))));
+    assert!(s.inbox.pushed.is_none() && s.inbox.polls.reading.is_empty());
+    assert!(matches!(s.take_pushed(sub), Ok((b, c)) if b.is_empty() && c == at));
+    let next = s.submit_sync(&[sub], Duration::ZERO);
+    assert!(matches!(await_reply(&mut s, next), Err(ClientError::ConnectionLost(_))));
 }
 
 /// A released subscription parks nothing pushed for it afterwards, so the next
