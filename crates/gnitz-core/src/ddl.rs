@@ -7,7 +7,7 @@ use std::sync::Arc;
 use gnitz_wire::{
     Circuit, CircuitRow, ColTabRow, ColTabSlot, ColumnDef, FkRef, IdxTabRow, IdxTabSlot, KeyRange, PkColList,
     RELTAB_PAY_NAME, RELTAB_PAY_SCHEMA_ID, ReadBound, ReadSpec, SchemaTabRow, SysFamily, SysRow, TableProps,
-    TableTabRow, ViewParts, ViewProps, ViewTabRow, payload_bytes, payload_str, payload_u64,
+    TableTabRow, ViewParts, ViewProps, ViewTabRow, payload_bytes, payload_u64,
 };
 
 use crate::catalog::{CATALOG_FAMILIES, Catalog, idx_rows};
@@ -147,19 +147,6 @@ impl DdlBundle {
         self.0[family.index()].get_or_insert_with(|| ZSetBatch::new(sys_schema(family)))
     }
 
-    /// Each family written, with its rows.
-    fn families(&self) -> impl Iterator<Item = (SysFamily, &ZSetBatch)> {
-        SysFamily::ALL
-            .into_iter()
-            .zip(&self.0)
-            .filter_map(|(f, b)| Some((f, b.as_ref()?)))
-    }
-
-    /// Whether no family was written.
-    fn is_empty(&self) -> bool {
-        self.0.iter().all(Option::is_none)
-    }
-
     /// `scanned`'s row `i`, a stored `family` row, at `-1`.
     fn retract(&mut self, family: SysFamily, scanned: &ZSetBatch, i: usize) {
         self.batch(family).copy_row_at(scanned, i, -1);
@@ -168,63 +155,6 @@ impl DdlBundle {
     /// `row` at `weight`, in its own family's batch.
     fn put<R: SysRow>(&mut self, row: &R, weight: i64) {
         row.write(&mut self.batch(R::FAMILY).builder(), weight);
-    }
-
-    /// The relations whose descriptor the bundle changes: every row names its
-    /// relation in its leading key column, an index row in `owner_id`; and a
-    /// foreign key column's row names the table it references, whose
-    /// descriptor lists the keys referencing it.
-    fn relations_written(&self) -> HashSet<u64> {
-        let mut ids = HashSet::new();
-        for (family, rows) in self.families() {
-            let rows = rows.view();
-            for i in 0..rows.len() {
-                ids.insert(match family {
-                    SysFamily::Index => payload_u64(&rows, i, IdxTabSlot::owner_id as usize),
-                    _ => gnitz_wire::sys_leading_id(rows.get_pk_bytes(i)),
-                });
-                if family == SysFamily::Column {
-                    ids.insert(payload_u64(&rows, i, ColTabSlot::fk_table_id as usize));
-                }
-            }
-        }
-        ids
-    }
-
-    /// Each view the bundle retracts, with the name it writes it back under
-    /// — a rename — or `None` — a drop.
-    pub(crate) fn views_moved(&self) -> Vec<(u64, Option<String>)> {
-        let Some(b) = &self.0[SysFamily::View.index()] else {
-            return Vec::new();
-        };
-        let b = b.view();
-        let vid = |i| gnitz_wire::sys_leading_id(b.get_pk_bytes(i));
-        (0..b.len())
-            .filter(|&i| b.get_weight(i) < 0)
-            .map(vid)
-            .map(|v| {
-                let new = b.live_rows().find(|&j| vid(j) == v).map(|j| {
-                    payload_str(&b, j, RELTAB_PAY_NAME)
-                        .expect("a bundle this client built names its views")
-                        .into_owned()
-                });
-                (v, new)
-            })
-            .collect()
-    }
-
-    /// Whether `self` and `other` hold the same Z-set, family for family: their
-    /// difference consolidates to nothing.
-    fn same_rows(self, other: &DdlBundle) -> bool {
-        self.0.into_iter().zip(&other.0).all(|pair| match pair {
-            (None, None) => true,
-            (Some(rows), Some(theirs)) => {
-                let mut diff = rows.into_batch().negated();
-                diff.append_ranges(&theirs.view(), &[(0, theirs.len())]);
-                diff.into_consolidated().is_empty()
-            }
-            _ => false,
-        })
     }
 }
 
@@ -298,8 +228,9 @@ impl ViewBundle {
                 )
             };
 
-            // A foreign key constrains a base table, not a view.
-            append_col_rows(b, vid, pv.schema.columns(), &BTreeMap::new());
+            for (i, cd) in pv.schema.columns().iter().enumerate() {
+                b.put(&ColTabRow::of(vid, i as u64, cd, None), 1);
+            }
             let circuit = circuit.encode();
             b.put(
                 &CircuitRow {
@@ -426,19 +357,50 @@ impl GnitzClient {
     // ── Schemas and relations ──────────────────────────────────────────────
 
     /// Commit `bundle` as one DDL zone; refused inside a transaction. One that
-    /// holds no row opens no zone.
+    /// holds no row opens no zone. Then every kept descriptor naming a
+    /// relation it wrote leaves `kept`, and the mirror hears of every view it
+    /// retracts.
     async fn commit_ddl(&mut self, bundle: DdlBundle) -> Result<(), ClientError> {
         if self.txn.is_some() {
             return Err(ClientError::from("DDL is not allowed inside a transaction"));
         }
-        if bundle.is_empty() {
+        let families: Vec<_> = (SysFamily::ALL.into_iter().zip(&bundle.0))
+            .filter_map(|(f, b)| Some((f, b.as_ref()?)))
+            .collect();
+        if families.is_empty() {
             return Ok(());
         }
-        let families: Vec<_> = bundle.families().collect();
         self.ack(Request::DdlTxn(&families)).await?;
-        let written = bundle.relations_written();
-        self.kept.retain(|_, rel| !written.contains(&rel.tid));
-        self.ddl_committed(&bundle).await;
+        // Every row names its relation in its leading key column, an index row
+        // in `owner_id`; and a foreign key column's row names the table it
+        // references, whose descriptor lists the keys referencing it.
+        let mut written = HashSet::new();
+        for (family, rows) in &families {
+            let rows = rows.view();
+            for i in 0..rows.len() {
+                written.insert(match family {
+                    SysFamily::Index => payload_u64(&rows, i, IdxTabSlot::owner_id as usize),
+                    _ => gnitz_wire::sys_leading_id(rows.get_pk_bytes(i)),
+                });
+                if *family == SysFamily::Column {
+                    written.insert(payload_u64(&rows, i, ColTabSlot::fk_table_id as usize));
+                }
+            }
+        }
+        // A descriptor also lists its foreign key children, a view's sources
+        // and the tables cascading into it, so a write to any of those changes
+        // it too.
+        self.kept.retain(|_, rel| {
+            let reach = &rel.reach;
+            !(std::iter::once(&rel.tid))
+                .chain(reach.children.iter().map(|c| &c.child))
+                .chain(&reach.reads)
+                .chain(&reach.cascaded_from)
+                .any(|t| written.contains(t))
+        });
+        if let Some(views) = &bundle.0[SysFamily::View.index()] {
+            self.ddl_committed(views).await;
+        }
         Ok(())
     }
 
@@ -472,20 +434,21 @@ impl GnitzClient {
         let [schemas, views, tables] = self
             .sys_cut([SysFamily::Schema, SysFamily::View, SysFamily::Table], ReadBound::None)
             .await?;
-        let mut dropped = Vec::new();
+        let mut b = DdlBundle::default();
+        let mut ids = Vec::new();
         for name in names {
             let name = gnitz_wire::canonical_identifier(name)?;
             match schema_row(&schemas, &name) {
-                Some(row) if dropped.contains(&row) => {}
-                Some(row) => dropped.push(row),
+                Some((_, id)) if ids.contains(&id) => {}
+                Some((i, id)) => {
+                    ids.push(id);
+                    b.retract(SysFamily::Schema, &schemas, i);
+                }
                 None if if_exists => {}
                 None => return Err(not_found("schema", name)),
             }
         }
-
-        let mut b = DdlBundle::default();
         if cascade {
-            let ids: Vec<u64> = dropped.iter().map(|&(_, id)| id).collect();
             for (family, scanned) in [(SysFamily::View, views), (SysFamily::Table, tables)] {
                 let scanned_rows = scanned.view();
                 for i in scanned_rows.live_rows() {
@@ -494,9 +457,6 @@ impl GnitzClient {
                     }
                 }
             }
-        }
-        for (at, _) in dropped {
-            b.retract(SysFamily::Schema, &schemas, at);
         }
         self.commit_ddl(b).await
     }
@@ -536,7 +496,13 @@ impl GnitzClient {
         let index_names = inline_index_names(table, schema.columns(), unique_indexes, live)?;
 
         let mut b = DdlBundle::default();
-        append_col_rows(&mut b, new_tid, schema.columns(), fks);
+        for (i, cd) in schema.columns().iter().enumerate() {
+            let fk = fks.get(&i).map(|&fk| FkRef {
+                table_id: bind_pending(fk.table_id, new_tid),
+                ..fk
+            });
+            b.put(&ColTabRow::of(new_tid, i as u64, cd, fk), 1);
+        }
         b.put(&TableTabRow::of(new_tid, schema_id, table.name(), pk, *props), 1);
         for (k, spec) in unique_indexes.iter().enumerate() {
             b.put(
@@ -601,13 +567,19 @@ impl GnitzClient {
                 // The definition says how the body was spelled, which is no
                 // part of what the view is: another spelling of the same body
                 // is the same view, and keeps the standing definition.
-                let mut want = DdlBundle::default();
-                bundle.put_rows(&mut want, &row.definition, schema_id, base);
-                let mut standing = DdlBundle::default();
-                for (family, rows) in families.into_iter().zip([views, columns, circuits]) {
-                    standing.0[family.index()] = Some(rows);
+                let mut diff = DdlBundle::default();
+                bundle.put_rows(&mut diff, &row.definition, schema_id, base);
+                for (family, standing) in families.into_iter().zip([&views, &columns, &circuits]) {
+                    for i in standing.view().live_rows() {
+                        diff.retract(family, standing, i);
+                    }
                 }
-                if want.same_rows(&standing) {
+                if diff
+                    .0
+                    .into_iter()
+                    .flatten()
+                    .all(|b| b.into_batch().into_consolidated().is_empty())
+                {
                     return Ok(vid);
                 }
                 (schema_id, self.ack(Request::AllocIds(n_views)).await?)
@@ -802,18 +774,6 @@ impl GnitzClient {
         Ok(std::array::from_fn(|_| {
             replies.next().expect("one reply per scan").batch
         }))
-    }
-}
-
-/// Append one `COL_TAB` row per column of `owner_id`, at `+1`, each carrying
-/// its target in `fks`, `owner_id` the first of its bundle's run.
-fn append_col_rows(b: &mut DdlBundle, owner_id: u64, columns: &[ColumnDef], fks: &BTreeMap<usize, FkRef>) {
-    for (i, cd) in columns.iter().enumerate() {
-        let fk = fks.get(&i).map(|&fk| FkRef {
-            table_id: bind_pending(fk.table_id, owner_id),
-            ..fk
-        });
-        b.put(&ColTabRow::of(owner_id, i as u64, cd, fk), 1);
     }
 }
 

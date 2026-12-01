@@ -327,14 +327,10 @@ impl Batch {
     pub fn live_rows(&self) -> impl Iterator<Item = usize> {
         self.as_mem_batch().live_rows()
     }
-    /// Indices of the retracted rows — those at negative weight.
+    /// [`MemBatch::retracted_rows`].
     #[inline]
     pub fn retracted_rows(&self) -> impl Iterator<Item = usize> {
-        self.as_mem_batch()
-            .weights()
-            .enumerate()
-            .filter(|&(_, w)| w < 0)
-            .map(|(i, _)| i)
+        self.as_mem_batch().retracted_rows()
     }
     /// Apply `f` to every row's weight in place. Generic so the per-epoch
     /// callers (negate, delta doubling) monomorphize to a tight loop. The
@@ -1430,6 +1426,10 @@ impl<'a> MemBatch<'a> {
     /// batch asserts.
     pub fn live_rows(&self) -> impl Iterator<Item = usize> + use<'a> {
         self.weights().enumerate().filter(|&(_, w)| w > 0).map(|(i, _)| i)
+    }
+    /// Indices of the retracted rows — those at negative weight.
+    pub fn retracted_rows(&self) -> impl Iterator<Item = usize> + use<'a> {
+        self.weights().enumerate().filter(|&(_, w)| w < 0).map(|(i, _)| i)
     }
     #[inline(always)]
     pub(crate) fn get_col_ptr(&self, row: usize, payload_col: usize, col_size: usize) -> &'a [u8] {

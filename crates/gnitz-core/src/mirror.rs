@@ -40,14 +40,13 @@ use std::time::Duration;
 
 use crate::client::GnitzClient;
 use crate::connection::{DeltaPoll, RawBlock, RelDescriptor, ScanReply};
-use crate::ddl::DdlBundle;
 use crate::error::ClientError;
 use crate::host::{BoxFut, Host, Pending, Sent, offload};
 use crate::{RelName, Schema, ZSetBatch};
 use gnitz_foundation::sync::lock;
 use gnitz_wire::Target;
 use gnitz_wire::multi_frame::{DeltaCursor, DeltaPollItem, SubId};
-use gnitz_wire::{RelClass, WireStatus};
+use gnitz_wire::{RelClass, ViewTabRow, WireStatus};
 
 // ---------------------------------------------------------------------------
 // The store
@@ -702,36 +701,37 @@ impl GnitzClient {
             .await
     }
 
-    /// After this client's own `bundle` committed, for each view it retracted:
-    /// a mirrored view the bundle wrote back under a new name is rebound under
+    /// After this client's own DDL committed, for each view its `views` rows
+    /// retract: a mirrored view written back under a new name is rebound under
     /// it; the copy of every other is dropped.
-    pub(crate) async fn ddl_committed(&mut self, bundle: &DdlBundle) {
+    pub(crate) async fn ddl_committed(&mut self, views: &ZSetBatch) {
         let Some(m) = self.mirror.as_deref() else {
             return;
         };
-        let moved = bundle.views_moved();
-        let mut dropped: Vec<u64> = Vec::new();
-        let mut renamed = Vec::new();
-        for (v, new) in moved {
-            match (m.views.get(&v), new) {
-                (Some(view), Some(new)) => renamed.push(MirroredView {
-                    name: view
-                        .name
-                        .sibling(&new)
-                        .expect("a bundle this client built names its views"),
-                    ..view.clone()
-                }),
-                _ => dropped.push(v),
+        let rows = views.view();
+        let vid = |i| gnitz_wire::sys_leading_id(rows.get_pk_bytes(i));
+        let moved: Vec<(u64, Option<MirroredView>)> = rows
+            .retracted_rows()
+            .map(vid)
+            .map(|v| {
+                let renamed = m.views.get(&v).and_then(|view| {
+                    let j = rows.live_rows().find(|&j| vid(j) == v)?;
+                    Some(MirroredView {
+                        name: (ViewTabRow::read(&rows, j).and_then(|new| view.name.sibling(&new.name)))
+                            .expect("a bundle this client built names its views"),
+                        ..view.clone()
+                    })
+                });
+                (v, renamed)
+            })
+            .collect();
+        for (v, renamed) in moved {
+            if let Some(entry) = renamed
+                && self.bind(entry).await.is_ok()
+            {
+                continue;
             }
-        }
-        for v in dropped {
             let _ = self.forget_view(v).await;
-        }
-        for entry in renamed {
-            let tid = entry.desc.tid;
-            if self.bind(entry).await.is_err() {
-                let _ = self.forget_view(tid).await;
-            }
         }
     }
 
