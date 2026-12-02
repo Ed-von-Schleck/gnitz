@@ -9,7 +9,7 @@ use std::ops::Range;
 use gnitz_wire::{FixedInt, KeyRange, PkKeys, TypeCode};
 
 use crate::map::{Emit, EmitStore};
-use crate::morsel::{Evaluator, MorselOut, NULL_WORDS_PER_REG};
+use crate::morsel::{EVERY_ROW, Evaluator, MorselOut};
 use crate::program::ReadAs;
 use crate::range::RangeMembership;
 #[cfg(test)]
@@ -62,17 +62,11 @@ impl LogicalProgram {
             _ => return Err(ExprValidateErr::OutputRoleMismatch),
         };
         let prog = self.resolve_program(schema, ReadAs::Value, on_error)?;
-        let class = match (self.is_str(r), prog.is_u64(r.0)) {
-            (true, _) => ResultClass::Str,
-            (false, true) => ResultClass::Unsigned,
-            (false, false) => ResultClass::Signed,
-        };
-        let source = source.map(|s| (s.0 as usize, prog.is_u64(s.0)));
         Ok(ScalarEval {
             ev: Evaluator::new(prog),
             result_reg: r.0 as usize,
-            class,
-            source,
+            is_str: self.is_str(r),
+            source: source.map(|s| s.0 as usize),
         })
     }
 }
@@ -187,7 +181,6 @@ impl RowFilter {
         words.resize(n.div_ceil(64), 0);
         // The walk and the exclusion first, so a verdict is cut to them in its
         // own morsel, while the morsel's registers can still say what reached it.
-        let walks = walk.is_some() || exclude.is_some();
         words.fill(u64::MAX);
         if let Some(w) = walk {
             w.and_into(mb, rows.clone(), words);
@@ -200,22 +193,12 @@ impl RowFilter {
         };
         let r = *result_reg;
         ev.eval_morsels(mb, rows.start, n, |rel_start, mo| {
-            let span = &mut words[rel_start / 64..][..mo.rows().div_ceil(64)];
-            let mut walked = [u64::MAX; NULL_WORDS_PER_REG];
-            if walks {
-                walked[..span.len()].copy_from_slice(span);
+            let span = &mut words[rel_start / 64..][..mo.rows.div_ceil(64)];
+            // Read while `span` is still the walk and the exclusion alone.
+            if failure.is_none() {
+                *failure = mo.first_failure(r, span).map(|(_, e)| e);
             }
-            mo.filter_words(r, span);
-            if walks {
-                for (v, &w) in span.iter_mut().zip(&walked) {
-                    *v &= w;
-                }
-            }
-            if mo.raised() && failure.is_none() {
-                let first = (mo.fail_words(r).zip(walked).enumerate())
-                    .find_map(|(w, (f, k))| (f & k != 0).then(|| w * 64 + (f & k).trailing_zeros() as usize));
-                *failure = first.map(|i| mo.failure(r, i));
-            }
+            mo.and_verdicts(r, span);
         });
         words
     }
@@ -241,21 +224,14 @@ fn clear_excluded(keys: &PkKeys, mb: &dyn BatchView, rows: Range<usize>, words: 
 // ScalarEval
 // ---------------------------------------------------------------------------
 
-/// How a scalar's result register reads back.
-#[derive(Clone, Copy)]
-enum ResultClass {
-    Signed,
-    Unsigned,
-    Str,
-}
-
 /// A scalar expression: one value per row.
 pub struct ScalarEval {
     ev: Evaluator,
     result_reg: usize,
-    class: ResultClass,
-    /// The register the result converts, and whether it reads as unsigned.
-    source: Option<(usize, bool)>,
+    /// Whether the result is a string; otherwise an integer, or a float's image.
+    is_str: bool,
+    /// The register the result converts.
+    source: Option<usize>,
 }
 
 /// Why a [`ScalarEval`] refused a row.
@@ -271,18 +247,11 @@ pub enum Refusal {
 impl ScalarEval {
     /// Why the first row of `out` the evaluator refuses is refused: a failure
     /// the source does not carry is the conversion's own.
-    fn refused(source: Option<(usize, bool)>, result: usize, out: &MorselOut<'_>) -> Option<Refusal> {
-        let value = |src: usize, unsigned: bool, i: usize| {
-            let v = out.reg_values(src)[i];
-            Refusal::OutOfRange(if unsigned { i128::from(v as u64) } else { i128::from(v) })
-        };
-        if !out.raised() {
-            return None;
-        }
-        let i = out.first_failed(result)?;
+    fn refused(source: Option<usize>, result: usize, out: &MorselOut<'_>) -> Option<Refusal> {
+        let (i, e) = out.first_failure(result, EVERY_ROW)?;
         Some(match source {
-            Some((src, unsigned)) if !out.failed(src, i) => value(src, unsigned, i),
-            _ => Refusal::Failed(out.failure(result, i)),
+            Some(src) if !out.failed(src, i) => Refusal::OutOfRange(out.int_values(src)(i)),
+            _ => Refusal::Failed(e),
         })
     }
 
@@ -290,7 +259,7 @@ impl ScalarEval {
     /// value of the first row the conversion refused, `f` having seen the rows
     /// of every morsel before it.
     pub fn for_each(&mut self, mb: &dyn BatchView, mut f: impl FnMut(ScalarCell<'_>)) -> Result<(), Refusal> {
-        let (r, class, source) = (self.result_reg, self.class, self.source);
+        let (r, is_str, source) = (self.result_reg, self.is_str, self.source);
         let mut res = Ok(());
         self.ev.eval_morsels(mb, 0, mb.row_count(), |_, out| {
             if res.is_err() {
@@ -300,21 +269,13 @@ impl ScalarEval {
                 res = Err(v);
                 return;
             }
-            let rows = 0..out.rows();
+            let rows = 0..out.rows;
             let some = |i| !out.is_null(r, i);
-            match class {
-                ResultClass::Str => rows.for_each(|i| f(ScalarCell::Str(some(i).then(|| out.str_bytes(r, i))))),
-                class => {
-                    let vals = out.reg_values(r);
-                    let unsigned = matches!(class, ResultClass::Unsigned);
-                    rows.for_each(|i| {
-                        let x = vals[i];
-                        f(ScalarCell::Int(some(i).then(|| match unsigned {
-                            true => i128::from(x as u64),
-                            false => i128::from(x),
-                        })))
-                    })
-                }
+            if is_str {
+                rows.for_each(|i| f(ScalarCell::Str(some(i).then(|| out.str_bytes(r, i)))))
+            } else {
+                let vals = out.int_values(r);
+                rows.for_each(|i| f(ScalarCell::Int(some(i).then(|| vals(i)))))
             }
         });
         res
@@ -335,8 +296,8 @@ impl ScalarEval {
         tc: TypeCode,
     ) -> Result<(), Refusal> {
         let (reg, source) = (self.result_reg, self.source);
-        let store = match (self.class, tc) {
-            (ResultClass::Str, _) => EmitStore::Str,
+        let store = match (self.is_str, tc) {
+            (true, _) => EmitStore::Str,
             (_, TypeCode::F64) => EmitStore::W8,
             (_, TypeCode::F32) => EmitStore::F32,
             _ => EmitStore::int(

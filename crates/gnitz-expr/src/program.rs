@@ -216,6 +216,19 @@ impl CmpOp {
             CmpOp::Eq | CmpOp::Ne => self,
         }
     }
+
+    /// Over a total order, `x OP y` ⟺ `(x.cmp(y) == ord) != negated`.
+    pub(crate) fn as_ordering(self) -> (std::cmp::Ordering, bool) {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        match self {
+            CmpOp::Eq => (Equal, false),
+            CmpOp::Ne => (Equal, true),
+            CmpOp::Gt => (Greater, false),
+            CmpOp::Le => (Greater, true),
+            CmpOp::Lt => (Less, false),
+            CmpOp::Ge => (Less, true),
+        }
+    }
 }
 
 gnitz_wire::wire_enum! {

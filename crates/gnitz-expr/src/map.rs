@@ -4,7 +4,7 @@
 
 use gnitz_wire::{FixedInt, TypeCode};
 
-use crate::morsel::{Evaluator, MorselOut};
+use crate::morsel::{EVERY_ROW, Evaluator};
 use crate::program::{ReadAs, locate_col};
 use crate::{
     BatchView, ColKind, ColumnLocator, EvalError, ExprValidateErr, LogicalInstr, LogicalProgram, MapTarget,
@@ -196,19 +196,15 @@ impl MapEval {
             for e in &*emits {
                 out.emit(e, dst.slot_mut(e.slot), row0);
             }
-            if out.raised() && failure.is_none() {
-                *failure = first_failure(out, emits);
+            // The first evaluation error that reaches an emit, in slot order.
+            if failure.is_none() {
+                *failure = emits
+                    .iter()
+                    .find_map(|e| out.first_failure(e.reg, EVERY_ROW))
+                    .map(|(_, e)| e);
             }
         });
     }
-}
-
-/// The first evaluation error that reaches an emit of `out`, in slot order.
-#[inline(never)]
-fn first_failure(out: &MorselOut<'_>, emits: &[Emit]) -> Option<EvalError> {
-    emits
-        .iter()
-        .find_map(|e| out.first_failed(e.reg).map(|i| out.failure(e.reg, i)))
 }
 
 #[cfg(test)]

@@ -22,36 +22,9 @@ use crate::{
     BatchView, CalendarOp, CmpOp, FloatArithOp, Instr, LogicalInstr as L, Reg, ResolvedProgram, TrimMode, calendar,
 };
 use gnitz_wire::{
-    FixedInt, FloatText, Heap, compare_german_strings, date_bytes, german_string_content, german_string_heap,
-    german_string_inline, low_bits_mask, null_word_get, scaled_bytes, timestamp_bytes,
+    FixedInt, FloatText, Heap, VALUE_TEXT_MAX, compare_german_strings, date_bytes, german_string_content,
+    german_string_heap, german_string_inline, low_bits_mask, null_word_get, scaled_bytes, timestamp_bytes,
 };
-
-/// Integer-cast bounds for the target type: the signed-source window `[lo, hi]`
-/// and the unsigned-source ceiling `hi_u`. Only U64 needs the two to differ —
-/// its `hi` is clamped to `i64::MAX` because the signed test runs in i64.
-fn int_cast_bounds(fi: FixedInt) -> (i64, i64, u64) {
-    let (lo, hi) = fi.range();
-    (lo as i64, hi.min(i64::MAX as i128) as i64, hi as u64)
-}
-
-/// The half-open window `[lo, hi)` a whole-valued f64 must lie in to be a
-/// value of `fi`. Half-open at every width: a whole `t < 2^k` is exactly
-/// `t <= 2^k - 1`, and it avoids naming `2^63-1`/`2^64-1`, neither of which
-/// is representable in f64. Both bounds are powers of two, so they are exact.
-fn float_int_window(fi: FixedInt) -> (f64, f64) {
-    let (lo, hi) = fi.range();
-    (lo as f64, (hi + 1) as f64)
-}
-
-/// The float→integer cast: `x` rounded to the nearest integer, ties to even, as
-/// PostgreSQL's `rint` does, then range-checked in f64 against `window` (from
-/// [`float_int_window`]). NaN fails every comparison and so the check, as ±∞
-/// and an out-of-range value do. `unsigned` reads the value as a U64's bits.
-#[inline(always)]
-fn float_to_int(x: f64, (lo, hi): (f64, f64), unsigned: bool) -> Option<i64> {
-    let t = x.round_ties_even();
-    (t >= lo && t < hi).then_some(if unsigned { t as u64 as i64 } else { t as i64 })
-}
 
 pub(crate) const MORSEL: usize = 256;
 const _: () = assert!(MORSEL.is_multiple_of(64), "a morsel owns whole bitmap words");
@@ -210,7 +183,7 @@ impl Evaluator {
                     .all(|(r, reg)| prog.may_null(r as u16) || reg.nulls == [0; NULL_WORDS_PER_REG]),
                 "a null word was written outside null_regs",
             );
-            f(rel_start, &MorselOut { prog, scratch, bufs, m, raised });
+            f(rel_start, &MorselOut { prog, scratch, bufs, rows: m });
         }
     }
 
@@ -251,7 +224,7 @@ impl EvalScratch {
             let r = &mut regs[dst as usize];
             r.lanes.fill(val);
             if prog.needs_bool_pack(dst) {
-                pack_lanes(level, NULL_WORDS_PER_REG, r);
+                simd::truthy_bits(level, &r.lanes, &mut r.bools);
             }
         }
         for &(dst, off, len) in &prog.const_str_regs {
@@ -274,42 +247,23 @@ pub(crate) struct MorselOut<'a> {
     prog: &'a ResolvedProgram,
     scratch: &'a EvalScratch,
     bufs: Regions<'a>,
-    m: usize,
-    /// Whether an evaluation error reached a register in this morsel: none can
-    /// under [`crate::OnEvalError::Null`].
-    raised: bool,
+    /// How many rows this morsel covers (always ≥ 1).
+    pub(crate) rows: usize,
 }
 
-impl MorselOut<'_> {
-    /// How many rows this morsel covers (always ≥ 1).
-    #[inline(always)]
-    pub(crate) fn rows(&self) -> usize {
-        self.m
-    }
+/// A [`MorselOut::first_failure`] mask that admits every row.
+pub(crate) const EVERY_ROW: &[u64] = &[u64::MAX; NULL_WORDS_PER_REG];
 
-    /// Register `reg` as a filter verdict, one bit per row into `out`: set where
-    /// the value is true and not NULL. Bits past the morsel's last row are
+impl MorselOut<'_> {
+    /// AND register `reg` as a filter verdict into `out`, one bit per row: set
+    /// where the value is true and not NULL. Bits past the morsel's last row are
     /// undefined.
-    pub(crate) fn filter_words(&self, reg: usize, out: &mut [u64]) {
-        debug_assert_eq!(out.len(), self.m.div_ceil(64), "one bit per row");
+    pub(crate) fn and_verdicts(&self, reg: usize, out: &mut [u64]) {
+        debug_assert_eq!(out.len(), self.rows.div_ceil(64), "one bit per row");
         let r = &self.scratch.regs[reg];
         for (w, word) in out.iter_mut().enumerate() {
-            *word = r.bools[w] & !r.nulls[w];
+            *word &= r.bools[w] & !r.nulls[w];
         }
-    }
-
-    /// Whether an evaluation error reached any register in this morsel.
-    #[inline(always)]
-    pub(crate) fn raised(&self) -> bool {
-        self.raised
-    }
-
-    /// Register `reg`'s failure words for this morsel's rows: bit `i` set where
-    /// an evaluation error reaches row `i`'s value. Bits past the morsel's last
-    /// row are cleared.
-    pub(crate) fn fail_words(&self, reg: usize) -> impl Iterator<Item = u64> + '_ {
-        let words = self.m.div_ceil(64);
-        (self.scratch.regs[reg].fails[..words].iter().enumerate()).map(|(w, &f)| f & low_bits_mask(self.m - w * 64))
     }
 
     /// Whether an evaluation error reaches register `reg`'s value in row `i`.
@@ -317,16 +271,34 @@ impl MorselOut<'_> {
         null_word_get(self.scratch.regs[reg].fails[i / 64], i % 64)
     }
 
-    /// The first row of this morsel where an evaluation error reaches register
-    /// `reg`'s value.
-    pub(crate) fn first_failed(&self, reg: usize) -> Option<usize> {
-        (self.fail_words(reg).enumerate()).find_map(|(w, f)| (f != 0).then(|| w * 64 + f.trailing_zeros() as usize))
+    /// The first row of this morsel, among those whose bit is set in `within`,
+    /// where an evaluation error reaches register `reg`'s value, and that
+    /// error. None can under [`crate::OnEvalError::Null`].
+    #[inline(always)]
+    pub(crate) fn first_failure(&self, reg: usize, within: &[u64]) -> Option<(usize, EvalError)> {
+        // The usual morsel raised nothing: `fails_dirty` is whether this one did.
+        if self.scratch.fails_dirty {
+            self.find_failure(reg, within)
+        } else {
+            None
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn find_failure(&self, reg: usize, within: &[u64]) -> Option<(usize, EvalError)> {
+        let fails = &self.scratch.regs[reg].fails[..self.rows.div_ceil(64)];
+        let i = (fails.iter().zip(within).enumerate()).find_map(|(w, (&f, &k))| {
+            let f = f & k & low_bits_mask(self.rows - w * 64);
+            (f != 0).then(|| w * 64 + f.trailing_zeros() as usize)
+        })?;
+        Some((i, self.failure(reg, i)))
     }
 
     /// The evaluation error that reaches register `reg` in row `i`: followed
     /// back through the operands that carry it, as each register's
     /// [`FailRule`] carried it forward, to the register that raised it.
-    pub(crate) fn failure(&self, mut reg: usize, i: usize) -> EvalError {
+    fn failure(&self, mut reg: usize, i: usize) -> EvalError {
         let regs = &self.scratch.regs;
         let failed = |r: u16| null_word_get(regs[r as usize].fails[i / 64], i % 64);
         loop {
@@ -357,8 +329,14 @@ impl MorselOut<'_> {
 
     /// Register `reg`'s values for this morsel's rows, in row order.
     #[inline(always)]
-    pub(crate) fn reg_values(&self, reg: usize) -> &[i64] {
-        &self.scratch.regs[reg].lanes[..self.m]
+    fn reg_values(&self, reg: usize) -> &[i64] {
+        &self.scratch.regs[reg].lanes[..self.rows]
+    }
+
+    /// Integer register `reg`'s rows, each widened as [`widened`] says.
+    #[inline]
+    pub(crate) fn int_values(&self, reg: usize) -> impl Fn(usize) -> i128 + Copy + '_ {
+        widened(self.reg_values(reg), self.prog.is_u64(reg as u16))
     }
 
     /// Write emit `e` for this morsel's rows into its slot from `row0`: each
@@ -367,9 +345,14 @@ impl MorselOut<'_> {
     /// in `nb`.
     pub(crate) fn emit(&self, e: &Emit, (col, nb, blob): (&mut [u8], &mut [u8], &mut Vec<u8>), row0: usize) {
         let w = e.store.bytes();
-        let win = &mut col[row0 * w..(row0 + self.m) * w];
+        let win = &mut col[row0 * w..(row0 + self.rows) * w];
         match e.store {
-            EmitStore::Str => self.write_str_cells(e.reg, win, blob),
+            EmitStore::Str => {
+                let views = str_lane(&self.scratch.str_views, e.reg, self.rows);
+                for (cell, &v) in win.as_chunks_mut::<16>().0.iter_mut().zip(views) {
+                    *cell = gnitz_wire::encode_german_string(view_bytes(v, &self.scratch.str_arena, self.bufs), blob);
+                }
+            }
             EmitStore::W8 => win.copy_from_slice(gnitz_wire::as_le_bytes(self.reg_values(e.reg))),
             EmitStore::W4 => Self::narrow_cells(win, self.reg_values(e.reg), |v| (v as u32).to_le_bytes()),
             EmitStore::W2 => Self::narrow_cells(win, self.reg_values(e.reg), |v| (v as u16).to_le_bytes()),
@@ -377,7 +360,10 @@ impl MorselOut<'_> {
             EmitStore::Truth => Self::narrow_cells(win, self.reg_values(e.reg), |v| [u8::from(v != 0)]),
             EmitStore::F32 => Self::narrow_cells(win, self.reg_values(e.reg), |v| (decode_f64(v) as f32).to_le_bytes()),
         }
-        self.write_null_rows(e.reg, win, w, nb, row0, e.slot);
+        self.for_each_null_row(e.reg, |i| {
+            win[i * w..(i + 1) * w].fill(0);
+            nb[(row0 + i) * 8 + e.slot / 8] |= 1 << (e.slot % 8);
+        });
     }
 
     /// Each value's low `W` bytes, as `to_bytes` truncates them, into its own cell.
@@ -387,51 +373,32 @@ impl MorselOut<'_> {
         }
     }
 
-    fn write_str_cells(&self, reg: usize, win: &mut [u8], blob: &mut Vec<u8>) {
-        let views = str_lane(&self.scratch.str_views, reg, self.m);
-        for (cell, &v) in win.as_chunks_mut::<16>().0.iter_mut().zip(views) {
-            *cell = gnitz_wire::encode_german_string(view_bytes(v, &self.scratch.str_arena, self.bufs), blob);
-        }
-    }
-
     /// Whether register `reg` is NULL in row `i` of this morsel.
     #[inline(always)]
     pub(crate) fn is_null(&self, reg: usize, i: usize) -> bool {
-        debug_assert!(i < self.m, "is_null row {i} is outside the morsel's {} rows", self.m);
+        debug_assert!(
+            i < self.rows,
+            "is_null row {i} is outside the morsel's {} rows",
+            self.rows
+        );
         gnitz_wire::null_word_get(self.scratch.regs[reg].nulls[i / 64], i % 64)
     }
 
     /// String register `reg`'s bytes for row `i` of this morsel.
     #[inline(always)]
     pub(crate) fn str_bytes(&self, reg: usize, i: usize) -> &[u8] {
-        debug_assert!(i < self.m, "str_bytes row {i} is outside the morsel's {} rows", self.m);
+        debug_assert!(
+            i < self.rows,
+            "str_bytes row {i} is outside the morsel's {} rows",
+            self.rows
+        );
         view_bytes(self.scratch.str_views[reg][i], &self.scratch.str_arena, self.bufs)
-    }
-
-    /// Zero each NULL row's `stride`-byte cell in `win` and set its bit
-    /// `out_payload` in the row-major bitmap `nb`, whose rows start at `row0`.
-    fn write_null_rows(
-        &self,
-        reg: usize,
-        win: &mut [u8],
-        stride: usize,
-        nb: &mut [u8],
-        row0: usize,
-        out_payload: usize,
-    ) {
-        self.for_each_null_row(reg, |i| {
-            win[i * stride..(i + 1) * stride].fill(0);
-            let off = (row0 + i) * 8;
-            let mut merged = gnitz_wire::read_u64_le(nb, off);
-            gnitz_wire::null_word_set(&mut merged, out_payload, true);
-            gnitz_wire::write_u64_le(nb, off, merged);
-        });
     }
 
     /// Call `f(i)` for each of the morsel's rows where register `reg` is NULL.
     #[inline(always)]
     pub(crate) fn for_each_null_row(&self, reg: usize, mut f: impl FnMut(usize)) {
-        let words = self.m.div_ceil(64);
+        let words = self.rows.div_ceil(64);
         let nulls = &self.scratch.regs[reg].nulls[..words];
         // The usual morsel holds no NULL — every morsel of a register outside
         // `null_regs`.
@@ -440,7 +407,7 @@ impl MorselOut<'_> {
             return;
         }
         for (w, &word) in nulls.iter().enumerate() {
-            for bit in gnitz_wire::BitIter(word & low_bits_mask(self.m - w * 64)) {
+            for bit in gnitz_wire::BitIter(word & low_bits_mask(self.rows - w * 64)) {
                 f(w * 64 + bit);
             }
         }
@@ -611,7 +578,8 @@ impl<'s> Step<'s, '_> {
     #[inline]
     fn pack_bools(&mut self) {
         if self.mo.prog.needs_bool_pack(self.d) {
-            pack_lanes(self.mo.level, self.words(), self.rd);
+            let words = self.words();
+            simd::truthy_bits(self.mo.level, &self.rd.lanes[..words * 64], &mut self.rd.bools[..words]);
         }
     }
 
@@ -625,11 +593,6 @@ impl<'s> Step<'s, '_> {
         let words = self.words();
         simd::bit_lanes(self.mo.level, &self.rd.bools[..words], &mut self.rd.lanes[..words * 64]);
     }
-}
-
-/// `words` words of `rd`'s lanes packed into its truth bits.
-fn pack_lanes(level: Level, words: usize, rd: &mut RegBuf) {
-    simd::truthy_bits(level, &rd.lanes[..words * 64], &mut rd.bools[..words]);
 }
 
 /// One bit per byte of `src`, each byte 0 or 1: eight bytes fold to eight bits
@@ -652,7 +615,7 @@ fn pack_bytes(src: &[u8; MORSEL], out: &mut [u64; NULL_WORDS_PER_REG]) {
 /// a growing arena leaves every view valid.
 #[derive(Clone, Copy, Default)]
 struct StrView {
-    off: u64,
+    off: usize,
     len: u32,
     /// [`Regions::region`]'s index. Varies row to row within one column: a short
     /// cell's view is its column region, a long one's the blob.
@@ -688,13 +651,13 @@ impl<'a> Regions<'a> {
 impl StrView {
     /// A view over `[off, off + len)` of `src`'s buffer.
     fn at(src: u32, off: usize, len: usize) -> Self {
-        StrView { off: off as u64, len: len as u32, src }
+        StrView { off, len: len as u32, src }
     }
 
     /// `None` past the `u32::MAX` bytes a German string can hold.
     fn arena(off: usize, len: usize) -> Option<Self> {
         Some(StrView {
-            off: off as u64,
+            off,
             len: u32::try_from(len).ok()?,
             src: SRC_ARENA,
         })
@@ -703,75 +666,61 @@ impl StrView {
     /// The `len` bytes at `lo` of this view, in the same buffer.
     fn sub(self, lo: usize, len: usize) -> Self {
         StrView {
-            off: self.off + lo as u64,
+            off: self.off + lo,
             len: len as u32,
             src: self.src,
         }
     }
 
-    /// `(offset, length)` in `src`'s buffer. A view is cut from a buffer that
+    /// Its bytes' range in `src`'s buffer. A view is cut from a buffer that
     /// held it, and no buffer shrinks under a live view.
-    fn span(self) -> (usize, usize) {
-        (self.off as usize, self.len as usize)
+    fn range(self) -> std::ops::Range<usize> {
+        self.off..self.off + self.len as usize
     }
 }
 
 fn view_bytes<'x>(v: StrView, arena: &'x [u8], bufs: Regions<'x>) -> &'x [u8] {
-    let (o, l) = v.span();
-    &bufs.region(v.src).unwrap_or(arena)[o..o + l]
+    &bufs.region(v.src).unwrap_or(arena)[v.range()]
 }
 
 /// Append `v`'s bytes to the arena; the view over the copy.
 #[inline]
 fn arena_push_view(arena: &mut Vec<u8>, bufs: Regions<'_>, v: StrView) -> StrView {
-    let (start, (o, l)) = (arena.len(), v.span());
+    let start = arena.len();
     match bufs.region(v.src) {
-        Some(buf) => arena.extend_from_slice(&buf[o..o + l]),
-        None => arena.extend_from_within(o..o + l),
+        Some(buf) => arena.extend_from_slice(&buf[v.range()]),
+        None => arena.extend_from_within(v.range()),
     }
-    StrView::at(SRC_ARENA, start, l)
+    StrView::at(SRC_ARENA, start, v.len as usize)
 }
 
 /// Copy `v`'s bytes to the arena and apply `f` to the copy; the view over it.
 #[inline(always)]
 fn arena_copy_with(arena: &mut Vec<u8>, bufs: Regions<'_>, v: StrView, f: impl FnOnce(&mut [u8])) -> StrView {
     let copy = arena_push_view(arena, bufs, v);
-    let (o, l) = copy.span();
-    f(&mut arena[o..o + l]);
+    f(&mut arena[copy.range()]);
     copy
-}
-
-fn in_trim_set(set: &[u64; 4], b: u8) -> bool {
-    (set[(b >> 6) as usize] >> (b & 63)) & 1 != 0
 }
 
 impl<'s> Step<'s, '_> {
     /// Source register `r`'s rows, read as a count or a bound.
     #[inline]
-    fn int_lane(&self, r: u16) -> IntLane<'s> {
-        IntLane {
-            rows: &self.below[r as usize].lanes[..self.m],
-            signed: !self.mo.prog.is_u64(r),
-        }
+    fn count_lane(&self, r: u16) -> impl Fn(usize) -> i128 + Copy + 's {
+        widened(&self.below[r as usize].lanes[..self.m], self.mo.prog.is_u64(r))
     }
 }
 
-/// A scalar register's rows in a morsel, read as a count or a bound: widened to
-/// `i128` per the register's U64 tracking, so a large unsigned value never
-/// reads as negative.
-#[derive(Clone, Copy)]
-struct IntLane<'r> {
-    rows: &'r [i64],
-    signed: bool,
-}
-
-impl IntLane<'_> {
-    /// Row `i`, widened. Each operand's magnitude is ≤ 2^64, so the sum of two
-    /// cannot overflow.
-    #[inline]
-    fn get(self, i: usize) -> i128 {
-        let v = self.rows[i];
-        if self.signed { v as i128 } else { v as u64 as i128 }
+/// An integer register's row `i`, widened to `i128` by its signedness: a U64
+/// register's read unsigned, so a large value never reads as negative, and the
+/// sum of two never overflows.
+#[inline(always)]
+fn widened(rows: &[i64], unsigned: bool) -> impl Fn(usize) -> i128 + Copy + '_ {
+    move |i| {
+        if unsigned {
+            rows[i] as u64 as i128
+        } else {
+            rows[i] as i128
+        }
     }
 }
 
@@ -798,31 +747,22 @@ fn parse_decimal_i128(s: &[u8]) -> Option<i128> {
     Some(if neg { -(v as i128) } else { v as i128 })
 }
 
-/// The text a value-text writer spells, written into the arena.
-fn arena_push_text(arena: &mut Vec<u8>, write: impl FnOnce(&mut [u8; gnitz_wire::VALUE_TEXT_MAX]) -> &[u8]) -> StrView {
-    let off = arena.len();
-    let mut buf = [0; gnitz_wire::VALUE_TEXT_MAX];
-    arena.extend_from_slice(write(&mut buf));
-    StrView::at(SRC_ARENA, off, arena.len() - off)
-}
-
-/// The arena as a `fmt::Write` sink, which cannot fail. Formatting through
-/// `io::Write for Vec<u8>` instead costs `expr_kernel_bench float_to_str` more
-/// retired instructions.
+/// The arena as a sink a row's text is appended to, a `fmt::Write` one which
+/// cannot fail. Formatting through `io::Write for Vec<u8>` instead costs
+/// `expr_kernel_bench float_to_str` more retired instructions.
 struct ArenaText<'a>(&'a mut Vec<u8>);
+
+impl ArenaText<'_> {
+    fn push(&mut self, text: &[u8]) {
+        self.0.extend_from_slice(text);
+    }
+}
 
 impl fmt::Write for ArenaText<'_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         self.0.extend_from_slice(s.as_bytes());
         Ok(())
     }
-}
-
-/// `t`'s text, formatted into the arena.
-fn arena_push_float(arena: &mut Vec<u8>, t: impl fmt::Display) -> StrView {
-    let off = arena.len();
-    let _ = fmt::write(&mut ArenaText(arena), format_args!("{t}"));
-    StrView::at(SRC_ARENA, off, arena.len() - off)
 }
 
 // ---------------------------------------------------------------------------
@@ -833,75 +773,105 @@ fn arena_push_float(arena: &mut Vec<u8>, t: impl fmt::Display) -> StrView {
 // closure, so the body is spliced into the loop rather than called. An
 // out-of-line shape is still one instantiation per opcode arm.
 
-/// `d[i] = f(row i of ins)`, as one zipped loop per arity: indexing each input
-/// per row instead costs `expr_kernel_bench float_round` a sixth more
-/// instructions.
-#[inline(always)]
-fn map_lanes<const N: usize, T>(d: &mut [i64], ins: [&[i64]; N], mut f: impl FnMut(&mut i64, [i64; N]) -> T) {
-    match ins.as_slice() {
-        [a] => d.iter_mut().zip(*a).for_each(|(r, &x)| {
-            f(r, [x; N]);
-        }),
-        [a, b] => (d.iter_mut().zip(*a).zip(*b)).for_each(|((r, &x), &y)| {
-            f(r, std::array::from_fn(|k| [x, y][k]));
-        }),
-        _ => unreachable!("an opcode reads one or two scalar lanes"),
+/// A row's failure flag as a scalar kernel computes it.
+///
+/// A flag that is rare in a morsel — `bool`, [`Sign`] — is deferred: the value
+/// loop keeps only the OR of the morsel's flags, which keeps it as vectorized
+/// as a kernel that cannot fail, and a morsel where it is set runs the kernel
+/// again to say which rows failed. A [`Stored`] one is stored per row.
+trait FailFlag: Copy + Default {
+    const DEFERRED: bool = true;
+    fn or(self, other: Self) -> Self;
+    fn failed(self) -> bool;
+}
+
+impl FailFlag for bool {
+    #[inline(always)]
+    fn or(self, other: Self) -> Self {
+        self | other
+    }
+    #[inline(always)]
+    fn failed(self) -> bool {
+        self
+    }
+}
+
+/// A failure flag set where the word is negative, whose rows OR together
+/// without a compare.
+#[derive(Clone, Copy, Default)]
+struct Sign(i64);
+
+impl FailFlag for Sign {
+    #[inline(always)]
+    fn or(self, other: Self) -> Self {
+        Sign(self.0 | other.0)
+    }
+    #[inline(always)]
+    fn failed(self) -> bool {
+        self.0 < 0
+    }
+}
+
+/// A division's zero-divisor flag, which is not rare: a NULL divisor's lane
+/// is zeroed, so it is set in every morsel holding one, failed or not.
+#[derive(Clone, Copy, Default)]
+struct Stored(bool);
+
+impl FailFlag for Stored {
+    const DEFERRED: bool = false;
+    #[inline(always)]
+    fn or(self, other: Self) -> Self {
+        Stored(self.0 | other.0)
+    }
+    #[inline(always)]
+    fn failed(self) -> bool {
+        self.0
     }
 }
 
 impl Regs<'_, '_> {
-    /// A scalar opcode that cannot fail: the destination's lanes from those of
-    /// `srcs`, row by row, its null words the OR of theirs.
-    #[inline(never)]
+    /// [`Self::lanes_or_null`] for an opcode that cannot fail.
+    #[inline(always)]
     fn lanes<const N: usize>(self, d: u16, srcs: [u16; N], f: impl Fn([i64; N]) -> i64) {
-        let mut s = self.at(d);
-        let (ins, m) = (srcs.map(|r| s.reg(r)), s.m);
-        map_lanes(&mut s.rd.lanes[..m], ins.map(|r| &r.lanes[..m]), |r, x| *r = f(x));
-        s.or_nulls(srcs);
-        s.pack_bools();
+        self.lanes_or_null(d, srcs, |x| (f(x), Sign(0)))
     }
 
-    /// [`Self::lanes`] for an opcode that can fail: `f` returns `(value,
-    /// failed)`, and a failed row is NULL. The value is always defined, so a
-    /// failed row never leaves uninitialised bits behind.
+    /// A scalar opcode: the destination's lanes from those of `srcs`, row by
+    /// row, its null words the OR of theirs. `f` returns `(value, flag)`, and a
+    /// row whose flag [`FailFlag::failed`] is NULL.
     #[inline(never)]
-    fn lanes_or_null<const N: usize>(self, d: u16, srcs: [u16; N], f: impl Fn([i64; N]) -> (i64, bool)) {
+    fn lanes_or_null<const N: usize, F: FailFlag>(self, d: u16, srcs: [u16; N], f: impl Fn([i64; N]) -> (i64, F)) {
         let mut s = self.at(d);
         let (ins, m) = (srcs.map(|r| s.reg(r)), s.m);
-        let mut bad = [0u8; MORSEL];
-        let mut i = 0;
-        map_lanes(&mut s.rd.lanes[..m], ins.map(|r| &r.lanes[..m]), |r, x| {
-            let (val, failed) = f(x);
-            *r = val;
-            bad[i] = failed as u8;
-            i += 1;
-        });
-        s.or_nulls(srcs);
-        s.or_failures(&bad);
-        s.pack_bools();
-    }
-
-    /// [`Self::lanes_or_null`] for an opcode whose failure is a sign bit: `f`
-    /// returns `(value, flag)`, the row failed where `flag` is negative. The
-    /// flags of a morsel OR into one word, which keeps the value loop as
-    /// vectorized as [`Self::lanes`]'s; only a morsel where some row failed
-    /// runs `f` again to say which (`expr_kernel_bench`).
-    #[inline(never)]
-    fn lanes_or_null_sign<const N: usize>(self, d: u16, srcs: [u16; N], f: impl Fn([i64; N]) -> (i64, i64)) {
-        let mut s = self.at(d);
-        let (ins, m) = (srcs.map(|r| s.reg(r)), s.m);
-        let mut any = 0i64;
-        map_lanes(&mut s.rd.lanes[..m], ins.map(|r| &r.lanes[..m]), |r, x| {
+        let (mut any, mut bad, mut i) = (F::default(), [0u8; MORSEL], 0);
+        let mut row = |r: &mut i64, x| {
             let (val, flag) = f(x);
             *r = val;
-            any |= flag;
-        });
-        s.or_nulls(srcs);
-        if any < 0 {
-            let mut bad = [0u8; MORSEL];
-            for (i, b) in bad[..m].iter_mut().enumerate() {
-                *b = (f(ins.map(|r| r.lanes[i])).1 < 0) as u8;
+            if F::DEFERRED {
+                any = any.or(flag);
+            } else {
+                bad[i] = flag.failed() as u8;
+                i += 1;
             }
+        };
+        // One zipped loop per arity: indexing each input per row instead costs
+        // `expr_kernel_bench float_round` a sixth more instructions.
+        let rd = s.rd.lanes[..m].iter_mut();
+        match ins.map(|r| &r.lanes[..m]).as_slice() {
+            [a] => rd.zip(*a).for_each(|(r, &x)| row(r, [x; N])),
+            [a, b] => rd
+                .zip(*a)
+                .zip(*b)
+                .for_each(|((r, &x), &y)| row(r, std::array::from_fn(|k| [x, y][k]))),
+            _ => unreachable!("an opcode reads one or two scalar lanes"),
+        }
+        s.or_nulls(srcs);
+        if F::DEFERRED && any.failed() {
+            for (i, b) in bad[..m].iter_mut().enumerate() {
+                *b = f(ins.map(|r| r.lanes[i])).1.failed() as u8;
+            }
+        }
+        if !F::DEFERRED || any.failed() {
             s.or_failures(&bad);
         }
         s.pack_bools();
@@ -922,9 +892,9 @@ impl Regs<'_, '_> {
         s.or_nulls([a, b]);
     }
 
-    /// `IntArith`'s `Div` (`MOD = false`) and `Mod`, over the four
-    /// (operator × signedness) whole loops — neither branch is inside the row
-    /// loop; a U64 destination divides unsigned. A zero divisor is substituted
+    /// `IntArith`'s `Div` (`MOD = false`) and `Mod` of two operands of one
+    /// signedness, over the four (operator × signedness) whole loops — neither
+    /// branch is inside the row loop; a U64 destination divides unsigned. A zero divisor is substituted
     /// with 1 and the row marked NULL, so `wrapping_*` never divides by zero;
     /// `i64::MIN / -1`, whose quotient leaves `i64`, is NULL too, and
     /// `i64::MIN % -1` is 0.
@@ -937,7 +907,7 @@ impl Regs<'_, '_> {
                 let overflows = !MOD && x == i64::MIN && y == -1;
                 (
                     if MOD { x.wrapping_rem(dd) } else { x.wrapping_div(dd) },
-                    is_zero | overflows,
+                    Stored(is_zero | overflows),
                 )
             })
         } else {
@@ -947,7 +917,7 @@ impl Regs<'_, '_> {
                 let x = x as u64;
                 (
                     (if MOD { x.wrapping_rem(dd) } else { x.wrapping_div(dd) }) as i64,
-                    is_zero,
+                    Stored(is_zero),
                 )
             })
         }
@@ -1002,6 +972,18 @@ impl Step<'_, '_> {
 // ---------------------------------------------------------------------------
 
 impl Regs<'_, '_> {
+    /// Payload column `pi`'s `W`-byte cells, each decoded by `f`.
+    #[inline(always)]
+    fn load<const W: usize>(self, d: u16, pi: u8, f: impl Fn(&[u8; W]) -> i64) {
+        let mut s = self.at(d);
+        let (start, m) = (s.mo.start, s.m);
+        for (r, c) in s.rd.lanes[..m].iter_mut().zip(s.mo.bufs.cells::<W>(pi, start, m)) {
+            *r = f(c);
+        }
+        s.load_nulls(1u64 << pi);
+        s.pack_bools();
+    }
+
     /// A German-string column's cells as views: a short cell's its inline
     /// bytes in the column region, a long one's its blob bytes, a corrupt one
     /// empty.
@@ -1075,7 +1057,7 @@ impl Regs<'_, '_> {
     }
 
     /// Produce every row of the string destination from `S` string and `I`
-    /// integer operands; `f`'s `None` is a NULL.
+    /// count operands; `f`'s `None` is a NULL.
     #[inline]
     fn str_kernel<const S: usize, const I: usize>(
         self,
@@ -1086,18 +1068,31 @@ impl Regs<'_, '_> {
     ) {
         let mut s = self.at(d);
         let mut bad = [0u8; MORSEL];
-        let lanes = ints.map(|r| s.int_lane(r));
+        let counts = ints.map(|r| s.count_lane(r));
         let (srcs, vd) = split_views(s.views, strs, d, s.m);
         for (i, r) in vd.iter_mut().enumerate() {
-            let views = srcs.map(|w| w[i]);
-            let nums = lanes.map(|l| l.get(i));
-            *r = f(s.arena, views, nums).unwrap_or_else(|| {
+            *r = f(s.arena, srcs.map(|w| w[i]), counts.map(|c| c(i))).unwrap_or_else(|| {
                 bad[i] = 1;
                 StrView::default()
             });
         }
         s.or_nulls(strs.into_iter().chain(ints));
         s.or_failures(&bad);
+    }
+
+    /// Every row of scalar register `a` spelled into the arena by `f`, the
+    /// string destination's view over each row's text.
+    #[inline]
+    fn text_lanes(self, d: u16, a: u16, f: impl Fn(i64, &mut ArenaText<'_>)) {
+        let mut s = self.at(d);
+        let src = &s.reg(a).lanes[..s.m];
+        let ([], vd) = split_views(s.views, [], d, s.m);
+        for (v, &x) in vd.iter_mut().zip(src) {
+            let off = s.arena.len();
+            f(x, &mut ArenaText(s.arena));
+            *v = StrView::at(SRC_ARENA, off, s.arena.len() - off);
+        }
+        s.or_nulls([a]);
     }
 
     /// SUBSTRING: a sub-view of the source, the bytes never copied.
@@ -1108,7 +1103,7 @@ impl Regs<'_, '_> {
         let mut s = self.at(d);
         let (m, bufs) = (s.m, s.mo.bufs);
         let mut bad = [0u8; MORSEL];
-        let (start_l, len_l) = (s.int_lane(start), len.map(|l| s.int_lane(l)));
+        let (start_l, len_l) = (s.count_lane(start), len.map(|l| s.count_lane(l)));
         let ([sv], dv) = split_views(s.views, [si], d, m);
         for i in 0..m {
             let v = sv[i];
@@ -1116,10 +1111,10 @@ impl Regs<'_, '_> {
             // 0-based character indices, clamped to the byte length, which
             // bounds the character count.
             let n = s.len() as i128;
-            let lo = start_l.get(i) - 1;
+            let lo = start_l(i) - 1;
             let hi = match len_l {
                 Some(l) => {
-                    let len = l.get(i);
+                    let len = l(i);
                     bad[i] = (len < 0) as u8;
                     lo + len
                 }
@@ -1179,80 +1174,86 @@ impl Regs<'_, '_> {
 }
 
 // ---------------------------------------------------------------------------
-// String comparison — one kernel over two interchangeable operands
+// String comparison — a payload column against a column or a constant
 // ---------------------------------------------------------------------------
 
-/// Where a compare operand's cell for morsel row `i` comes from.
-trait Cells: Copy {
-    fn cell(&self, i: usize) -> &[u8; 16];
+/// A compare's right-hand operand over the morsel's rows: a payload column, or
+/// one constant for every row. Its left-hand one is always a [`Column`].
+trait Cells<'a>: Copy {
     /// Every row's cell, in row order.
-    fn iter(&self) -> impl Iterator<Item = &[u8; 16]>;
-    /// Each row's content, a long body read out of `blob`.
-    fn contents<'b>(&'b self, blob: &'b [u8]) -> impl Fn(usize) -> &'b [u8];
+    fn iter(self) -> impl Iterator<Item = &'a [u8; 16]>;
+    fn cell(self, i: usize) -> &'a [u8; 16];
+    /// The heap its long values are in.
+    fn blob(self) -> &'a [u8];
+    /// Row `i`'s content.
+    fn content(self, i: usize) -> &'a [u8];
 }
 
-/// A payload column's cells over the morsel.
+/// A payload column's cells over the morsel, and the batch's blob.
 #[derive(Clone, Copy)]
-struct ColumnCells<'a>(&'a [[u8; 16]]);
-
-impl Cells for ColumnCells<'_> {
-    fn cell(&self, i: usize) -> &[u8; 16] {
-        &self.0[i]
-    }
-    fn iter(&self) -> impl Iterator<Item = &[u8; 16]> {
-        self.0.iter()
-    }
-    #[inline(always)]
-    fn contents<'b>(&'b self, blob: &'b [u8]) -> impl Fn(usize) -> &'b [u8] {
-        move |i| german_string_content(&self.0[i], blob)
-    }
-}
-
-/// A resolved constant: one cell for every row.
-#[derive(Clone, Copy)]
-struct ConstCell<'a>(&'a [u8; 16]);
-
-impl Cells for ConstCell<'_> {
-    fn cell(&self, _: usize) -> &[u8; 16] {
-        self.0
-    }
-    fn iter(&self) -> impl Iterator<Item = &[u8; 16]> {
-        std::iter::repeat(self.0)
-    }
-    /// Resolved once, not in each row's heap read.
-    #[inline(always)]
-    fn contents<'b>(&'b self, blob: &'b [u8]) -> impl Fn(usize) -> &'b [u8] {
-        let content = german_string_content(self.0, blob);
-        move |_| content
-    }
-}
-
-/// One side of a German-string compare: its cells, the heap they point into, and
-/// the null bit that makes the *result* null.
-#[derive(Clone, Copy)]
-struct StrOperand<'a, C> {
-    cells: C,
+struct Column<'a> {
+    cells: &'a [[u8; 16]],
     blob: &'a [u8],
-    null_bit: u64,
 }
 
-impl<'a> StrOperand<'a, ColumnCells<'a>> {
-    fn column(pi: u8, mo: &Morsel<'a>) -> Self {
-        StrOperand {
-            cells: ColumnCells(mo.bufs.cells::<16>(pi, mo.start, mo.m)),
+impl<'a> Column<'a> {
+    fn new(pi: u8, mo: &Morsel<'a>) -> Self {
+        Column {
+            cells: mo.bufs.cells::<16>(pi, mo.start, mo.m),
             blob: mo.bufs.blob,
-            null_bit: 1u64 << pi,
         }
     }
 }
 
-impl<'a> StrOperand<'a, ConstCell<'a>> {
-    fn constant(prog: &'a ResolvedProgram, const_idx: usize) -> Self {
-        StrOperand {
-            cells: ConstCell(&prog.const_cells[const_idx]),
-            blob: &prog.const_arena,
-            null_bit: 0,
+impl<'a> Cells<'a> for Column<'a> {
+    fn iter(self) -> impl Iterator<Item = &'a [u8; 16]> {
+        self.cells.iter()
+    }
+    fn cell(self, i: usize) -> &'a [u8; 16] {
+        &self.cells[i]
+    }
+    fn blob(self) -> &'a [u8] {
+        self.blob
+    }
+    #[inline(always)]
+    fn content(self, i: usize) -> &'a [u8] {
+        german_string_content(&self.cells[i], self.blob)
+    }
+}
+
+/// A resolved constant's cell, and its content, resolved once rather than in
+/// each row's heap read.
+#[derive(Clone, Copy)]
+struct Const<'a> {
+    cell: &'a [u8; 16],
+    blob: &'a [u8],
+    content: &'a [u8],
+}
+
+impl<'a> Const<'a> {
+    fn new(prog: &'a ResolvedProgram, const_idx: u32) -> Self {
+        let (cell, blob) = (&prog.const_cells[const_idx as usize], &prog.const_arena[..]);
+        Const {
+            cell,
+            blob,
+            content: german_string_content(cell, blob),
         }
+    }
+}
+
+impl<'a> Cells<'a> for Const<'a> {
+    fn iter(self) -> impl Iterator<Item = &'a [u8; 16]> {
+        std::iter::repeat(self.cell)
+    }
+    fn cell(self, _: usize) -> &'a [u8; 16] {
+        self.cell
+    }
+    fn blob(self) -> &'a [u8] {
+        self.blob
+    }
+    #[inline(always)]
+    fn content(self, _: usize) -> &'a [u8] {
+        self.content
     }
 }
 
@@ -1267,61 +1268,50 @@ fn cell_words(cell: &[u8; 16]) -> (u64, u64) {
 }
 
 impl Regs<'_, '_> {
-    /// A German-string compare, one row loop per operator, compiled out of line
-    /// from the dispatch (`str_const_filter_bench`). The verdicts are computed
-    /// before the register file is split, so only the operands are live across
-    /// the heap reads.
+    /// A fused string compare's verdicts as the destination's truth bits, NULL
+    /// where a payload column of `null_cols` is. Compiled out of line from the
+    /// dispatch (`str_const_filter_bench`); the verdicts are computed before the
+    /// register file is split, so only the operands are live across the heap
+    /// reads.
     #[inline(never)]
-    fn str_cmp<A: Cells, B: Cells>(self, d: u16, op: CmpOp, a: StrOperand<'_, A>, b: StrOperand<'_, B>) {
-        let m = self.mo.m;
-        let bits = match op {
-            CmpOp::Eq => eq_verdicts(m, a, b, false),
-            CmpOp::Ne => eq_verdicts(m, a, b, true),
-            CmpOp::Gt => order_verdicts(m, a, b, |o| o == Ordering::Greater),
-            CmpOp::Ge => order_verdicts(m, a, b, |o| o != Ordering::Less),
-            CmpOp::Lt => order_verdicts(m, a, b, |o| o == Ordering::Less),
-            CmpOp::Le => order_verdicts(m, a, b, |o| o != Ordering::Greater),
-        };
-        self.at(d).set_verdicts(a.null_bit | b.null_bit, &bits);
-    }
-
-    /// `LIKE 'lit%'` over a German-string column, compiled out of line as
-    /// [`Self::str_cmp`] is.
-    #[inline(never)]
-    fn str_prefix<A: Cells>(self, d: u16, a: StrOperand<'_, A>, lit: &[u8]) {
-        let bits = prefix_verdicts(self.mo.m, a, lit);
-        self.at(d).set_verdicts(a.null_bit, &bits);
+    fn str_verdicts(self, d: u16, null_cols: u64, verdicts: impl FnOnce() -> [u64; NULL_WORDS_PER_REG]) {
+        let bits = verdicts();
+        let mut s = self.at(d);
+        s.load_nulls(null_cols);
+        s.rd.bools = bits;
+        s.unpack_bools();
     }
 }
 
-impl Step<'_, '_> {
-    /// A compare's verdicts as the destination's truth bits, NULL where a
-    /// payload column of `null_cols` is.
-    #[inline(always)]
-    fn set_verdicts(mut self, null_cols: u64, bits: &[u64; NULL_WORDS_PER_REG]) {
-        self.load_nulls(null_cols);
-        self.rd.bools = *bits;
-        self.unpack_bools();
-    }
+/// A German-string compare's verdicts over the morsel: an equality's, or an
+/// ordering's, each complemented for its negation. Whole words; a verdict's
+/// reader masks past the last row.
+#[inline(always)]
+fn cmp_verdicts<'a>(op: CmpOp, a: Column<'a>, b: impl Cells<'a>) -> [u64; NULL_WORDS_PER_REG] {
+    let (ord, negated) = op.as_ordering();
+    let bits = match ord {
+        Ordering::Equal => eq_verdicts(a, b),
+        Ordering::Less => order_verdicts(a, b, |o| o == Ordering::Less),
+        Ordering::Greater => order_verdicts(a, b, |o| o == Ordering::Greater),
+    };
+    bits.map(|w| if negated { !w } else { w })
 }
 
-/// The ordering string compare's verdicts over `m` rows. The compare runs
+/// The rows where `pred` holds of `a`'s string's ordering against `b`'s. The
+/// compare runs
 /// unconditionally, including on rows where either operand's column is null,
 /// keeping the loop branch-free. `str_const_filter_bench` measures the inlining.
 #[inline(always)]
-fn order_verdicts<A: Cells, B: Cells>(
-    m: usize,
-    a: StrOperand<'_, A>,
-    b: StrOperand<'_, B>,
-    pred: impl Fn(Ordering) -> bool,
-) -> [u64; NULL_WORDS_PER_REG] {
+fn order_verdicts<'a>(a: Column<'a>, b: impl Cells<'a>, pred: impl Fn(Ordering) -> bool) -> [u64; NULL_WORDS_PER_REG] {
     let mut hit = [0u8; MORSEL];
-    for (i, h) in hit[..m].iter_mut().enumerate() {
+    // Indexed: zipping a constant's repeated cell instead costs the
+    // `*/lt/fused` shapes of `str_const_filter_bench` more instructions.
+    for (i, h) in hit[..a.cells.len()].iter_mut().enumerate() {
         *h = pred(compare_german_strings(
-            a.cells.cell(i),
+            &a.cells[i],
             Heap::Plain(a.blob),
-            b.cells.cell(i),
-            Heap::Plain(b.blob),
+            b.cell(i),
+            Heap::Plain(b.blob()),
         )) as u8;
     }
     let mut bits = [0u64; NULL_WORDS_PER_REG];
@@ -1329,38 +1319,28 @@ fn order_verdicts<A: Cells, B: Cells>(
     bits
 }
 
-/// String equality's verdicts over `m` rows, `<>` when `ne`: one branch-free
-/// pass over the cells settles every short row, and only a long row whose length
-/// and prefix agree reads the heap.
+/// The rows where `a`'s string equals `b`'s: one branch-free pass over the
+/// cells settles every short row, and only a long row whose length and prefix
+/// agree reads the heap.
 #[inline(always)]
-fn eq_verdicts<A: Cells, B: Cells>(
-    m: usize,
-    a: StrOperand<'_, A>,
-    b: StrOperand<'_, B>,
-    ne: bool,
-) -> [u64; NULL_WORDS_PER_REG] {
+fn eq_verdicts<'a>(a: Column<'a>, b: impl Cells<'a>) -> [u64; NULL_WORDS_PER_REG] {
     let (mut eq, mut long_match) = ([0u8; MORSEL], [0u8; MORSEL]);
-    let cells = a.cells.iter().zip(b.cells.iter()).take(m);
+    let cells = a.iter().zip(b.iter());
     for ((eq, long_match), (ca, cb)) in eq.iter_mut().zip(&mut long_match).zip(cells) {
         let ((a0, a1), (b0, b1)) = (cell_words(ca), cell_words(cb));
         let long = a0 as u32 > gnitz_wire::SHORT_STRING_THRESHOLD as u32;
         *eq = ((a0 == b0) & (a1 == b1) & !long) as u8;
         *long_match = ((a0 == b0) & long) as u8;
     }
-    let flip = if ne { u64::MAX } else { 0 };
-    settle_long(m, &eq, &long_match, || {
-        let (ca, cb) = (a.cells.contents(a.blob), b.cells.contents(b.blob));
-        move |i| ca(i) == cb(i)
-    })
-    .map(|w| w ^ flip)
+    settle_long(&eq, &long_match, |i| a.content(i) == b.content(i))
 }
 
-/// `LIKE 'lit%'`'s verdicts over `m` rows: one branch-free pass over the cells
+/// `LIKE 'lit%'`'s verdicts: one branch-free pass over the cells
 /// settles every short row, and every row when the literal fits the 4-byte
 /// prefix; only a long row whose length and prefix admit the literal reads the
 /// heap.
 #[inline(always)]
-fn prefix_verdicts<A: Cells>(m: usize, a: StrOperand<'_, A>, lit: &[u8]) -> [u64; NULL_WORDS_PER_REG] {
+fn prefix_verdicts(a: Column<'_>, lit: &[u8]) -> [u64; NULL_WORDS_PER_REG] {
     let l = lit.len();
     let in_cell = l.min(gnitz_wire::SHORT_STRING_THRESHOLD);
     let mut want = [0u8; 16];
@@ -1374,8 +1354,7 @@ fn prefix_verdicts<A: Cells>(m: usize, a: StrOperand<'_, A>, lit: &[u8]) -> [u64
     let (l0, l1) = (w0 & m0, w1 & m1);
     let short_lit = l <= 4;
     let (mut hit, mut long_match) = ([0u8; MORSEL], [0u8; MORSEL]);
-    let cells = a.cells.iter().take(m);
-    for ((hit, long_match), c) in hit.iter_mut().zip(&mut long_match).zip(cells) {
+    for ((hit, long_match), c) in hit.iter_mut().zip(&mut long_match).zip(a.iter()) {
         let (c0, c1) = cell_words(c);
         let len = c0 as u32 as usize;
         let long = len > gnitz_wire::SHORT_STRING_THRESHOLD;
@@ -1383,31 +1362,24 @@ fn prefix_verdicts<A: Cells>(m: usize, a: StrOperand<'_, A>, lit: &[u8]) -> [u64
         *hit = (head & ((c1 & m1) == l1) & (!long | short_lit)) as u8;
         *long_match = (head & long & !short_lit) as u8;
     }
-    settle_long(m, &hit, &long_match, || {
-        let ca = a.cells.contents(a.blob);
-        move |i| ca(i).get(..l).is_some_and(|h| lit_eq(h, lit))
+    settle_long(&hit, &long_match, |i| {
+        a.content(i).get(..l).is_some_and(|h| lit_eq(h, lit))
     })
 }
 
 /// A string compare's verdicts: true at each row of `hit`, which the cell pass
-/// settled, and at each row of `long` that the heap read `resolver()` builds
-/// holds; it is built only for a morsel with such a row. Whole words; a
-/// verdict's reader masks past the last row.
+/// settled, and at each row of `long` where the heap read `resolve` holds; it
+/// runs only for a morsel with such a row. Whole words; a verdict's reader
+/// masks past the last row.
 #[inline(always)]
-fn settle_long<R: Fn(usize) -> bool>(
-    m: usize,
-    hit: &[u8; MORSEL],
-    long: &[u8; MORSEL],
-    resolver: impl FnOnce() -> R,
-) -> [u64; NULL_WORDS_PER_REG] {
+fn settle_long(hit: &[u8; MORSEL], long: &[u8; MORSEL], resolve: impl Fn(usize) -> bool) -> [u64; NULL_WORDS_PER_REG] {
     let mut bits = [0u64; NULL_WORDS_PER_REG];
     pack_bytes(hit, &mut bits);
     // A fold rather than `any`: with no early exit it vectorizes.
     if long.iter().fold(0u8, |acc, &c| acc | c) != 0 {
         let mut pending = [0u64; NULL_WORDS_PER_REG];
         pack_bytes(long, &mut pending);
-        let resolve = resolver();
-        for (w, &word) in pending.iter().enumerate().take(m.div_ceil(64)) {
+        for (w, &word) in pending.iter().enumerate() {
             for j in gnitz_wire::BitIter(word) {
                 bits[w] |= (resolve(w * 64 + j) as u64) << j;
             }
@@ -1454,35 +1426,13 @@ fn eval_morsel(morsel: &Morsel<'_>, scratch: &mut EvalScratch) {
             // Load operations
             // ----------------------------------------------------------------
             Instr::LoadPayloadInt { pi, fi } => {
-                let mut s = k.at(dst);
-                gnitz_wire::for_each_fixed_int!(fi, |FI| {
-                    const W: usize = FI.width();
-                    for (r, c) in s.rd.lanes[..m].iter_mut().zip(bufs.cells::<W>(pi, start, m)) {
-                        *r = FI.decode_le_i64(c);
-                    }
-                });
-                s.load_nulls(1u64 << pi);
-                s.pack_bools();
+                gnitz_wire::for_each_fixed_int!(fi, |FI| { k.load::<{ FI.width() }>(dst, pi, |c| FI.decode_le_i64(c)) })
             }
-
             // Every float register holds an f64 image, so an F32 column widens
             // on load.
-            Instr::LoadPayloadF32 { pi } => {
-                let mut s = k.at(dst);
-                for (r, c) in s.rd.lanes[..m].iter_mut().zip(bufs.cells::<4>(pi, start, m)) {
-                    *r = encode_f64(f32::from_le_bytes(*c) as f64);
-                }
-                s.load_nulls(1u64 << pi);
-                s.pack_bools();
-            }
-
+            Instr::LoadPayloadF32 { pi } => k.load(dst, pi, |c: &[u8; 4]| encode_f64(f32::from_le_bytes(*c) as f64)),
             Instr::LoadPayloadWideFloat { pi } => {
-                let mut s = k.at(dst);
-                for (r, c) in s.rd.lanes[..m].iter_mut().zip(bufs.cells::<16>(pi, start, m)) {
-                    *r = encode_f64(i128::from_le_bytes(*c) as f64);
-                }
-                s.load_nulls(1u64 << pi);
-                s.pack_bools();
+                k.load(dst, pi, |c: &[u8; 16]| encode_f64(i128::from_le_bytes(*c) as f64))
             }
 
             // A PK column undoes the OPK encoding; it is never NULL.
@@ -1520,54 +1470,60 @@ fn eval_morsel(morsel: &Morsel<'_>, scratch: &mut EvalScratch) {
                         })
                     };
                 }
+                // Exact in i128, where only a zero divisor has no value.
                 macro_rules! mixed {
-                    ($op:tt, $ta:ty, $tb:ty) => {
+                    ($f:ident, $ta:ty, $tb:ty) => {
                         k.lanes_or_null(dst, [a, b], |[x, y]| {
-                            let v = i128::from(x as $ta) $op i128::from(y as $tb);
-                            u64::try_from(v).map_or((0, true), |u| (u as i64, false))
+                            let v = i128::from(x as $ta).$f(i128::from(y as $tb));
+                            let v = v.and_then(|v| u64::try_from(v).ok());
+                            (v.unwrap_or(0) as i64, v.is_none())
                         })
                     };
                 }
                 use IntArithOp as Op;
                 match (op, prog.is_u64(a), prog.is_u64(b)) {
-                    (Op::Div, _, _) => k.int_divmod::<false>(dst, a, b),
-                    (Op::Mod, _, _) => k.int_divmod::<true>(dst, a, b),
+                    (Op::Div, true, true) | (Op::Div, false, false) => k.int_divmod::<false>(dst, a, b),
+                    (Op::Mod, true, true) | (Op::Mod, false, false) => k.int_divmod::<true>(dst, a, b),
                     // An overflow flips the sign away from both operands' (add)
                     // or the minuend's where the operands differ in sign (sub).
-                    (Op::Add, false, false) => k.lanes_or_null_sign(dst, [a, b], |[x, y]| {
+                    (Op::Add, false, false) => k.lanes_or_null(dst, [a, b], |[x, y]| {
                         let r = x.wrapping_add(y);
-                        (r, (x ^ r) & (y ^ r))
+                        (r, Sign((x ^ r) & (y ^ r)))
                     }),
-                    (Op::Sub, false, false) => k.lanes_or_null_sign(dst, [a, b], |[x, y]| {
+                    (Op::Sub, false, false) => k.lanes_or_null(dst, [a, b], |[x, y]| {
                         let r = x.wrapping_sub(y);
-                        (r, (x ^ y) & (x ^ r))
+                        (r, Sign((x ^ y) & (x ^ r)))
                     }),
                     (Op::Mul, false, false) => k.lanes_or_null(dst, [a, b], |[x, y]| x.overflowing_mul(y)),
                     (Op::Add, true, true) => unsigned!(overflowing_add),
                     (Op::Sub, true, true) => unsigned!(overflowing_sub),
                     (Op::Mul, true, true) => unsigned!(overflowing_mul),
-                    (Op::Add, true, false) => mixed!(+, u64, i64),
-                    (Op::Sub, true, false) => mixed!(-, u64, i64),
-                    (Op::Mul, true, false) => mixed!(*, u64, i64),
-                    (Op::Add, false, true) => mixed!(+, i64, u64),
-                    (Op::Sub, false, true) => mixed!(-, i64, u64),
-                    (Op::Mul, false, true) => mixed!(*, i64, u64),
+                    (Op::Add, true, false) => mixed!(checked_add, u64, i64),
+                    (Op::Sub, true, false) => mixed!(checked_sub, u64, i64),
+                    (Op::Mul, true, false) => mixed!(checked_mul, u64, i64),
+                    (Op::Div, true, false) => mixed!(checked_div, u64, i64),
+                    (Op::Mod, true, false) => mixed!(checked_rem, u64, i64),
+                    (Op::Add, false, true) => mixed!(checked_add, i64, u64),
+                    (Op::Sub, false, true) => mixed!(checked_sub, i64, u64),
+                    (Op::Mul, false, true) => mixed!(checked_mul, i64, u64),
+                    (Op::Div, false, true) => mixed!(checked_div, i64, u64),
+                    (Op::Mod, false, true) => mixed!(checked_rem, i64, u64),
                 }
             }
             Logical(L::IntUnary { op, a: Reg(a) }) => match (op, prog.is_u64(a)) {
                 // Only `i64::MIN` is negative with its negation, and its
                 // absolute value negative.
-                (IntUnaryOp::Neg, false) => k.lanes_or_null_sign(dst, [a], |[x]| {
+                (IntUnaryOp::Neg, false) => k.lanes_or_null(dst, [a], |[x]| {
                     let r = x.wrapping_neg();
-                    (r, x & r)
+                    (r, Sign(x & r))
                 }),
                 // Only zero negates into a U64.
                 (IntUnaryOp::Neg, true) => k.lanes_or_null(dst, [a], |[x]| (0, x != 0)),
-                (IntUnaryOp::Abs, false) => k.lanes_or_null_sign(dst, [a], |[x]| {
+                (IntUnaryOp::Abs, false) => k.lanes_or_null(dst, [a], |[x]| {
                     let r = x.wrapping_abs();
-                    (r, r)
+                    (r, Sign(r))
                 }),
-                (IntUnaryOp::Abs, true) => k.lanes_or_null(dst, [a], |[x]| (x, false)),
+                (IntUnaryOp::Abs, true) => k.lanes(dst, [a], |[x]| x),
                 (IntUnaryOp::Sign, false) => k.lanes(dst, [a], |[x]| x.signum()),
                 (IntUnaryOp::Sign, true) => k.lanes(dst, [a], |[x]| (x != 0) as i64),
             },
@@ -1615,23 +1571,37 @@ fn eval_morsel(morsel: &Morsel<'_>, scratch: &mut EvalScratch) {
                 let f = gnitz_wire::narrow_f32(decode_f64(x));
                 (encode_f64(f.map_or(0.0, f64::from)), f.is_none())
             }),
+            // The signed test runs in i64, so a U64 target's ceiling is clamped
+            // to `i64::MAX` there.
             Logical(L::IntCast { a: Reg(a), fi }) => {
-                let (lo, hi, hi_u) = int_cast_bounds(fi);
+                let (lo, hi) = fi.range();
                 if !prog.is_u64(a) {
+                    let (lo, hi) = (lo as i64, hi.min(i64::MAX as i128) as i64);
                     k.lanes_or_null(dst, [a], |[x]| (x, x < lo || x > hi))
                 } else {
-                    k.lanes_or_null(dst, [a], |[x]| (x, (x as u64) > hi_u))
+                    k.lanes_or_null(dst, [a], |[x]| (x, x as u64 > hi as u64))
                 }
             }
+            // Rounded to the nearest integer, ties to even, as PostgreSQL's
+            // `rint` does, then range-checked in f64 against the half-open
+            // `[lo, hi + 1)`: both bounds are powers of two, so exact, where
+            // `2^63-1` and `2^64-1` are not. NaN fails every comparison, as ±∞
+            // and an out-of-range value do. A U64 target reads the value as a
+            // U64's bits.
             Logical(L::FloatToInt { a: Reg(a), fi }) => {
-                let window = float_int_window(fi);
+                let (lo, hi) = fi.range();
+                let (lo, hi) = (lo as f64, (hi + 1) as f64);
                 if fi == FixedInt::U64 {
                     k.lanes_or_null(dst, [a], |[x]| {
-                        float_to_int(decode_f64(x), window, true).map_or((0, true), |v| (v, false))
+                        let t = decode_f64(x).round_ties_even();
+                        let fits = t >= lo && t < hi;
+                        (if fits { t as u64 as i64 } else { 0 }, !fits)
                     })
                 } else {
                     k.lanes_or_null(dst, [a], |[x]| {
-                        float_to_int(decode_f64(x), window, false).map_or((0, true), |v| (v, false))
+                        let t = decode_f64(x).round_ties_even();
+                        let fits = t >= lo && t < hi;
+                        (if fits { t as i64 } else { 0 }, !fits)
                     })
                 }
             }
@@ -1678,7 +1648,7 @@ fn eval_morsel(morsel: &Morsel<'_>, scratch: &mut EvalScratch) {
                     let (fa, fb) = (decode_f64(x), decode_f64(y));
                     let is_zero = fb == 0.0;
                     let fb_safe = if is_zero { 1.0 } else { fb };
-                    (encode_f64(fa / fb_safe), is_zero)
+                    (encode_f64(fa / fb_safe), Stored(is_zero))
                 }),
             },
 
@@ -1857,20 +1827,15 @@ fn eval_morsel(morsel: &Morsel<'_>, scratch: &mut EvalScratch) {
                 | L::StrTrim { .. }
                 | L::StrLike { .. },
             ) => unreachable!("resolution lowers {instr:?}"),
-            Instr::StrColConst { op, pi, const_idx } => k.str_cmp(
-                dst,
-                op,
-                StrOperand::column(pi, mo),
-                StrOperand::constant(prog, const_idx as usize),
-            ),
-            Instr::StrColCol { op, pi_a, pi_b } => {
-                k.str_cmp(dst, op, StrOperand::column(pi_a, mo), StrOperand::column(pi_b, mo))
-            }
-            Instr::StrColPrefix { pi, off, len } => k.str_prefix(
-                dst,
-                StrOperand::column(pi, mo),
-                &prog.const_arena[off as usize..][..len as usize],
-            ),
+            Instr::StrColConst { op, pi, const_idx } => k.str_verdicts(dst, 1 << pi, || {
+                cmp_verdicts(op, Column::new(pi, mo), Const::new(prog, const_idx))
+            }),
+            Instr::StrColCol { op, pi_a, pi_b } => k.str_verdicts(dst, 1 << pi_a | 1 << pi_b, || {
+                cmp_verdicts(op, Column::new(pi_a, mo), Column::new(pi_b, mo))
+            }),
+            Instr::StrColPrefix { pi, off, len } => k.str_verdicts(dst, 1 << pi, || {
+                prefix_verdicts(Column::new(pi, mo), &prog.const_arena[off as usize..][..len as usize])
+            }),
 
             // ----------------------------------------------------------------
             // String registers
@@ -1922,16 +1887,17 @@ fn eval_morsel(morsel: &Morsel<'_>, scratch: &mut EvalScratch) {
             // copy; the `str_trim` shape of `expr_kernel_bench` measures it.
             Instr::StrTrim { a, mode, set_idx } => {
                 let set = &prog.trim_sets[set_idx as usize];
+                let in_set = |b: u8| (set[(b >> 6) as usize] >> (b & 63)) & 1 != 0;
                 k.str_kernel(dst, [a], [], move |arena, [v], []| {
                     let s = view_bytes(v, arena, bufs);
                     let (mut lo, mut hi) = (0usize, s.len());
                     if matches!(mode, TrimMode::Both | TrimMode::Leading) {
-                        while lo < hi && in_trim_set(set, s[lo]) {
+                        while lo < hi && in_set(s[lo]) {
                             lo += 1;
                         }
                     }
                     if matches!(mode, TrimMode::Both | TrimMode::Trailing) {
-                        while hi > lo && in_trim_set(set, s[hi - 1]) {
+                        while hi > lo && in_set(s[hi - 1]) {
                             hi -= 1;
                         }
                     }
@@ -1949,36 +1915,31 @@ fn eval_morsel(morsel: &Morsel<'_>, scratch: &mut EvalScratch) {
 
             // One loop per signedness and per integer-or-DECIMAL, so none tests
             // either per row. A DECIMAL is signed; resolve admits its scale only
-            // up to `MAX_DECIMAL_SCALE`. Each kernel reads the register's bits
-            // back out of the widened lane, whichever way it widened.
+            // up to `MAX_DECIMAL_SCALE`.
             Logical(L::IntToStr { a: Reg(a), scale }) => match (prog.is_u64(a), scale) {
-                (false, 0) => k.str_kernel(dst, [], [a], |arena, [], [v]| {
-                    let v = v as i64;
-                    Some(arena_push_text(arena, |b| scaled_bytes(v.unsigned_abs(), v < 0, 0, b)))
+                (false, 0) => k.text_lanes(dst, a, |v, text| {
+                    text.push(scaled_bytes(v.unsigned_abs(), v < 0, 0, &mut [0; VALUE_TEXT_MAX]))
                 }),
-                (true, 0) => k.str_kernel(dst, [], [a], |arena, [], [v]| {
-                    Some(arena_push_text(arena, |b| scaled_bytes(v as u64, false, 0, b)))
+                (true, 0) => k.text_lanes(dst, a, |v, text| {
+                    text.push(scaled_bytes(v as u64, false, 0, &mut [0; VALUE_TEXT_MAX]))
                 }),
-                (_, sc) => k.str_kernel(dst, [], [a], |arena, [], [v]| {
-                    let v = v as i64;
-                    Some(arena_push_text(arena, |b| scaled_bytes(v.unsigned_abs(), v < 0, sc, b)))
+                (_, sc) => k.text_lanes(dst, a, |v, text| {
+                    text.push(scaled_bytes(v.unsigned_abs(), v < 0, sc, &mut [0; VALUE_TEXT_MAX]))
                 }),
             },
             Logical(L::TemporalToStr { a: Reg(a), micros }) => match micros {
-                true => k.str_kernel(dst, [], [a], |arena, [], [v]| {
-                    Some(arena_push_text(arena, |b| timestamp_bytes(v as i64, b)))
+                true => k.text_lanes(dst, a, |v, text| {
+                    text.push(timestamp_bytes(v, &mut [0; VALUE_TEXT_MAX]))
                 }),
-                false => k.str_kernel(dst, [], [a], |arena, [], [v]| {
-                    Some(arena_push_text(arena, |b| date_bytes(v as i64, b)))
-                }),
+                false => k.text_lanes(dst, a, |v, text| text.push(date_bytes(v, &mut [0; VALUE_TEXT_MAX]))),
             },
             // The narrowing is exact: an `f32` register holds a widened f32.
             Logical(L::FloatToStr { a: Reg(a), f32 }) => match f32 {
-                true => k.str_kernel(dst, [], [a], |arena, [], [v]| {
-                    Some(arena_push_float(arena, FloatText(decode_f64(v as i64) as f32)))
+                true => k.text_lanes(dst, a, |v, text| {
+                    let _ = fmt::write(text, format_args!("{}", FloatText(decode_f64(v) as f32)));
                 }),
-                false => k.str_kernel(dst, [], [a], |arena, [], [v]| {
-                    Some(arena_push_float(arena, FloatText(decode_f64(v as i64))))
+                false => k.text_lanes(dst, a, |v, text| {
+                    let _ = fmt::write(text, format_args!("{}", FloatText(decode_f64(v))));
                 }),
             },
 

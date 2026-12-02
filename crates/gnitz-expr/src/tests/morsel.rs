@@ -265,6 +265,11 @@ fn int_arithmetic_over_a_u64_is_exact() {
     assert_eq!(case(IntArithOp::Add), [None, Some(0), None, Some(8)]);
     assert_eq!(case(IntArithOp::Sub), [Some(max - 1), Some(2), Some(1), Some(2)]);
     assert_eq!(case(IntArithOp::Mul), [Some(max), None, Some(0), Some(15)]);
+    assert_eq!(case(IntArithOp::Div), [Some(max), None, Some(0), Some(1)]);
+    assert_eq!(case(IntArithOp::Mod), [Some(0), Some(0), Some(0), Some(2)]);
+    let flipped = |op| ints(&[s(), u()], |r| vec![LogicalInstr::IntArith { op, a: r[0], b: r[1] }]);
+    assert_eq!(flipped(IntArithOp::Div), [Some(0), None, None, Some(0)]);
+    assert_eq!(flipped(IntArithOp::Mod), [Some(1), Some(0), None, Some(3)]);
 }
 
 /// Every float op is the IEEE op, and `/` NULLs a zero divisor.
