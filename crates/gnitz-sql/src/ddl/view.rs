@@ -150,14 +150,8 @@ fn plan_segments<'a>(
     aliases: impl ExactSizeIterator<Item = &'a Ident>,
     props: Option<ViewProps>,
 ) -> Result<ViewBundle, GnitzSqlError> {
-    let ViewBody { stmt, replacing, bounded } = view;
+    let replacing = view.replacing;
     let LoweredView { segments, view, refs, body_columns } = crate::hir::bind_and_lower(cat, query, view, aliases)?;
-    // A body whose inputs cut a segment of their own bounds a view over unbounded copies.
-    if bounded && !segments.is_empty() {
-        return Err(GnitzSqlError::rejected(format!(
-            "{stmt}: a capacity-bounded view's body that compiles to more than one view is not supported"
-        )));
-    }
     let definition = record_definition(text, refs, body_columns)?;
     Ok(ViewBundle {
         name,

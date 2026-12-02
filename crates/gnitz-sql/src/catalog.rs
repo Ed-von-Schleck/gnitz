@@ -19,9 +19,9 @@ pub(crate) trait Catalog {
     }
 
     /// Column `col`, by schema position, of relation `tid` as an `ANALYZE`
-    /// planning this statement read it; `None` where none did.
-    fn measured_column(&self, _tid: u64, _col: usize) -> Option<ColMeasures> {
-        None
+    /// planning this statement read it.
+    fn measured_column(&self, _tid: u64, _col: usize) -> ColMeasures {
+        ColMeasures::default()
     }
 
     /// The relation `name` a statement reads: [`Self::probe`], with absence an error.
@@ -33,9 +33,10 @@ pub(crate) trait Catalog {
 /// What an `ANALYZE` read of one column.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ColMeasures {
-    /// Its distinct values, at least one; `None` for a float column, which no
-    /// read groups by.
+    /// Its distinct values, at least one; `None` where no read grouped by it,
+    /// as none does a float column.
     pub(crate) distinct: Option<f64>,
-    /// Its least and greatest value, for a numeric column holding one.
+    /// Its least and greatest value, where a read found a numeric column
+    /// holding one.
     pub(crate) bounds: Option<(f64, f64)>,
 }

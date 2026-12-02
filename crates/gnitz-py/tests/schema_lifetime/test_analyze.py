@@ -11,7 +11,7 @@ The join-order choice itself is planned without a server in
 
 import pytest
 import gnitz
-from _read import reads_alike
+from _read import reads_alike, rows
 from _sql import insert
 
 # Two filters of one shape: by shape alone they tie, and the written order joins
@@ -58,6 +58,22 @@ def test_analyze_plans_a_view_again_by_what_its_sources_hold(shop):
     _events(shop, 2000, 2500)
     shop.execute_sql("DELETE FROM events WHERE id < 300; UPDATE users SET plan = 1 WHERE id = 8")
     reads_alike(shop, "v", "f", key=None)
+
+
+def test_a_view_analyze_replaces_keeps_its_column_names_and_definition(shop):
+    """A view whose column list renames its body's columns is replaced under
+    those names, recording the definition it was created with."""
+    shop.execute_sql(f"CREATE VIEW v (event, spent, land) AS {_BODY}")
+    _events(shop, 0, 2000)
+    definition = "SELECT definition FROM _system.views WHERE name = 'v'"
+    before = rows(shop, definition)
+    assert len(before) == 1
+    v = _id(shop, "v")
+    shop.execute_sql("ANALYZE")
+    assert _id(shop, "v") != v
+    assert rows(shop, definition) == before
+    shop.execute_sql(f"CREATE VIEW f (event, spent, land) AS {_BODY}")
+    reads_alike(shop, "v", "f", reads=["SELECT event, spent, land FROM {v}"], key=None)
 
 
 def test_analyze_of_a_relation_plans_the_views_reading_it(shop):

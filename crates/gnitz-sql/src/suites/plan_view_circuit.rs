@@ -834,7 +834,7 @@ fn an_inner_join_an_analyze_plans_is_ordered_by_what_its_relations_hold() {
     assert_eq!(first_segment(&cat, by_cat), vec![50, 51]);
     // Each column's distinct values, by schema position; `price` is also bounded.
     let measured = |rows: f64, cols: &[(usize, f64)]| Measures {
-        rows,
+        rows: Some(rows),
         cols: (cols.iter())
             .map(|&(at, distinct)| (at, ColMeasures { distinct: Some(distinct), bounds: None }))
             .collect(),

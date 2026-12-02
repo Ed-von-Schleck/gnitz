@@ -200,7 +200,7 @@ fn choose<'a>(
         .collect();
     let measured = |col: ColId| {
         (origin.get(&col))
-            .and_then(|&(tid, i)| cat.measured_column(tid, i))
+            .map(|&(tid, i)| cat.measured_column(tid, i))
             .unwrap_or_default()
     };
     let mut keeps = vec![1.0f64; n];

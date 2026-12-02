@@ -1,18 +1,18 @@
 //! Statement dispatch: routes a `Statement` to its handler in `ddl` or `dml`,
 //! each planned against the statement's catalog and then run on the client.
 
-use crate::SqlResult;
 use crate::analyze;
 use crate::catalog::Catalog;
 use crate::dml::ReadPlan;
 use crate::error::{GnitzSqlError, reject_if, unsupported_clause};
 use crate::names::extract_global_name;
 use crate::select_cache::Script;
-use crate::source::{StatementText, split_statements};
-use crate::{ddl, dml};
+use crate::source::StatementText;
+use crate::{GnitzDialect, SqlResult, ddl, dml};
 use gnitz_core::{GnitzClient, RelDescriptor, RelName, ScanReply};
 use gnitz_wire::WireStatus;
 use sqlparser::ast::{Ident, Query, Statement};
+use sqlparser::parser::Parser;
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
@@ -194,11 +194,8 @@ pub(crate) async fn read_rows(
     schema_name: &str,
     sql: &str,
 ) -> Result<ScanReply, GnitzSqlError> {
-    let parsed = split_statements(sql)?;
-    let [(Statement::Query(query), _)] = &parsed[..] else {
-        unreachable!("a composed read is one SELECT");
-    };
-    match execute_select(client, schema_name, |cat| dml::plan_read(query, cat)).await? {
+    let query = Parser::new(&GnitzDialect).try_with_sql(sql)?.parse_query()?;
+    match execute_select(client, schema_name, |cat| dml::plan_read(&query, cat)).await? {
         SqlResult::Rows(reply) => Ok(reply),
         _ => unreachable!("a SELECT answers rows"),
     }

@@ -210,8 +210,8 @@ fn collapse_identity(rel: Rc<RelExpr>) -> (Rc<RelExpr>, Vec<ColumnDef>) {
 /// The view statement a body is bound for.
 #[derive(Clone, Copy)]
 pub(crate) struct ViewBody {
-    /// `CREATE VIEW` or `ALTER VIEW`, so a rejection names the statement the user
-    /// wrote.
+    /// `CREATE VIEW`, `ALTER VIEW` or `ANALYZE`, so a rejection names the
+    /// statement the user wrote.
     pub stmt: &'static str,
     /// The id of the view this statement supersedes, which the body may not read.
     pub replacing: Option<u64>,

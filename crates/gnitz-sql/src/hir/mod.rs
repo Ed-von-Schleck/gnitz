@@ -42,7 +42,7 @@ pub(crate) struct LoweredView {
 /// The one compiler core: bind a query — its envelope, its CTEs, then its body — to one
 /// `RelExpr` tree, and lower it to its segments and view. A CTE is a subtree of that
 /// tree shared by every reference naming it, so nothing compiles before the tree is
-/// whole.
+/// whole. A capacity-bounded view's body must lower to that view alone.
 pub(crate) fn bind_and_lower<'a>(
     cat: &dyn crate::catalog::Catalog,
     query: &sqlparser::ast::Query,
@@ -60,10 +60,16 @@ pub(crate) fn bind_and_lower<'a>(
         .map(|c| String::from(&*c.def.name))
         .collect();
     bind::apply_positional_aliases(aliases, names.iter_mut().map(|c| &mut c.def), stmt)?;
-    let (segments, view) = lower::lower(rel, &names)?;
+    let (segments, planned) = lower::lower(rel, &names)?;
+    // A body whose inputs cut a segment of their own bounds a view over unbounded copies.
+    if view.bounded && !segments.is_empty() {
+        return Err(GnitzSqlError::rejected(format!(
+            "{stmt}: a capacity-bounded view's body that compiles to more than one view is not supported"
+        )));
+    }
     Ok(LoweredView {
         segments,
-        view,
+        view: planned,
         refs: cx.refs.into_inner(),
         body_columns,
     })
