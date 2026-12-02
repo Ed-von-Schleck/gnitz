@@ -103,20 +103,21 @@ of them, and qualify a column name both of them have.
 
 ## Aggregates and windows
 
-- **`DISTINCT` aggregates over different arguments** in one query, such as
-  `COUNT(DISTINCT a)` beside `COUNT(DISTINCT b)`: compute each in a view of
-  its own. A `FILTER` makes the argument a different one, so
-  `COUNT(DISTINCT a)` beside `COUNT(DISTINCT a) FILTER (WHERE …)` is refused
-  too.
+- **`COUNT`, `SUM` and `AVG` over a floating-point argument as `DISTINCT`**:
+  telling its values apart is key equality, which `-0.0` beside `0.0` and
+  `NaN` break. `CAST` the argument to a `DECIMAL` to count its distinct
+  values.
+
+```sql
+CREATE TABLE readings (id BIGINT PRIMARY KEY, x DOUBLE);
+```
 
 ```sql,refused
-CREATE VIEW reach AS
-    SELECT region, COUNT(DISTINCT name) AS names, COUNT(DISTINCT id) AS ids
-    FROM customers GROUP BY region;
+SELECT COUNT(DISTINCT x) FROM readings;
 ```
 
 ```text
-DISTINCT aggregates: every DISTINCT aggregate of one query must read the same argument
+DISTINCT aggregate: float column 'x' cannot be a key (IEEE-754 -0.0/+0.0 and NaN break key equality)
 ```
 
 - **`STRING_AGG`, `ARRAY_AGG`, percentiles, `STDDEV`, `VARIANCE`, `MEDIAN`**

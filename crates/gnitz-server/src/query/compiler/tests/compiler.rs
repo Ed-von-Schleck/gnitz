@@ -55,7 +55,7 @@ const BY_COL1: [OrderKey; 1] = [OrderKey { col: 1, desc: false, nulls_first: fal
 fn global(op: AggFunc) -> GroupAggs {
     GroupAggs {
         group_cols: vec![],
-        aggs: vec![AggDescriptor { agg_op: op, col_idx: 1 }, AggDescriptor::COUNT_STAR],
+        aggs: vec![AggDescriptor::of(op, 1), AggDescriptor::COUNT_STAR],
     }
 }
 

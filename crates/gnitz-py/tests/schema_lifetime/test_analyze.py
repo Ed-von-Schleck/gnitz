@@ -24,6 +24,11 @@ _BODY = ("SELECT e.id, e.amount, u.country FROM events e, users u, items i "
 def shop(client):
     """100 `users`, nearly all on plan 0, and 40 `items` in 20 categories, with
     `events` over them still empty."""
+    return _shop(client)
+
+
+def _shop(client):
+    """The `shop` fixture's tables and rows, in `client`'s schema."""
     client.execute_sql(
         "CREATE TABLE users (id BIGINT NOT NULL PRIMARY KEY, plan BIGINT NOT NULL, country BIGINT NOT NULL); "
         "CREATE TABLE items (id BIGINT NOT NULL PRIMARY KEY, cat BIGINT NOT NULL); "
@@ -58,6 +63,21 @@ def test_analyze_plans_a_view_again_by_what_its_sources_hold(shop):
     _events(shop, 2000, 2500)
     shop.execute_sql("DELETE FROM events WHERE id < 300; UPDATE users SET plan = 1 WHERE id = 8")
     reads_alike(shop, "v", "f", key=None)
+
+
+def test_analyze_measures_more_rows_per_worker_than_an_adhoc_fold_holds_groups(own_server):
+    """ANALYZE reads each join side by an ad-hoc fold grouped by its join key,
+    whose per-worker partials number that key's values: every worker holds
+    more `events` than the group cap, yet the values of each key fit it."""
+    with gnitz.connect(own_server.start(extra_env={"GNITZ_ADHOC_GROUP_CAP": "200"}).target) as client:
+        _shop(client)
+        client.execute_sql(f"CREATE VIEW v AS {_BODY}")
+        _events(client, 0, 2000)
+        v = _id(client, "v")
+        client.execute_sql("ANALYZE")
+        assert _id(client, "v") != v
+        client.execute_sql(f"CREATE VIEW f AS {_BODY}")
+        reads_alike(client, "v", "f", key=None)
 
 
 def test_a_view_analyze_replaces_keeps_its_column_names_and_definition(shop):

@@ -102,10 +102,22 @@ pub(crate) fn explain_lines(plan: &ReadPlan, local: bool) -> Vec<String> {
             (read, projection_line(&plan.schema, source))
         }
         ReadCase::Fold { read, finish, reduce_schema, is_distinct } => {
-            let SinkKind::Fold(agg) = &read.spec.sink.kind else {
+            let SinkKind::Fold { agg, .. } = &read.spec.sink.kind else {
                 unreachable!("a fold read ships a fold sink")
             };
-            (read, fold_line(agg, reduce_schema, finish.has_having(), *is_distinct))
+            // A read of DISTINCT aggregates groups by the group columns, then
+            // the DISTINCT arguments.
+            let (groups, sets) = agg
+                .group_cols
+                .split_at(finish.set_keys().unwrap_or(agg.group_cols.len()));
+            let fold = GroupAggs {
+                group_cols: groups.to_vec(),
+                aggs: agg.aggs.clone(),
+            };
+            (
+                read,
+                fold_line(&fold, sets, reduce_schema, finish.has_having(), *is_distinct),
+            )
         }
     };
     // What is read. The view suffix is a real cost of the read: a server read of a
@@ -217,8 +229,9 @@ fn projection_line(schema: &Schema, source: Option<&Schema>) -> String {
 
 /// What the worker folds: the PHYSICAL aggregate list, which is why an AVG shows
 /// as its SUM and a count and why the match below is over the *wire*
-/// enum — the one carrying no `Avg`.
-fn fold_line(agg: &GroupAggs, reduce_schema: &Schema, has_having: bool, is_distinct: bool) -> String {
+/// enum — the one carrying no `Avg` — and each value of the DISTINCT arguments
+/// `sets` beside its groups.
+fn fold_line(agg: &GroupAggs, sets: &[u32], reduce_schema: &Schema, has_having: bool, is_distinct: bool) -> String {
     // Named against the reduce input, not the source: with a pre-map the reduce
     // groups and aggregates columns the source does not have, and the hidden
     // `_preN` the pre-map minted for the written expression is the only name one
@@ -250,8 +263,17 @@ fn fold_line(agg: &GroupAggs, reduce_schema: &Schema, has_having: bool, is_disti
             format!("{op}({})", reduce_schema.columns()[s.col_idx as usize].name)
         })
         .collect();
+    if !sets.is_empty() {
+        line = format!(
+            "{line} and each value of ({})",
+            column_names(reduce_schema.columns(), sets)
+        );
+    }
     if !is_distinct && !ops.is_empty() {
         line = format!("{line}: {}", ops.join(", "));
+    }
+    if !sets.is_empty() {
+        line.push_str("; DISTINCT aggregates folded onto the groups client-side");
     }
     if has_having {
         line.push_str("; HAVING applied client-side");

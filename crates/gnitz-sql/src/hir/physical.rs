@@ -11,7 +11,7 @@ use crate::error::GnitzSqlError;
 use crate::ir::{BExpr, BoundExpr};
 use crate::project::{compute_map, payload_program};
 use gnitz_core::{RelDescriptor, Schema};
-use gnitz_wire::{AggDescriptor, ColumnDef, ComputeMap, GroupAggs, OrderKey};
+use gnitz_wire::{AggDescriptor, AggFunc as WireAggFunc, ColumnDef, ComputeMap, GroupAggs, OrderKey, TypeCode};
 use gnitz_zset::schema::{ReduceOutSlot, reduce_out_layout};
 use std::sync::Arc;
 
@@ -82,7 +82,7 @@ impl Frame {
             .map(|c| {
                 // COUNT(*) reads no column; slot 0 is the placeholder.
                 let col_idx = c.arg.map(|id| self.slot(id)).transpose()?.unwrap_or(0) as u32;
-                Ok(AggDescriptor { agg_op: c.op, col_idx })
+                Ok(AggDescriptor::of(c.op, col_idx))
             })
             .collect::<Result<Vec<_>, GnitzSqlError>>()?;
         Ok(GroupAggs {
@@ -357,6 +357,133 @@ pub(crate) fn projection_map(items: &[ProjEntry], input: &Frame) -> Result<(Opti
         false => Some(compute_map(payload_program(&items, &out.schema, input)?, &out.schema)),
     };
     Ok((map, out))
+}
+
+/// The map writing `payload` — each slot an expression over `input`'s slots,
+/// the identity naming it and its column — behind `input`'s key region, which
+/// it carries as it is, and the frame of the rows it writes.
+pub(crate) fn keyed_map(
+    payload: Vec<(BoundExpr, Option<ColId>, ColumnDef)>,
+    input: &Frame,
+) -> Result<(ComputeMap, Frame), GnitzSqlError> {
+    let src = &input.schema;
+    let key = (src.pk_cols().iter()).map(|&pk| {
+        (
+            BExpr::ColRef(pk as usize),
+            input.layout[pk as usize],
+            src.columns()[pk as usize].clone(),
+        )
+    });
+    let (items, slots): (Vec<BoundExpr>, Vec<Slot>) = key.chain(payload).map(|(e, id, def)| (e, (id, def))).unzip();
+    let out = Frame::new(slots, src.pk_cols().len())?;
+    let map = compute_map(payload_program(&items, &out.schema, src)?, &out.schema);
+    Ok((map, out))
+}
+
+/// The rows a reduce reads whose aggregates fold more than one set of rows
+/// ([`AggCol::over`]): one image of each set, under one payload layout — the
+/// group columns, then one column per DISTINCT argument, holding its value in
+/// its own set's image and NULL in every other, then one per argument of an
+/// aggregate of the input's rows, holding its value in the rows' image and NULL
+/// in every set's; a COUNT(*)'s holds TRUE. Each aggregate reads its own set's
+/// column, which every other set's rows hold NULL in, and every aggregate skips
+/// a NULL — a COUNT reads as the count of its column's values — so each folds
+/// its own set's rows alone, as `FILTER (WHERE …)` folds the rows it keeps.
+pub(crate) struct SetUnion {
+    /// The sets, `None` the input's rows.
+    pub(crate) sets: Vec<Option<ColId>>,
+    /// The group columns, each once.
+    pub(crate) groups: Vec<ColId>,
+    /// The DISTINCT arguments, in `sets` order.
+    distinct: Vec<ColId>,
+    /// The arguments of the rows' aggregates, `None` a COUNT(*)'s.
+    args: Vec<Option<ColId>>,
+}
+
+impl SetUnion {
+    /// The union a reduce over `group_cols` computing `aggs` reads.
+    pub(crate) fn of(group_cols: &[ColId], aggs: &[AggCol]) -> SetUnion {
+        fn push<T: PartialEq>(v: &mut Vec<T>, x: T) {
+            if !v.contains(&x) {
+                v.push(x);
+            }
+        }
+        let mut u = SetUnion {
+            sets: Vec::new(),
+            groups: Vec::new(),
+            distinct: Vec::new(),
+            args: Vec::new(),
+        };
+        group_cols.iter().for_each(|&g| push(&mut u.groups, g));
+        for c in aggs {
+            push(&mut u.sets, c.over);
+            match c.over {
+                Some(d) => push(&mut u.distinct, d),
+                None => push(&mut u.args, c.arg),
+            }
+        }
+        u
+    }
+
+    /// The payload's columns, each typed as `def` types the input column it
+    /// reads; a group column named by its identity.
+    pub(crate) fn payload(&self, def: impl Fn(ColId) -> ColumnDef) -> Vec<Slot> {
+        let padded = |d: ColumnDef| ColumnDef { is_nullable: true, ..d.hidden() };
+        let groups = self.groups.iter().map(|&g| (Some(g), def(g)));
+        let distinct = self.distinct.iter().map(|&d| (None, padded(def(d))));
+        let args = (self.args.iter()).map(|a| match a {
+            Some(a) => (None, padded(def(*a))),
+            None => (None, padded(ColumnDef::new("_rows", TypeCode::Bool, true))),
+        });
+        groups.chain(distinct).chain(args).collect()
+    }
+
+    /// Set `set`'s image of the payload, `read` resolving an input column.
+    pub(crate) fn image(
+        &self,
+        set: Option<ColId>,
+        read: impl Fn(ColId) -> Result<BoundExpr, GnitzSqlError>,
+    ) -> Result<Vec<BoundExpr>, GnitzSqlError> {
+        let groups = self.groups.iter().map(|&g| read(g));
+        let distinct = (self.distinct.iter()).map(|&d| match set == Some(d) {
+            true => read(d),
+            false => Ok(BExpr::LitNull),
+        });
+        let args = (self.args.iter()).map(|&a| match (set, a) {
+            (None, Some(a)) => read(a),
+            (None, None) => Ok(BExpr::LitBool(true)),
+            (Some(_), _) => Ok(BExpr::LitNull),
+        });
+        groups.chain(distinct).chain(args).collect()
+    }
+
+    /// The payload column aggregate `c` reads, and the op it folds it by.
+    pub(crate) fn read_by(&self, c: &AggCol) -> (WireAggFunc, usize) {
+        let at = match c.over {
+            Some(d) => {
+                debug_assert!(c.arg.is_none_or(|a| a == d), "a DISTINCT aggregate reads its argument");
+                self.groups.len() + self.distinct.iter().position(|&s| s == d).expect("a set's column")
+            }
+            None => {
+                let i = self
+                    .args
+                    .iter()
+                    .position(|&a| a == c.arg)
+                    .expect("an argument's column");
+                self.groups.len() + self.distinct.len() + i
+            }
+        };
+        let op = match c.op {
+            WireAggFunc::Count => WireAggFunc::CountNonNull,
+            op => op,
+        };
+        (op, at)
+    }
+
+    /// Where the payload's DISTINCT argument columns start, one each.
+    pub(crate) fn distinct_cols(&self) -> std::ops::Range<usize> {
+        self.groups.len()..self.groups.len() + self.distinct.len()
+    }
 }
 
 #[cfg(test)]

@@ -175,7 +175,8 @@ fn a_filtered_read_over_many_runs_keeps_the_survivors_net_weights() {
 }
 
 /// The fold sink folds exactly the predicate's survivors of every chunk, mapped or
-/// not: one partial per group, its count the survivors' summed weight.
+/// not: one partial per group, its count the survivors' summed weight — and
+/// each survivor once more per further map it folds through.
 #[test]
 fn a_fold_counts_the_survivors_of_every_chunk() {
     let schema = make_schema_u64_i64();
@@ -185,12 +186,20 @@ fn a_fold_counts_the_survivors_of_every_chunk() {
         group_cols: vec![1],
         aggs: vec![AggDescriptor::COUNT_STAR],
     };
-    for map in [None, map_of(LogicalProgram::copy_cols(&[1]), &schema)] {
+    let copy = || map_of(LogicalProgram::copy_cols(&[1]), &schema);
+    for (map, also, n) in [
+        (None, vec![], 14),
+        (copy(), vec![], 14),
+        (copy(), copy().into_iter().collect(), 28),
+    ] {
         let spec = ReadSpec {
             bound: ReadBound::None,
             exclude: None,
             predicate: between(1, 0, 2),
-            sink: ReadSink { map, kind: SinkKind::Fold(agg.clone()) },
+            sink: ReadSink {
+                map,
+                kind: SinkKind::Fold { agg: agg.clone(), also },
+            },
         };
         let got = run(&r, spec).unwrap();
         let mut groups: Vec<(i64, i64, i64)> = (0..got.len())
@@ -204,7 +213,7 @@ fn a_fold_counts_the_survivors_of_every_chunk() {
             .collect();
         groups.sort_unstable();
         // Seven ids per surviving `val`, each at weight 2; `val = 2` fails the predicate.
-        assert_eq!(groups, [(0, 1, 14), (1, 1, 14)]);
+        assert_eq!(groups, [(0, 1, n), (1, 1, n)]);
     }
 }
 
@@ -221,13 +230,31 @@ fn a_malformed_request_is_refused() {
     let walk = |c: u32| ReadSpec::all_rows(col_range(c, 0, 9));
     let own = schema.layout_digest();
     let two_slots = SchemaDescriptor::new(&[col(TypeCode::U64), col(TypeCode::I64), col(TypeCode::I64)], &[0]);
+    let one_slot = SchemaDescriptor::new(&[col(TypeCode::U64), col(TypeCode::I64)], &[0]);
     let fold = ReadSpec {
         sink: ReadSink {
             map: None,
-            kind: SinkKind::Fold(GroupAggs {
-                group_cols: vec![1],
-                aggs: vec![AggDescriptor::COUNT_STAR],
-            }),
+            kind: SinkKind::Fold {
+                agg: GroupAggs {
+                    group_cols: vec![1],
+                    aggs: vec![AggDescriptor::COUNT_STAR],
+                },
+                also: Vec::new(),
+            },
+        },
+        ..rows_spec(None, None)
+    };
+    // A fold through `map` and a further map writing `out` by `program`.
+    let further = |map, program, out: &SchemaDescriptor| ReadSpec {
+        sink: ReadSink {
+            map,
+            kind: SinkKind::Fold {
+                agg: GroupAggs {
+                    group_cols: vec![1],
+                    aggs: vec![AggDescriptor::COUNT_STAR],
+                },
+                also: map_of(program, out).into_iter().collect(),
+            },
         },
         ..rows_spec(None, None)
     };
@@ -250,6 +277,20 @@ fn a_malformed_request_is_refused() {
         (rows_spec(None, cut(1, vec![])), own ^ 1, other_layout),
         (rows_spec(None, cut(1, order_by(1, false))), own ^ 1, other_layout),
         (fold.clone(), layout_of(&schema, &fold.sink) ^ 1, other_layout),
+        (
+            further(None, LogicalProgram::copy_cols(&[1, 1]), &two_slots),
+            own,
+            "follow its map",
+        ),
+        (
+            further(
+                map_of(LogicalProgram::copy_cols(&[1]), &one_slot),
+                LogicalProgram::copy_cols(&[1, 1]),
+                &two_slots,
+            ),
+            own,
+            "different layouts",
+        ),
     ];
     for (spec, layout, why) in cases {
         let Err(err) = r.scan_spec(TID, spec.clone(), layout, None, OnEvalError::Refuse) else {
@@ -337,10 +378,13 @@ fn an_exclusion_drops_its_keys_whole_groups() {
 
             let count = ReadSink {
                 map: None,
-                kind: SinkKind::Fold(GroupAggs {
-                    group_cols: vec![],
-                    aggs: vec![AggDescriptor::COUNT_STAR],
-                }),
+                kind: SinkKind::Fold {
+                    agg: GroupAggs {
+                        group_cols: vec![],
+                        aggs: vec![AggDescriptor::COUNT_STAR],
+                    },
+                    also: Vec::new(),
+                },
             };
             let folded = run(&r, excluding(count)).unwrap();
             let total: i64 = want.iter().map(|&(_, w, _)| w).sum();

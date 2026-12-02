@@ -18,6 +18,7 @@ What one changed input row costs, and what the view keeps:
 | Cross join | Every row of the other side | Each input |
 | `COUNT`, `SUM`, `AVG`, `BOOL_AND`, `BOOL_OR` | Adding the change to its group's value | One row per group |
 | `MIN`, `MAX` | A comparison with the group's value, and a lookup of the next one when the current one is deleted | An index of each group's values |
+| `COUNT(DISTINCT x)`, `SUM(DISTINCT x)`, `AVG(DISTINCT x)` | A lookup of the count of that row's group and `x`, then, where it rises from or falls to zero, adding the change to the group's value | Each group's distinct values of each argument, and one row per group |
 | `DISTINCT`, `UNION`, `INTERSECT`, `EXCEPT` | A lookup of that row's count | The rows' counts |
 | Window with `ORDER BY` | Reading its partition before it, and emitting every row after it again | Each partition, in order |
 | Window without `ORDER BY` | Emitting every row of its partition again when the partition's value changes | Each partition |

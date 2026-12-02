@@ -47,7 +47,7 @@ fn adhoc_fold_bench() {
         SchemaColumn::new(TypeCode::I32, true),
         SchemaColumn::new(TypeCode::F64, false),
     ]);
-    let agg = |col_idx: u32, agg_op: AggFunc| AggDescriptor { col_idx, agg_op };
+    let agg = |col_idx: u32, agg_op: AggFunc| AggDescriptor::of(agg_op, col_idx);
     let agg_sets: [(&str, Vec<AggDescriptor>); 13] = [
         ("count", vec![AggDescriptor::COUNT_STAR]),
         // A 64-bit sum whole, wide, and wide and narrowed, as the planner
@@ -136,7 +136,7 @@ fn adhoc_fold_shapes_bench() {
         ],
         &[0, 1, 2],
     );
-    let agg = |col_idx: u32, agg_op: AggFunc| AggDescriptor { col_idx, agg_op };
+    let agg = |col_idx: u32, agg_op: AggFunc| AggDescriptor::of(agg_op, col_idx);
     use AggFunc::{CountNonNull as Cnn, Max, Min, Sum};
     let agg_sets: Vec<(&str, Vec<AggDescriptor>)> = vec![
         ("sum pk1(u32 mid)", vec![agg(1, Sum)]),
@@ -271,10 +271,7 @@ fn adhoc_fold_sparse_bench() {
             .collect();
         let spec = GroupAggs {
             group_cols: group_cols.clone(),
-            aggs: vec![
-                AggDescriptor::COUNT_STAR,
-                AggDescriptor { agg_op: AggFunc::Sum, col_idx: sum_col },
-            ],
+            aggs: vec![AggDescriptor::COUNT_STAR, AggDescriptor::of(AggFunc::Sum, sum_col)],
         };
         let n = CHUNK as usize;
         for (density, ranges) in [
@@ -342,7 +339,7 @@ fn adhoc_fold_finish_bench() {
             b.finish()
         })
         .collect();
-    let agg = |col_idx: u32, agg_op: AggFunc| AggDescriptor { col_idx, agg_op };
+    let agg = |col_idx: u32, agg_op: AggFunc| AggDescriptor::of(agg_op, col_idx);
     let agg_sets: [(&str, Vec<AggDescriptor>); 3] = [
         ("count", vec![AggDescriptor::COUNT_STAR]),
         (

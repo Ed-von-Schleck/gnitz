@@ -107,6 +107,14 @@ impl AdhocFold {
     }
 }
 
+/// `agg` folded over every row of `rows`, which hold positive weights: one row
+/// per group, sorted by key.
+pub fn fold_all(rows: &Batch, agg: &GroupAggs) -> Result<Batch, String> {
+    let mut fold = AdhocFold::new(rows.schema(), agg, usize::MAX)?;
+    fold.fold_ranges(rows, &[(0, rows.len())])?;
+    Ok(fold.finish().into_consolidated())
+}
+
 /// One chunk's surviving rows, each assigned its group's ordinal; a group met
 /// for the first time is appended to `groups`.
 struct AssignGroups<'a> {

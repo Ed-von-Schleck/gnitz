@@ -56,21 +56,44 @@ fn roundtrips_every_bound_against_every_sink() {
         SinkKind::Rows { cut: cut(100, vec![]) },
         SinkKind::Rows { cut: cut(100, sample_order()) },
         // Every aggregate the enum names, at a distinct source column.
-        SinkKind::Fold(GroupAggs {
-            group_cols: vec![0, 3],
-            aggs: AggFunc::ALL
-                .iter()
-                .enumerate()
-                .map(|(i, &agg_op)| AggDescriptor { agg_op, col_idx: i as u32 })
-                .collect(),
-        }),
+        SinkKind::Fold {
+            agg: GroupAggs {
+                group_cols: vec![0, 3],
+                aggs: AggFunc::ALL
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &agg_op)| AggDescriptor::of(agg_op, i as u32))
+                    .collect(),
+            },
+            also: Vec::new(),
+        },
         // DISTINCT: group cols, no aggs.
-        SinkKind::Fold(GroupAggs { group_cols: vec![1, 2, 5], aggs: vec![] }),
+        SinkKind::Fold {
+            agg: GroupAggs { group_cols: vec![1, 2, 5], aggs: vec![] },
+            also: Vec::new(),
+        },
         // A global aggregate: no group cols.
-        SinkKind::Fold(GroupAggs {
-            group_cols: vec![],
-            aggs: vec![AggDescriptor { agg_op: AggFunc::Min, col_idx: 4 }],
-        }),
+        SinkKind::Fold {
+            agg: GroupAggs {
+                group_cols: vec![],
+                aggs: vec![AggDescriptor::of(AggFunc::Min, 4)],
+            },
+            also: Vec::new(),
+        },
+        // A fold of each row through two further maps.
+        SinkKind::Fold {
+            agg: GroupAggs {
+                group_cols: vec![1],
+                aggs: vec![AggDescriptor::COUNT_STAR],
+            },
+            also: vec![
+                ComputeMap {
+                    program: vec![3, 1],
+                    out_cols: vec![(TypeCode::I64, true)],
+                },
+                ComputeMap { program: vec![], out_cols: vec![] },
+            ],
+        },
     ];
     for (i, bound) in bounds.iter().enumerate() {
         for map in &maps {
@@ -129,10 +152,13 @@ fn the_encoded_bytes_are_pinned() {
                 program: vec![7],
                 out_cols: vec![(TypeCode::I64, true)],
             }),
-            kind: SinkKind::Fold(GroupAggs {
-                group_cols: vec![2],
-                aggs: vec![AggDescriptor { agg_op: AggFunc::Min, col_idx: 4 }],
-            }),
+            kind: SinkKind::Fold {
+                agg: GroupAggs {
+                    group_cols: vec![2],
+                    aggs: vec![AggDescriptor::of(AggFunc::Min, 4)],
+                },
+                also: Vec::new(),
+            },
         },
     };
     #[rustfmt::skip]
@@ -146,6 +172,7 @@ fn the_encoded_bytes_are_pinned() {
         1,                      // sink: fold
         1, 0, 2, 0, 0, 0,       // group columns
         1, 0, 3, 4, 0, 0, 0,    // aggregates: MIN over column 4
+        0, 0,                   // no further map
     ];
     assert_eq!(fold.encode(), want);
 }
@@ -202,16 +229,20 @@ fn each_decode_guard_rejects_its_own_forgery() {
     let fold = |aggs: Vec<AggDescriptor>| ReadSpec {
         sink: ReadSink {
             map: None,
-            kind: SinkKind::Fold(GroupAggs { group_cols: vec![], aggs }),
+            kind: SinkKind::Fold {
+                agg: GroupAggs { group_cols: vec![], aggs },
+                also: Vec::new(),
+            },
         },
         ..empty_spec()
     };
-    let min = AggDescriptor { agg_op: AggFunc::Min, col_idx: 0 };
+    let min = AggDescriptor::of(AggFunc::Min, 0);
     let bad_agg = crate::outside(AggFunc::from_wire);
     let bad_agg_op = {
-        // The last aggregate's op byte, then its u32 column.
+        // The last aggregate's op byte, then its u32 column and the empty map
+        // list.
         let mut bytes = fold(vec![min]).encode();
-        let at = bytes.len() - 5;
+        let at = bytes.len() - 7;
         bytes[at] = bad_agg;
         bytes
     };
@@ -280,7 +311,10 @@ fn each_decode_guard_rejects_its_own_forgery() {
                 program: vec![4, 1],
                 out_cols: vec![(TypeCode::I64, true)],
             }),
-            kind: SinkKind::Fold(GroupAggs { group_cols: vec![0], aggs: vec![min] }),
+            kind: SinkKind::Fold {
+                agg: GroupAggs { group_cols: vec![0], aggs: vec![min] },
+                also: Vec::new(),
+            },
         },
     }
     .encode();

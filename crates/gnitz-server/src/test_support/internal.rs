@@ -711,10 +711,7 @@ pub fn join_chain_under_a_reduce(engine: &mut CatalogEngine, t: u64, u: u64) -> 
     let joined = ["k", "t_id", "u_id"].map(|name| col_def(name, TypeCode::U64));
     let joined_schema =
         crate::test_support::u64_pk_schema(&[gnitz_zset::schema::SchemaColumn::new(TypeCode::U64, false); 2]);
-    let aggs = [
-        AggDescriptor { agg_op: AggFunc::Sum, col_idx: 1 },
-        AggDescriptor::COUNT_STAR,
-    ];
+    let aggs = [AggDescriptor::of(AggFunc::Sum, 1), AggDescriptor::COUNT_STAR];
     let reduced = *gnitz_trace::stream::ReducePlan::from_wire(&joined_schema, &[0], &aggs, false)
         .unwrap()
         .output_schema();

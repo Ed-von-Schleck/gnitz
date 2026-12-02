@@ -20,7 +20,7 @@ fn op_window_bench() {
     // `grp`, `key` and `val`, behind the U64 id.
     let schema = u64_pk_schema(&[SchemaColumn::new(TypeCode::I64, false); 3]);
     let order = [OrderKey { col: 2, desc: false, nulls_first: false }];
-    let sum = [AggDescriptor { agg_op: AggFunc::Sum, col_idx: 3 }];
+    let sum = [AggDescriptor::of(AggFunc::Sum, 3)];
     for per_group in [16u64, 256, 4096] {
         let groups = N / per_group;
         let group = |i: u64| mix(i) % groups;

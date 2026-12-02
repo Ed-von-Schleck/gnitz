@@ -303,13 +303,7 @@ fn identity_view_tick_bench() {
 #[ignore = "benchmark; run with --release --ignored --nocapture --test-threads=1"]
 fn minmax_view_tick_bench() {
     one_row_ticks("MIN", |engine, t| {
-        let (group, aggs) = (
-            [1u32],
-            [
-                AggDescriptor::COUNT_STAR,
-                AggDescriptor { col_idx: 2, agg_op: AggFunc::Min },
-            ],
-        );
+        let (group, aggs) = ([1u32], [AggDescriptor::COUNT_STAR, AggDescriptor::of(AggFunc::Min, 2)]);
         let mut circuit = Circuit::default();
         let scan = circuit.input_delta(t, ReadBound::None);
         circuit.reduce(
@@ -395,7 +389,7 @@ fn window_bulk_view_tick_bench() {
         let cells = move |id: u64| [mix(id) % groups, if in_front { 2 * ROWS - id } else { id }];
         let (_dir, mut engine, t) = ingest_fixture(&group_cols(), ROWS, cells);
         let order = [gnitz_wire::OrderKey { col: 2, desc: false, nulls_first: false }];
-        let aggs = [AggDescriptor { col_idx: 2, agg_op: AggFunc::Sum }];
+        let aggs = [AggDescriptor::of(AggFunc::Sum, 2)];
         let mut circuit = Circuit::default();
         let scan = circuit.input_delta(t, ReadBound::None);
         circuit.window(

@@ -134,9 +134,13 @@ SELECT CAST(2.5 AS INT), CAST(0.1 AS DOUBLE), n * 0.1 FROM t;
 ## Aggregates
 
 `COUNT(*)`, `COUNT(x)`, `COUNT(DISTINCT x)`, `SUM`, `MIN`, `MAX`, `AVG`,
-`BOOL_AND`, `BOOL_OR`. A `DISTINCT` aggregate works only in a view body. In a
-view they are maintained incrementally; see [What a view
-costs](../concepts/cost.md#per-construct).
+`BOOL_AND`, `BOOL_OR`, each also as `DISTINCT`, over as many different
+arguments as one query names. In a view they are maintained incrementally;
+see [What a view costs](../concepts/cost.md#per-construct).
+
+```sql
+SELECT s, COUNT(DISTINCT n) AS values_of_n, COUNT(DISTINCT d) AS days, SUM(n) AS total FROM t GROUP BY s;
+```
 
 An aggregate, windowed or not, takes `FILTER (WHERE condition)`: it reads only
 the rows the condition holds for, so where none does, `COUNT` is 0 and the

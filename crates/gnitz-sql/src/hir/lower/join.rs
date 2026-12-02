@@ -624,10 +624,7 @@ fn threshold(cb: &mut Circuit, side_a: &JoinSide, reindex_b: NodeId, int_a: Node
     // below keeps no payload, so it goes no further.
     let agg = GroupAggs {
         group_cols: vec![],
-        aggs: vec![
-            AggDescriptor { agg_op: agg_func, col_idx: 0 },
-            AggDescriptor::COUNT_STAR,
-        ],
+        aggs: vec![AggDescriptor::of(agg_func, 0), AggDescriptor::COUNT_STAR],
     };
     // [_group_pk:U128, m:Tc, count]
     let red = cb.reduce(keys, agg, ReduceKind::Local);

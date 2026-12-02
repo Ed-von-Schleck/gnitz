@@ -19,9 +19,8 @@ SELECT * FROM orders ORDER BY amount DESC LIMIT 2 OFFSET 1;
 It takes `WHERE`, expressions, `GROUP BY` with `HAVING` and aggregates,
 `DISTINCT`, `ORDER BY`, `LIMIT`, `OFFSET`, and `FOR UPDATE`, which inside a
 transaction [locks the rows it returns](transactions.md#locking-rows). Joins,
-set operations, subqueries in `WHERE` or the select list, window functions and
-`DISTINCT` aggregates are refused, with a message saying to put the query in a
-[view](views.md):
+set operations, subqueries in `WHERE` or the select list and window functions
+are refused, with a message saying to put the query in a [view](views.md):
 
 ```sql,refused
 SELECT * FROM orders o WHERE customer IN (SELECT customer FROM orders big WHERE big.amount > 6);
@@ -36,6 +35,16 @@ CREATE VIEW <name> AS <your query> — the engine maintains it incrementally —
 CREATE VIEW big_spenders AS
     SELECT * FROM orders o WHERE customer IN (SELECT customer FROM orders big WHERE big.amount > 6);
 SELECT * FROM big_spenders;
+```
+
+A grouped read is folded on each worker into one partial row per group, and
+one with `DISTINCT` aggregates also into one per group and value of each
+`DISTINCT` argument; the client combines them. A read whose partials on one
+worker pass a per-worker bound is refused, with a message saying to put the
+query in a view, which keeps no such bound:
+
+```sql
+SELECT customer, COUNT(DISTINCT amount) AS amounts, COUNT(DISTINCT note) AS notes FROM orders GROUP BY customer;
 ```
 
 Rows come back in no particular order unless the query has `ORDER BY`.

@@ -5,12 +5,14 @@ use std::sync::Arc;
 
 use gnitz_core::{Schema, ZSetBatch};
 use gnitz_expr::{OnEvalError, RowFilter};
-use gnitz_zset::algebra::{Agg, AggValues, check_narrow_sums, pk_firsts};
+use gnitz_wire::GroupAggs;
+use gnitz_zset::algebra::{Agg, AggValues, check_narrow_sums, fold_all, pk_firsts};
 use gnitz_zset::repr::{Batch, range_rows};
 
 use crate::error::GnitzSqlError;
 use crate::exec::client_map::ClientMap;
 use crate::expr_lower::compile_filter_program;
+use crate::hir::SetFolds;
 use crate::ir::BoundExpr;
 
 /// An ad-hoc fold's reply to its result: combine the partials, then the HAVING filter and
@@ -19,43 +21,65 @@ use crate::ir::BoundExpr;
 pub(crate) struct FoldFinish {
     /// The aggregates over the partial reply layout, each merging its own partials.
     aggs: Box<[Agg]>,
-    /// The null-word bits of the partial layout's narrowed sums, each NULL
-    /// where its sum has no value of its type.
+    /// The partial reply layout.
+    reply: Arc<Schema>,
+    /// Where an aggregate reads a DISTINCT argument's set, the fold of the
+    /// combined partials onto the groups.
+    sets: Option<SetFolds>,
+    /// The null-word bits of the groups' narrowed sums, each NULL where its
+    /// sum has no value of its type.
     sums: u64,
     having: Option<RowFilter>,
-    /// Over the partial reply layout, which the combined groups keep and HAVING reads.
+    /// Over the groups' layout, which HAVING reads.
     finalize: ClientMap,
 }
 
 impl FoldFinish {
+    /// The finish of the workers' fold `agg`, and of `sets` over it.
     pub(crate) fn new(
-        aggs: &[gnitz_wire::AggDescriptor],
+        agg: &GroupAggs,
+        sets: Option<SetFolds>,
         having: &[BoundExpr],
         finalize: ClientMap,
     ) -> Result<FoldFinish, GnitzSqlError> {
-        let partial_schema = finalize.src();
+        let groups = finalize.src();
+        let reply = sets.as_ref().map_or(groups, |s| &s.reply).clone();
         // The aggregate columns trail the group columns.
-        let layout = partial_schema.layout();
-        let locs = layout.payload_locators();
-        let tail = &locs[locs.len() - aggs.len()..];
-        let sums = (aggs.iter().zip(tail))
+        let tail = |schema: &Schema, n: usize| {
+            let locs = schema.layout().payload_locators();
+            locs[locs.len() - n..].to_vec()
+        };
+        let ops = &sets.as_ref().map_or(agg, |s| &s.fold).aggs;
+        let sums = (ops.iter().zip(tail(groups, ops.len())))
             .filter(|(d, _)| d.agg_op == gnitz_wire::AggFunc::NarrowSum)
             .fold(0, |m, (_, loc)| m | loc.null_bit());
-        let aggs: Box<[Agg]> = aggs
-            .iter()
-            .zip(tail)
-            .map(|(d, &loc)| Agg::merging(d.agg_op, loc))
+        let aggs: Box<[Agg]> = (agg.aggs.iter())
+            .zip(tail(&reply, agg.aggs.len()))
+            .map(|(d, loc)| Agg::merging(d.agg_op, loc))
             .collect();
         check_narrow_sums(&aggs).map_err(GnitzSqlError::Internal)?;
-        let having = compile_filter_program(having, partial_schema.columns())?
-            .map(|p| p.resolve_filter(partial_schema.layout(), OnEvalError::Refuse))
+        let having = compile_filter_program(having, groups.columns())?
+            .map(|p| p.resolve_filter(groups.layout(), OnEvalError::Refuse))
             .transpose()?;
-        Ok(FoldFinish { aggs, sums, having, finalize })
+        Ok(FoldFinish {
+            aggs,
+            reply,
+            sets,
+            sums,
+            having,
+            finalize,
+        })
     }
 
     /// The layout of the partial reply the fold's read is decoded into.
     pub(crate) fn partial_schema(&self) -> &Arc<Schema> {
-        self.finalize.src()
+        &self.reply
+    }
+
+    /// Where an aggregate reads a DISTINCT argument's set, how many group
+    /// columns the workers' fold groups by ahead of the arguments.
+    pub(crate) fn set_keys(&self) -> Option<usize> {
+        self.sets.as_ref().map(|s| s.keys)
     }
 
     pub(crate) fn has_having(&self) -> bool {
@@ -65,7 +89,15 @@ impl FoldFinish {
     /// The concatenated worker partials (in `partial_schema`) to the result: combined, then
     /// HAVING, then finalize; refused where an evaluation error reaches either.
     pub(crate) fn finish(&mut self, partial: ZSetBatch) -> Result<ZSetBatch, GnitzSqlError> {
-        let mut groups = self.combine(partial);
+        let combined = self.combine(partial);
+        let mut groups = match &self.sets {
+            None => combined,
+            Some(sets) => {
+                let schema = self.finalize.src();
+                let groups = fold_all(&combined.into_batch(), &sets.fold).map_err(GnitzSqlError::Internal)?;
+                ZSetBatch::of(schema, groups)
+            }
+        };
         // A combined sum with no value of its type is refused, as PostgreSQL
         // answers with a NUMERIC no column of it holds.
         if groups.view().null_words().any(|w| w & self.sums != 0) {

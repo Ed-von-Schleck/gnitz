@@ -23,7 +23,10 @@ use gnitz_zset::algebra::SinkPlan;
 /// The ad-hoc fold of `aggs` by `group_cols` over [`schema`], as a read's sink.
 fn fold_sink(group_cols: &[u32], aggs: Vec<AggDescriptor>, group_cap: usize) -> Result<SinkPlan, String> {
     let spec = GroupAggs { group_cols: group_cols.to_vec(), aggs };
-    let sink = ReadSink { map: None, kind: SinkKind::Fold(spec) };
+    let sink = ReadSink {
+        map: None,
+        kind: SinkKind::Fold { agg: spec, also: Vec::new() },
+    };
     SinkPlan::from_wire(&schema(), &sink, group_cap, gnitz_expr::OnEvalError::Null)
 }
 

@@ -346,3 +346,47 @@ def test_every_shape_keeps_its_weights_over_replicated_sources(client,
         for name, (_, cols) in _VIEWS.items():
             for view in (name, f"{name}_bf") if twins else (name,):
                 assert bag(scanned(client, view), *cols) == want[name], (sql, view)
+
+
+# ── A replicated source beside a keyed one under one union ──────────────────
+
+_UNION_BODIES = {
+    "u_plain": "SELECT id, g, v FROM ur UNION ALL SELECT id, g, v FROM uk",
+    "u_grouped": "SELECT g, COUNT(*) AS n, SUM(v) AS s FROM "
+                 "(SELECT g, v FROM ur UNION ALL SELECT g, v FROM uk) x GROUP BY g",
+    "u_global": "SELECT COUNT(*) AS n, SUM(v) AS s FROM (SELECT v FROM ur UNION ALL SELECT v FROM uk) x",
+    "u_set": "SELECT g FROM ur UNION SELECT g FROM uk",
+    # A DISTINCT aggregate over a replicated source reads its rows beside its
+    # argument's set in one union.
+    "u_distinct": "SELECT g, COUNT(DISTINCT v) AS d, SUM(v) AS s FROM ur GROUP BY g",
+    "u_distinct_global": "SELECT COUNT(DISTINCT g) AS dg, COUNT(DISTINCT v) AS dv, COUNT(*) AS n FROM ur",
+}
+
+
+def test_a_replicated_source_beside_a_keyed_one_counts_each_row_once(client):
+    """A union reading a replicated table, every worker's whole copy, beside a
+    keyed one counts each replicated row once: plain, under a GROUP BY and a
+    global aggregate, as UNION, and as a DISTINCT aggregate's rows beside its
+    set. Each view, maintained through inserts, updates and deletes on both
+    sides, holds what a view created afterwards over the same body holds —
+    weights included — and keeps doing so."""
+    client.execute_sql(
+        "CREATE TABLE ur (id BIGINT NOT NULL PRIMARY KEY, g BIGINT NOT NULL, v BIGINT NOT NULL)" + _REPL + "; "
+        "CREATE TABLE uk (id BIGINT NOT NULL PRIMARY KEY, g BIGINT NOT NULL, v BIGINT NOT NULL); "
+        + views_ddl({name: (body,) for name, body in _UNION_BODIES.items()}))
+    insert(client, "ur", [(i, i % 4, i % 6) for i in range(1, 31)])
+    insert(client, "uk", [(i, i % 5, i % 3) for i in range(1, 41)])
+    client.execute_sql("UPDATE ur SET v = 9 WHERE id < 5; DELETE FROM uk WHERE id > 30; "
+                       "DELETE FROM ur WHERE g = 3; UPDATE uk SET g = 7 WHERE id < 4")
+    r = [(i, i % 4, 9 if i < 5 else i % 6) for i in range(1, 31) if i % 4 != 3]
+    k = [(i, 7 if i < 4 else i % 5, i % 3) for i in range(1, 31)]
+    assert bag(scanned(client, "u_global"), "n", "s") == {(len(r) + len(k), sum(v for *_, v in r + k)): 1}
+    assert bag(scanned(client, "u_distinct"), "g", "d", "s") == {
+        (g, len({v for _, _, v in rs}), sum(v for _, _, v in rs)): 1
+        for g, rs in groups(r, lambda x: x[1]).items()}
+    for name, body in _UNION_BODIES.items():
+        client.execute_sql(f"CREATE VIEW {name}_again AS {body}")
+        reads_alike(client, name, f"{name}_again", key=None)
+    client.execute_sql("INSERT INTO ur VALUES (100, 1, 2), (101, 3, 3); DELETE FROM uk WHERE id = 1")
+    for name in _UNION_BODIES:
+        reads_alike(client, name, f"{name}_again", key=None)

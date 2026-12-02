@@ -842,6 +842,11 @@ pub(crate) fn compile_bound_expr(
     Lowering { cols, eb }.lower(expr)
 }
 
+/// The NULL of type `to`, in the register class a value of `to` takes.
+pub(crate) fn compile_null(to: ColType, eb: &mut ExprBuilder) -> Result<Reg, GnitzSqlError> {
+    Lowering { cols: &[], eb }.lower_to(&BoundExpr::LitNull, to)
+}
+
 /// Compile a standalone BoundExpr into a finished `LogicalProgram`.
 pub(crate) fn compile_bound_expr_to_program(
     expr: &BoundExpr,

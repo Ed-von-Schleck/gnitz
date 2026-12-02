@@ -15,8 +15,10 @@ use crate::schema::SchemaDescriptor;
 
 /// A read sink resolved against its source schema, and the reply it is building.
 pub struct SinkPlan {
-    /// The map every survivor goes through first, if any.
-    map: Option<MapPlan>,
+    /// The maps every survivor goes through first, each into the same layout,
+    /// their images together the sink's input; empty where the sink reads the
+    /// survivors themselves. A rows sink has at most one.
+    maps: Vec<MapPlan>,
     kind: Kind,
 }
 
@@ -59,14 +61,19 @@ impl SinkPlan {
         group_cap: usize,
         on_error: OnEvalError,
     ) -> Result<Self, String> {
-        let map = sink
-            .map
-            .as_ref()
+        // A further map's image is beside the map's, never beside the rows.
+        if sink.map.is_none() && sink.maps().next().is_some() {
+            return Err("a fold's further maps follow its map".into());
+        }
+        let maps = (sink.maps())
             .map(|m| MapPlan::from_compute_map(src_schema, m, on_error))
-            .transpose()?;
-        let sink_in = map.as_ref().map_or(*src_schema, |m| *m.output_schema());
+            .collect::<Result<Vec<_>, String>>()?;
+        let sink_in = maps.first().map_or(*src_schema, |m| *m.output_schema());
+        if maps.iter().any(|m| *m.output_schema() != sink_in) {
+            return Err("a fold's maps write different layouts".into());
+        }
         let kind = match &sink.kind {
-            SinkKind::Fold(agg) => Kind::Fold {
+            SinkKind::Fold { agg, .. } => Kind::Fold {
                 fold: Box::new(AdhocFold::new(&sink_in, agg, group_cap)?),
                 mapped: Batch::empty_with_schema(&sink_in),
             },
@@ -92,12 +99,12 @@ impl SinkPlan {
                 }
             }
         };
-        Ok(SinkPlan { map, kind })
+        Ok(SinkPlan { maps, kind })
     }
 
     /// The first evaluation error a mapped value of a pushed row met.
     pub fn failure(&self) -> Option<gnitz_expr::EvalError> {
-        self.map.as_ref().and_then(MapPlan::failure)
+        self.maps.iter().find_map(MapPlan::failure)
     }
 
     /// The layout [`Self::finish`] emits.
@@ -119,7 +126,7 @@ impl SinkPlan {
     /// source drained for it in chunks bounds no memory, the sink holding every
     /// chunk's rows anyway.
     pub fn forwards_every_row(&self) -> bool {
-        self.map.is_none() && matches!(self.kind, Kind::Rows(_))
+        self.maps.is_empty() && matches!(self.kind, Kind::Rows(_))
     }
 
     /// How many source rows the first drain needs to visit: an unordered cut
@@ -135,9 +142,9 @@ impl SinkPlan {
     /// window ends in. `Ok(true)` once the sink needs no more rows; `Err` past a
     /// fold's group cap.
     pub fn push(&mut self, chunk: Cow<'_, Batch>, filter: &mut RowFilter) -> Result<bool, String> {
-        let SinkPlan { map, kind } = self;
+        let SinkPlan { maps, kind } = self;
         let ranges = filter.ranges(&chunk.as_mem_batch());
-        let map = map.as_mut();
+        let map = maps.first_mut();
         match kind {
             Kind::Rows(keeper) => {
                 append_survivors(map, chunk, keeper, ranges);
@@ -182,15 +189,15 @@ impl SinkPlan {
                 Ok(false)
             }
             Kind::Fold { mapped, fold } => {
-                match map {
-                    Some(plan) => {
-                        mapped.clear();
-                        plan.append_map_ranges(&chunk.as_mem_batch(), mapped, ranges);
-                        // The map already dropped the non-survivors, so every
-                        // row of `mapped` folds.
-                        fold.fold_ranges(mapped, &[(0, mapped.len())])?;
-                    }
-                    None => fold.fold_ranges(&chunk, ranges)?,
+                if maps.is_empty() {
+                    fold.fold_ranges(&chunk, ranges)?;
+                }
+                for plan in maps {
+                    mapped.clear();
+                    plan.append_map_ranges(&chunk.as_mem_batch(), mapped, ranges);
+                    // The map already dropped the non-survivors, so every row
+                    // of `mapped` folds.
+                    fold.fold_ranges(mapped, &[(0, mapped.len())])?;
                 }
                 Ok(false)
             }

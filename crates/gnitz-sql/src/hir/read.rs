@@ -3,13 +3,14 @@
 //! the relation — a CTE reference is one — compose by substitution into the tree
 //! the flat query binds to, which the rows reply or the fold then lower.
 
-use super::physical::{self, Frame, Relabel};
+use super::physical::{self, Frame, Relabel, Slot};
 use super::{AggCol, BoundRef, ColId, HirCol, HirExpr, OrderCol, ProjEntry, RelExpr, hircol_of, reduce_reads};
 use crate::error::{GnitzSqlError, derivation};
 use crate::ir::{BExpr, BoundExpr};
 use crate::project::payload_program;
 use gnitz_core::{RelDescriptor, Schema};
-use gnitz_wire::{ColumnDef, ComputeMap, GroupAggs, OrderKey};
+use gnitz_wire::{AggDescriptor, ColumnDef, ComputeMap, GroupAggs, OrderKey};
+use gnitz_zset::schema::{ReduceOutSlot, reduce_out_layout};
 use rustc_hash::FxHashMap as HashMap;
 use std::borrow::Cow;
 use std::rc::Rc;
@@ -122,9 +123,13 @@ pub(crate) struct FoldPieces {
     /// What the workers fold. It carries no cardinality COUNT: nothing stateless
     /// gates on one.
     pub(crate) agg: GroupAggs,
-    /// The fold sink's pre-map over the source schema, `None` when the reduce
-    /// groups and aggregates source columns directly.
-    pub(crate) pre: Option<ComputeMap>,
+    /// The fold sink's maps over the source schema, the images of each row
+    /// under each together the fold's input; none when the reduce groups and
+    /// aggregates source columns directly.
+    pub(crate) maps: Vec<ComputeMap>,
+    /// Where an aggregate reads a DISTINCT argument's set, the client's fold of
+    /// the workers' partials onto the groups.
+    pub(crate) sets: Option<SetFolds>,
     /// HAVING over the workers' partial reply, laid out as a view's reduce output over
     /// the same group set — `finalize`'s source; empty when the body has none or it
     /// folded to true.
@@ -134,6 +139,23 @@ pub(crate) struct FoldPieces {
     /// gate) is *in* its item, exactly as it is in the view path's finalize map — so
     /// the client finisher has no per-aggregate shape switch to keep in step.
     pub(crate) finalize: RowsReply,
+}
+
+/// The second fold of a read whose aggregates read DISTINCT arguments' sets.
+/// The workers fold the [`physical::SetUnion`] of the sets by the group
+/// columns and the DISTINCT arguments, with the aggregates of the rows. The
+/// client merges the workers' partials, one per group and value of each
+/// argument, then folds them onto the groups: the rows' aggregates merged, and
+/// each set's aggregates over its argument's values.
+#[derive(Clone)]
+pub(crate) struct SetFolds {
+    /// The workers' partial reply.
+    pub(crate) reply: Arc<Schema>,
+    /// The group columns the workers' fold groups by, ahead of the DISTINCT
+    /// arguments.
+    pub(crate) keys: usize,
+    /// The fold of the merged partials onto the groups.
+    pub(crate) fold: GroupAggs,
 }
 
 /// Lower a bound ad-hoc body ordered by `order`, over its output columns; `refs` are
@@ -203,12 +225,10 @@ pub(crate) fn lower_read(
     let (desc, source) = match lin.base.as_ref() {
         RelExpr::Get { desc, cols } => (desc, cols),
         // What the CTE or derived table derives under its grouping is named first.
-        // The fold is one stateless pass over one scan, so a DISTINCT aggregate's
-        // set, or the reduce under one beside a plain aggregate, is a grouping too.
         RelExpr::Reduce { input, .. } | RelExpr::Distinct { input } => {
             linear(input)?;
             return Err(derivation(
-                "a grouping over a grouping: a grouped or DISTINCT CTE or derived table, or a DISTINCT aggregate",
+                "a grouping over a grouping: a grouped or DISTINCT CTE or derived table",
             ));
         }
         // A DISTINCT over no relation is a set already, so only an aggregate meets it.
@@ -254,28 +274,27 @@ pub(crate) fn lower_read(
             let read = |e: &HirExpr| e.rebuild(&mut |id| BExpr::ColRef(at(*id)));
             let groups: Vec<ColId> = group_cols.iter().map(|&g| at(g)).collect();
             let aggs: Vec<AggCol> = (aggs.iter())
-                .map(|c| AggCol { arg: c.arg.map(at), ..c.clone() })
+                .map(|c| AggCol {
+                    arg: c.arg.map(at),
+                    over: c.over.map(at),
+                    ..c.clone()
+                })
                 .collect();
             let having: Vec<HirExpr> = having.iter().map(read).collect();
             let finalize = (items.into_iter())
                 .map(|it| ProjEntry { expr: read(&it.expr), out: it.out })
                 .collect();
-            // The pre-map over the source, under the spine's rule: one copying distinct
-            // source columns relabels the source, which the reduce then reads in place;
-            // anything else is a map.
-            let (map, reduce_in) = match src.relabeled(&pre, Relabel::Slots)? {
-                Some(relabeled) => (None, relabeled),
-                None => physical::projection_map(&pre, &src)?,
+            let fold = match aggs.iter().any(|c| c.over.is_some()) {
+                false => plain_fold(&src, &pre, &groups, &aggs)?,
+                true => set_fold(&src, &pre, &groups, &aggs)?,
             };
-            let agg = reduce_in.group_aggs(&groups, &aggs)?;
-            let cols = aggs.iter().map(|c| c.col.slot()).collect();
-            let partial = reduce_in.keyed_by(&agg.group_cols, agg.group_cols.iter().copied(), cols)?;
-            let having = partial.resolve_preds(&having)?;
-            let finalize = reply_rows(partial, finalize, order, false)?;
+            let having = fold.groups.resolve_preds(&having)?;
+            let finalize = reply_rows(fold.groups, finalize, order, false)?;
             let pieces = FoldPieces {
-                reduce_schema: reduce_in.schema,
-                agg,
-                pre: map,
+                reduce_schema: fold.reduce_schema,
+                agg: fold.agg,
+                maps: fold.maps,
+                sets: fold.sets,
                 having,
                 finalize,
             };
@@ -294,6 +313,116 @@ pub(crate) fn lower_read(
         name,
         conjuncts,
         shape,
+    })
+}
+
+/// An ad-hoc fold over `src`: what the workers fold, through which maps, the
+/// client's second fold where an aggregate reads a DISTINCT argument's set, and
+/// the frame of the groups the client finishes — a view's reduce output over
+/// the same group set.
+struct FoldRead {
+    /// The sink input, which the fold's columns index and EXPLAIN names.
+    reduce_schema: Arc<Schema>,
+    maps: Vec<ComputeMap>,
+    agg: GroupAggs,
+    sets: Option<SetFolds>,
+    groups: Frame,
+}
+
+/// The fold of `groups` computing `aggs`, each over the reduce input's rows, read
+/// off `src` through `pre`. A pre-map copying distinct source columns relabels
+/// the source, which the fold then reads in place, under the spine's rule;
+/// anything else is a map.
+fn plain_fold(src: &Frame, pre: &[ProjEntry], groups: &[ColId], aggs: &[AggCol]) -> Result<FoldRead, GnitzSqlError> {
+    let (map, reduce_in) = match src.relabeled(pre, Relabel::Slots)? {
+        Some(relabeled) => (None, relabeled),
+        None => physical::projection_map(pre, src)?,
+    };
+    let agg = reduce_in.group_aggs(groups, aggs)?;
+    let cols = aggs.iter().map(|c| c.col.slot()).collect();
+    let partial = reduce_in.keyed_by(&agg.group_cols, agg.group_cols.iter().copied(), cols)?;
+    Ok(FoldRead {
+        reduce_schema: reduce_in.schema,
+        maps: map.into_iter().collect(),
+        agg,
+        sets: None,
+        groups: partial,
+    })
+}
+
+/// The fold of `groups` computing `aggs`, some over DISTINCT arguments' sets,
+/// read off `src` through `pre`, the reduce input's columns over it. Its input
+/// is the [`physical::SetUnion`] of the sets, one map per set over the source,
+/// behind the source's key. The workers group it by the group columns and the
+/// DISTINCT arguments, so they hold one partial per group of the rows and one
+/// per `(group, value)` of each argument, never one per combination of values.
+fn set_fold(src: &Frame, pre: &[ProjEntry], groups: &[ColId], aggs: &[AggCol]) -> Result<FoldRead, GnitzSqlError> {
+    let union = physical::SetUnion::of(groups, aggs);
+    let entry = |id: ColId| {
+        pre.iter()
+            .find(|e| e.out.id == id)
+            .expect("the pre-map computes every column a fold reads")
+    };
+    let payload = union.payload(|id| entry(id).out.def.clone());
+    let mut maps = Vec::with_capacity(union.sets.len());
+    let mut input = None;
+    for &set in &union.sets {
+        let image = union.image(set, |id| src.resolve(&entry(id).expr))?;
+        let items = (image.into_iter().zip(payload.iter().cloned()))
+            .map(|(e, (id, def))| (e, id, def))
+            .collect();
+        let (map, frame) = physical::keyed_map(items, src)?;
+        maps.push(map);
+        input = Some(frame);
+    }
+    let input = input.expect("a fold reads a set");
+    let npk = input.schema.pk_cols().len();
+    let rows: Vec<&AggCol> = aggs.iter().filter(|c| c.over.is_none()).collect();
+    let group_cols: Vec<u32> = (input.reduce_group(&union.groups)?.into_iter())
+        .chain(union.distinct_cols().map(|at| (npk + at) as u32))
+        .collect();
+    // A rows aggregate's partial is declared over its padded column, which a
+    // partial of a set's values holds no value of.
+    let (partials, cols): (Vec<AggDescriptor>, Vec<Slot>) = (rows.iter())
+        .map(|c| {
+            let (op, at) = union.read_by(c);
+            let def = crate::agg::agg_col_def(op, Some(&payload[at].1), false);
+            (AggDescriptor::of(op, (npk + at) as u32), (Some(c.col.id), def))
+        })
+        .unzip();
+    let agg = GroupAggs { group_cols, aggs: partials };
+    let reply = input.keyed_by(&agg.group_cols, agg.group_cols.iter().copied(), cols)?;
+    // Where a sink input column lands in the reply.
+    let layout = reduce_out_layout(input.schema.layout(), &agg.group_cols, agg.group_cols.iter().copied());
+    let in_reply = |slot: u32| {
+        (layout.iter())
+            .position(|s| matches!(s, ReduceOutSlot::Key(c) | ReduceOutSlot::Carried(c) if *c == slot))
+            .expect("the reply carries each group column")
+    };
+    let keys = union.groups.len();
+    let fold = GroupAggs {
+        group_cols: agg.group_cols[..keys].iter().map(|&g| in_reply(g) as u32).collect(),
+        aggs: (aggs.iter())
+            .map(|c| {
+                let (op, at) = union.read_by(c);
+                Ok(match c.over {
+                    None => AggDescriptor::of(op.merge_op(), reply.slot(c.col.id)? as u32),
+                    Some(_) => AggDescriptor::of(op, in_reply((npk + at) as u32) as u32),
+                })
+            })
+            .collect::<Result<_, GnitzSqlError>>()?,
+    };
+    let partial = reply.keyed_by(
+        &fold.group_cols,
+        fold.group_cols.iter().copied(),
+        aggs.iter().map(|c| c.col.slot()).collect(),
+    )?;
+    Ok(FoldRead {
+        reduce_schema: input.schema,
+        maps,
+        agg,
+        sets: Some(SetFolds { reply: reply.schema, keys, fold }),
+        groups: partial,
     })
 }
 

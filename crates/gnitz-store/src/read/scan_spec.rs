@@ -104,12 +104,12 @@ impl RelationRegistry {
 
 /// The payload columns of `schema`, as payload bits, that `predicate` or
 /// `sink` reads. A sink that takes the rows unmapped reads what it folds, or
-/// every column of the rows it forwards; a mapped one reads what its map does.
+/// every column of the rows it forwards; a mapped one reads what its maps do.
 fn payload_read(schema: &SchemaDescriptor, predicate: &[u8], sink: &ReadSink) -> u64 {
-    let sink_read = match (&sink.map, &sink.kind) {
-        (Some(map), _) => LogicalProgram::payload_read(&map.program, schema),
-        (None, SinkKind::Fold(fold)) => schema.payload_bits(fold.cols()),
-        (None, SinkKind::Rows { .. }) => return schema.payload_slots(),
+    let sink_read = match (sink.map.is_some(), &sink.kind) {
+        (true, _) => (sink.maps()).fold(0, |m, map| m | LogicalProgram::payload_read(&map.program, schema)),
+        (false, SinkKind::Fold { agg, .. }) => schema.payload_bits(agg.cols()),
+        (false, SinkKind::Rows { .. }) => return schema.payload_slots(),
     };
     match predicate.is_empty() {
         true => sink_read,

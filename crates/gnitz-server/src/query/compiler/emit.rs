@@ -160,6 +160,13 @@ impl<'a> EmitCtx<'a> {
     /// `reg`, written by an operator that exchanges, beside where it leaves its
     /// rows: on the owner of the key it scatters by, the PK its operator emits,
     /// wherever its input sat.
+    /// `reg`, distributed as `dist`, sharded by its full PK.
+    fn sharded(&mut self, dist: &Dist, reg: DeltaReg) -> Result<(DeltaReg, Dist), String> {
+        let schema = self.prog.schema_of(reg);
+        let reg = self.gather((dist, &schema), reg, |s| Ok(ScatterPlan::native(Placement::full_pk(s))))?;
+        Ok(self.exchanged(reg))
+    }
+
     fn exchanged(&self, reg: DeltaReg) -> (DeltaReg, Dist) {
         let out = self.prog.schema_of(reg);
         (reg, Dist::pk(&out, out.pk_cols().len()))
@@ -332,9 +339,18 @@ fn emit_node(ctx: &mut EmitCtx, nid: NodeId, op: &OpNode) -> Result<(DeltaReg, D
             )
         }
 
+        // Beside rows one worker holds, a side every worker computes whole
+        // contributes this worker's share of it, which an exchange on its key
+        // would leave there.
         OpNode::Union => {
-            let reg = ctx.prog.union(in_reg, ctx.regs[inputs[1]])?;
-            (reg, in_dist.common(&ctx.dists[inputs[1]])?)
+            let mut sides = [0, 1].map(|i| (ctx.regs[inputs[i]], ctx.dists[inputs[i]].clone()));
+            if (sides[0].1 == Dist::Whole) != (sides[1].1 == Dist::Whole) {
+                for side in sides.iter_mut().filter(|(_, d)| *d == Dist::Whole) {
+                    *side = ctx.sharded(&side.1, side.0)?;
+                }
+            }
+            let [(a, a_dist), (b, b_dist)] = sides;
+            (ctx.prog.union(a, b)?, a_dist.common(&b_dist)?)
         }
 
         OpNode::WeightClamp(kind) => {
@@ -435,12 +451,7 @@ fn emit_node(ctx: &mut EmitCtx, nid: NodeId, op: &OpNode) -> Result<(DeltaReg, D
             (ctx.prog.union(ab, ba)?, ab_dist.common(&ba_dist)?)
         }
 
-        OpNode::ExchangeShard => {
-            let reg = ctx.gather((&in_dist, &in_schema), in_reg, |s| {
-                Ok(ScatterPlan::native(Placement::full_pk(s)))
-            })?;
-            ctx.exchanged(reg)
-        }
+        OpNode::ExchangeShard => ctx.sharded(&in_dist, in_reg)?,
 
         OpNode::NullExtend { type_codes, nulls_first } => {
             let out = null_extend_output_schema(&in_schema, type_codes, *nulls_first)?;

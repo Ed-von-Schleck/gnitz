@@ -451,11 +451,14 @@ fn grouped_body_rules() {
         // An aggregate under an IS test is the reduce's, and groups its body.
         "SELECT g, (SUM(v) > 0) IS TRUE AS p FROM t GROUP BY g",
         "SELECT (SUM(v) > 0) IS NOT FALSE AS p FROM t",
-        // A plain aggregate beside a DISTINCT one folds per distinct value first.
+        // A plain aggregate beside a DISTINCT one reads the rows, and DISTINCT
+        // aggregates over several arguments each their own argument's set.
         "SELECT COUNT(DISTINCT a) AS d, COUNT(*) AS n FROM m",
         "SELECT COUNT(DISTINCT a) AS d, SUM(a) AS s, COUNT(a) AS c FROM m",
         "SELECT COUNT(DISTINCT a) AS d, MAX(b) AS x FROM m",
         "SELECT a, COUNT(DISTINCT b) AS d, AVG(b) AS av FROM m GROUP BY a HAVING SUM(b) > 0",
+        "SELECT COUNT(DISTINCT a) AS da, COUNT(DISTINCT b) AS db FROM m",
+        "SELECT s, COUNT(DISTINCT uid) AS u, SUM(DISTINCT i32c) AS i, MIN(big) AS lo, AVG(f) AS av FROM ty GROUP BY s",
     ] {
         view(&cat, body);
     }
@@ -544,9 +547,8 @@ fn grouped_body_rules() {
             ("SELECT k, COUNT(*) AS c FROM a GROUP BY 2", "names an aggregate"),
             ("SELECT *, COUNT(*) AS c FROM a GROUP BY 1", "names a wildcard"),
             ("SELECT v FROM t GROUP BY ALL", "GROUP BY"),
-            // Every DISTINCT aggregate of a body rides one distinct set.
-            ("SELECT COUNT(DISTINCT a), COUNT(DISTINCT b) FROM m", "same argument"),
             ("SELECT COUNT(DISTINCT f) FROM m", "cannot be a key"),
+            ("SELECT COUNT(DISTINCT a), COUNT(DISTINCT f) FROM m", "cannot be a key"),
             ("SELECT COUNT(DISTINCT *) FROM m", "needs a column argument"),
         ],
     );

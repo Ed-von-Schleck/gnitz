@@ -400,7 +400,7 @@ class Gen:
             return self.pred(scope, 1) if t == BOOL else self.expr(scope, t, 1)
         return self.col(scope, types)
 
-    def aggregate_over(self, src, allow_distinct=True):
+    def aggregate_over(self, src):
         scope = src.scope()
         group = []
         for _ in range(self.draw(st.integers(0, 2))):
@@ -412,7 +412,6 @@ class Gen:
             g = self.choice(group)
             if g.type in INTEGRAL:
                 group[group.index(g)] = Arith("%", g, Lit(3, I32), join_type(g.type, I32))
-        distinct_arg = None
         aggs = []
         for _ in range(self.draw(st.integers(1, 3))):
             fn = self.choice(("COUNT", "COUNT", "SUM", "MIN", "MAX", "AVG", *TRUTH_AGGS))
@@ -423,10 +422,7 @@ class Gen:
             if arg is None:
                 aggs.append(Agg("COUNT", None))
                 continue
-            distinct = False
-            if allow_distinct and self.chance(4) and arg.type != DOUBLE and (distinct_arg is None or distinct_arg == arg):
-                distinct_arg, distinct = arg, True
-            aggs.append(Agg(fn, arg, distinct))
+            aggs.append(Agg(fn, arg, self.chance(4) and arg.type != DOUBLE))
         items = tuple((g, f"g{i}") for i, g in enumerate(group)) + tuple((a, f"a{i}") for i, a in enumerate(aggs))
         having = None
         if self.chance(3):
@@ -602,8 +598,7 @@ class Gen:
         src = Rel(rel, self.alias())
         k = self.choice(("filter", "aggregate", "distinct", "ordered"))
         if k == "aggregate":
-            # A plain SELECT takes no DISTINCT aggregate; that is a view's.
-            return self.aggregate_over(src, allow_distinct=False), False
+            return self.aggregate_over(src), False
         if k == "distinct":
             return self.q_distinct(src), False
         if k == "ordered":

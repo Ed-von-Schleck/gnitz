@@ -9,7 +9,7 @@ use crate::{CmpOp, ExprValidateErr, IntUnaryOp, LogicalInstr, LogicalProgram, Re
 /// sink's slot holds the register's class and whole value, fewer bytes only
 /// where the producer range-checked the value into the slot's own type — a
 /// same-width check of another type is refused; a BOOLEAN slot stores any scalar
-/// register's truth. The sinks cover exactly the output's
+/// register's truth, and a 16-byte slot only a NULL constant. The sinks cover exactly the output's
 /// payload slots.
 #[test]
 fn each_map_sink_is_held_to_its_output_slot() {
@@ -82,6 +82,9 @@ fn each_map_sink_is_held_to_its_output_slot() {
         (T::U8, truth(), width(T::U8)),
         (T::I32, to_i16(), width(T::I32)),
         (T::U128, int(), width(T::U128)),
+        // A NULL constant fills a 16-byte slot, which no register holds a value of.
+        (T::U128, vec![L::LoadNull], Ok(())),
+        (T::UUID, vec![L::LoadNull], Ok(())),
         (T::F32, int(), width(T::F32)),
         (T::String, int(), class(T::String)),
         (T::Blob, int(), class(T::Blob)),

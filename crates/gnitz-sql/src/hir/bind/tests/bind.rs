@@ -100,52 +100,70 @@ fn a_body_declares_its_output_columns() {
     }
 }
 
-/// A grouped body's reduce: the set it reduces over, and its physical columns.
-/// A DISTINCT aggregate is the plain aggregate over `Distinct(group cols, arg)`,
-/// and every DISTINCT aggregate of one body rides that one set, HAVING's
-/// included. `MIN`/`MAX(DISTINCT x)` is `MIN`/`MAX(x)`, so it needs no set, and
-/// neither does an argument that keeps the source's PK. Aggregates computing one
-/// op over one argument share one column. The set names the projection under the
-/// `Distinct`, `<computed>` for a materialized column.
+/// A grouped body's reduce: its physical columns, each with the DISTINCT
+/// argument whose `(group cols, arg)` set it folds — HAVING's included, and one
+/// set per argument however many DISTINCT aggregates read them. `MIN`/`MAX(DISTINCT
+/// x)` is `MIN`/`MAX(x)`, and an argument that keeps the source's PK has no set
+/// beside the rows: each folds the rows. Aggregates computing one op over one
+/// argument and one set share one column. A set is named by its argument,
+/// `<computed>` for a materialized column.
 #[test]
-fn a_reduce_reads_one_distinct_set_and_shares_its_columns() {
+fn a_reduce_folds_each_distinct_argument_s_set_and_shares_its_columns() {
     use gnitz_wire::AggFunc::{Count, CountNonNull, Max, Min, NarrowSum, WideSum};
-    for (sql, want_set, want_ops) in [
+    for (sql, want) in [
         (
             "SELECT a, COUNT(DISTINCT b) FROM t GROUP BY a",
-            Some("a b"),
-            &[CountNonNull][..],
+            &[(CountNonNull, Some("b"))][..],
         ),
-        ("SELECT COUNT(DISTINCT b) FROM t", Some("b"), &[CountNonNull]),
+        ("SELECT COUNT(DISTINCT b) FROM t", &[(CountNonNull, Some("b"))]),
         (
             "SELECT COUNT(DISTINCT a % 7) FROM t GROUP BY b",
-            Some("b <computed>"),
-            &[Count],
+            &[(Count, Some("<computed>"))],
         ),
         (
             "SELECT a, COUNT(DISTINCT b), SUM(DISTINCT b), MAX(DISTINCT b) FROM t GROUP BY a \
              HAVING COUNT(DISTINCT b) > 1",
-            Some("a b"),
-            &[CountNonNull, WideSum, NarrowSum, Max],
+            &[
+                (CountNonNull, Some("b")),
+                (WideSum, Some("b")),
+                (NarrowSum, Some("b")),
+                // An extreme of a set's argument folds the set.
+                (Max, Some("b")),
+            ],
         ),
-        ("SELECT MIN(DISTINCT b), MAX(DISTINCT a) FROM t", None, &[Min, Max]),
-        // Keeps company the all-or-nothing DISTINCT rule would otherwise refuse.
+        (
+            "SELECT MIN(DISTINCT b), MAX(DISTINCT a) FROM t",
+            &[(Min, None), (Max, None)],
+        ),
         (
             "SELECT a, MAX(DISTINCT b), COUNT(*) FROM t GROUP BY a",
-            None,
-            &[Max, Count],
+            &[(Max, None), (Count, None)],
         ),
         // A float argument is no key here, because nothing hashes it.
-        ("SELECT MIN(DISTINCT f) FROM t", None, &[Min]),
-        ("SELECT a, COUNT(DISTINCT id) FROM t GROUP BY a", None, &[Count]),
+        ("SELECT MIN(DISTINCT f) FROM t", &[(Min, None)]),
+        ("SELECT a, COUNT(DISTINCT id) FROM t GROUP BY a", &[(Count, None)]),
         // Over a nullable `b`, SUM's companion, AVG's two columns and COUNT(b) are
         // one `Sum(b)` and one `CountNonNull(b)`; an inert DISTINCT is one `Max(b)`.
         (
             "SELECT SUM(b), AVG(b), COUNT(b) FROM t GROUP BY a",
-            None,
-            &[WideSum, NarrowSum, CountNonNull],
+            &[(WideSum, None), (NarrowSum, None), (CountNonNull, None)],
         ),
-        ("SELECT a, MAX(DISTINCT b), MAX(b) FROM t GROUP BY a", None, &[Max]),
+        ("SELECT a, MAX(DISTINCT b), MAX(b) FROM t GROUP BY a", &[(Max, None)]),
+        // Two arguments, two sets, beside the rows; a column of one set is not
+        // the same column of another, or of the rows.
+        (
+            "SELECT COUNT(DISTINCT a), COUNT(DISTINCT b), COUNT(*), COUNT(b) FROM t",
+            &[
+                (Count, Some("a")),
+                (CountNonNull, Some("b")),
+                (Count, None),
+                (CountNonNull, None),
+            ],
+        ),
+        (
+            "SELECT id, COUNT(DISTINCT a), SUM(DISTINCT b) FROM t GROUP BY id",
+            &[(Count, None), (WideSum, None), (NarrowSum, None), (CountNonNull, None)],
+        ),
     ] {
         let rel = bound(sql);
         let RelExpr::Project { input, .. } = rel.as_ref() else {
@@ -158,27 +176,13 @@ fn a_reduce_reads_one_distinct_set_and_shares_its_columns() {
         let RelExpr::Reduce { input, aggs, .. } = input.as_ref() else {
             panic!("{sql}: no reduce")
         };
-        let set = match input.as_ref() {
-            RelExpr::Distinct { input } => {
-                let RelExpr::Project { items, .. } = input.as_ref() else {
-                    panic!("{sql}: no distinct projection")
-                };
-                let names: Vec<&str> = items
-                    .iter()
-                    .map(|e| {
-                        if e.out.def.is_hidden {
-                            "<computed>"
-                        } else {
-                            &*e.out.def.name
-                        }
-                    })
-                    .collect();
-                Some(names.join(" "))
-            }
-            _ => None,
+        let cols = input.cols();
+        let name = |id| {
+            let def = &hircol_of(&cols, id).def;
+            if def.is_hidden { "<computed>" } else { &*def.name }
         };
-        assert_eq!(set.as_deref(), want_set, "{sql}");
-        assert_eq!(aggs.iter().map(|c| c.op).collect::<Vec<_>>(), want_ops, "{sql}");
+        let got: Vec<_> = aggs.iter().map(|c| (c.op, c.over.map(name))).collect();
+        assert_eq!(got, want, "{sql}");
     }
 }
 

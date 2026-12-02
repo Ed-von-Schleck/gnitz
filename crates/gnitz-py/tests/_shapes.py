@@ -147,6 +147,9 @@ _SA = [(i, i % 20) for i in range(40)]
 _SB_SET = [(i, (i % 20) + 10) for i in range(40) if i not in (5, 25)]
 _VA, _VB = Counter((v,) for _, v in _SA), Counter((v,) for _, v in _SB_SET)
 _DT = [(i, i % 7) for i in range(42)]
+# `x` repeats within a group and across groups; `y` is every third row's.
+_DA = [(i, i % 3, i % 5, i % 7 if i % 3 else i) for i in range(30)]
+_DA_BY = groups(_DA, lambda r: r[1])
 _SO = [(pk, pk % 4, pk * 3) for pk in range(24)]
 _CB = [(a, b, a * 100 + b) for a in range(1, 9) for b in range(1, 5)]
 _FT = [(i, i % 4, (100 if i <= 18 else 5000)) for i in range(1, 25)]
@@ -422,6 +425,15 @@ SHAPES = {
         {"dv": ("SELECT DISTINCT g FROM dt", ("g",), {(g,): 1 for g in range(7)})}),
     "distinct_over_join": _ab({"v": ("SELECT DISTINCT b.bv AS bv FROM a JOIN b ON a.k = b.id",
                                      ("bv",), {(bv,): 1 for _, bv in _B})}),
+    # Each DISTINCT argument's set beside the rows, in one reduce's union.
+    "distinct_aggregates": (
+        *_over(_table("da", ("g", "x", "y"), _DA)),
+        {"dg": ("SELECT g, COUNT(DISTINCT x) AS dx, SUM(DISTINCT y) AS sy, COUNT(*) AS c, MIN(y) AS lo "
+                "FROM da GROUP BY g", ("g", "dx", "sy", "c", "lo"),
+                {(g, len({r[2] for r in rs}), sum({r[3] for r in rs}), len(rs), min(r[3] for r in rs)): 1
+                 for g, rs in _DA_BY.items()}),
+         "dt": ("SELECT COUNT(DISTINCT x) AS dx, COUNT(DISTINCT y) AS dy FROM da", ("dx", "dy"),
+                {(len({r[2] for r in _DA}), len({r[3] for r in _DA})): 1})}),
 
     # Views whose key is not their first column: the store holds the circuit's
     # regions under the SELECT list's numbering.

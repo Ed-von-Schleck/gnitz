@@ -18,7 +18,7 @@ fn plan(schema: &SchemaDescriptor, group: &[u32], aggs: &[AggFunc], ground: bool
     let col_idx = schema.num_columns() as u32 - 1;
     let aggs: Vec<AggDescriptor> = aggs
         .iter()
-        .map(|&agg_op| AggDescriptor { col_idx, agg_op })
+        .map(|&agg_op| AggDescriptor::of(agg_op, col_idx))
         .chain([AggDescriptor::COUNT_STAR])
         .collect();
     ReducePlan::from_wire(schema, group, &aggs, ground).unwrap()

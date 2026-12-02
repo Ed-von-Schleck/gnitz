@@ -359,6 +359,8 @@ impl MorselOut<'_> {
             EmitStore::W1 => Self::narrow_cells(win, self.reg_values(e.reg), |v| (v as u8).to_le_bytes()),
             EmitStore::Truth => Self::narrow_cells(win, self.reg_values(e.reg), |v| [u8::from(v != 0)]),
             EmitStore::F32 => Self::narrow_cells(win, self.reg_values(e.reg), |v| (decode_f64(v) as f32).to_le_bytes()),
+            // Every row is NULL, which its null rows below write.
+            EmitStore::Null16 => {}
         }
         self.for_each_null_row(e.reg, |i| {
             win[i * w..(i + 1) * w].fill(0);

@@ -144,10 +144,16 @@ fn wire_layout_samples() -> Vec<u8> {
                 program: vec![7],
                 out_cols: vec![(TypeCode::I64, true)],
             }),
-            kind: SinkKind::Fold(GroupAggs {
-                group_cols: vec![2],
-                aggs: vec![AggDescriptor { agg_op: AggFunc::Min, col_idx: 4 }],
-            }),
+            kind: SinkKind::Fold {
+                agg: GroupAggs {
+                    group_cols: vec![2],
+                    aggs: vec![AggDescriptor::of(AggFunc::Min, 4), AggDescriptor::of(AggFunc::Sum, 1)],
+                },
+                also: vec![ComputeMap {
+                    program: vec![8, 9],
+                    out_cols: vec![(TypeCode::I64, false)],
+                }],
+            },
         },
     };
     out.extend(rows.encode());
@@ -237,7 +243,7 @@ fn wire_layout_samples() -> Vec<u8> {
 fn the_wire_layouts_are_pinned_to_the_epoch() {
     assert_eq!(
         (WIRE_EPOCH, crate::checksum(&wire_layout_samples())),
-        (45, 0x688b_e980_2fbe_3afc),
+        (46, 0x5223_3ead_b35d_11e7),
         "a client↔engine layout moved: bump WIRE_EPOCH and this digest together"
     );
 }

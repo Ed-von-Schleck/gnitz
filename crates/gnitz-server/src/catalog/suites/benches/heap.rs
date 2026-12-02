@@ -87,13 +87,7 @@ fn group_by_heap_bench() {
         col_def("v", TypeCode::I64),
     ];
     let (_tmp, mut engine, t) = table_engine(1, &cols);
-    let (group, aggs) = (
-        [1u32],
-        [
-            AggDescriptor::COUNT_STAR,
-            AggDescriptor { col_idx: 2, agg_op: AggFunc::Sum },
-        ],
-    );
+    let (group, aggs) = ([1u32], [AggDescriptor::COUNT_STAR, AggDescriptor::of(AggFunc::Sum, 2)]);
     let mut circuit = Circuit::default();
     let scan = circuit.input_delta(t, ReadBound::None);
     let reduce = GroupAggs {

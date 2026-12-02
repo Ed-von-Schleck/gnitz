@@ -6,7 +6,7 @@
 //! declares it for the wire.
 
 use crate::error::GnitzSqlError;
-use crate::expr_lower::compile_bound_expr;
+use crate::expr_lower::{compile_bound_expr, compile_null};
 use crate::ir::BoundExpr;
 use gnitz_core::Schema;
 use gnitz_expr::{ExprBuilder, LogicalProgram, Sink};
@@ -36,6 +36,11 @@ pub(crate) fn payload_program(
         .map(|(item, col)| -> Result<Sink, GnitzSqlError> {
             match item {
                 BoundExpr::ColRef(c) => Ok(Sink::Col(*c as u32)),
+                // A NULL has no type of its own: it is its slot's.
+                BoundExpr::LitNull => {
+                    let reg = compile_null(col.ty, &mut eb)?;
+                    Ok(eb.slot_sink(reg, col.ty.tc))
+                }
                 e => {
                     let reg = compile_bound_expr(e, input.columns(), &mut eb)?;
                     Ok(eb.slot_sink(reg, col.ty.tc))

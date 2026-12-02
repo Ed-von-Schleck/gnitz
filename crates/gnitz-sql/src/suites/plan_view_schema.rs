@@ -674,6 +674,30 @@ fn an_aggregate_output_column_is_typed_by_its_argument_and_grouping() {
             &[0],
             &[i, i],
         ),
+        // Beside DISTINCT aggregates over other arguments, each aggregate is
+        // typed and NULL-able as it is alone: a group holds a row of the input
+        // and of each argument's set.
+        (
+            "SELECT g, COUNT(DISTINCT x) AS dx, COUNT(DISTINCT id) AS di, SUM(DISTINCT x) AS sx, \
+             MIN(x) AS mnx, MAX(id) AS mxi, COUNT(*) AS ca FROM nn GROUP BY g",
+            sh(&[
+                ("g", false, false),
+                ("dx", false, false),
+                ("di", false, false),
+                ("sx", false, true),
+                ("mnx", false, false),
+                ("mxi", false, false),
+                ("ca", false, false),
+            ]),
+            &[0],
+            &[u, i, i, i, i, i, i],
+        ),
+        (
+            "SELECT grp, COUNT(DISTINCT val) AS dv, MIN(id) AS lo FROM evtu GROUP BY grp",
+            sh(&[("grp", false, false), ("dv", false, false), ("lo", false, false)]),
+            &[0],
+            &[TypeCode::UUID, i, i],
+        ),
         // An extremum is one of its input values, so it keeps the source type.
         (
             "SELECT g, MIN(i8) AS a, MAX(i16) AS b, MIN(i32) AS c, MAX(u32) AS d, MIN(f32) AS e \

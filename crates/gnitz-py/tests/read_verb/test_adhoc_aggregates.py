@@ -360,6 +360,33 @@ _CASES = [
     # 16-byte struct hands back an empty string for exactly those values.
     ("SELECT label, SUM(pk) AS s FROM wx GROUP BY label",
      _by(_WX, lambda r: r[2], lambda g: sum(r[0] for r in g))),
+
+    # DISTINCT aggregates: the workers fold each value of the group and every
+    # DISTINCT argument, the client folds those onto the groups — the rows'
+    # aggregates merged, each argument's over its values. A NOT NULL UUID
+    # extreme beside them is NOT NULL, the argument's set holding no value of it.
+    ("SELECT g, COUNT(DISTINCT label) AS dl, COUNT(DISTINCT u) AS du, MIN(u) AS lo, COUNT(*) AS n "
+     "FROM wx GROUP BY g",
+     {(k, len({r[2] for r in g}), len({r[3] for r in g}), min(r[3] for r in g), len(g)): 1
+      for k, g in groups(_WX, lambda r: r[1]).items()}),
+    ("SELECT COUNT(DISTINCT city) AS c, COUNT(DISTINCT region) AS r, SUM(DISTINCT region) AS s FROM u",
+     {(3, 3, 6): 1}),
+    ("SELECT COUNT(DISTINCT city) AS c, SUM(DISTINCT region) AS s FROM u WHERE pk > 100", {(0, None): 1}),
+    ("SELECT region, COUNT(DISTINCT city) AS c, COUNT(DISTINCT pk % 2) AS p FROM u GROUP BY region "
+     "HAVING COUNT(DISTINCT pk % 2) > 1", {(1, 1, 2): 1}),
+    # A replicated source: every worker holds the rows whole.
+    ("SELECT c, COUNT(DISTINCT a % 4) AS d, SUM(DISTINCT a % 3) AS s, SUM(a) AS t FROM rt GROUP BY c",
+     {(k, len({r[2] % 4 for r in g}), sum({r[2] % 3 for r in g}), sum(r[2] for r in g)): 1
+      for k, g in groups(_RT, lambda r: r[1]).items()}),
+    ("SELECT COUNT(DISTINCT note) AS n, AVG(DISTINCT category) AS a, MAX(amount) AS m FROM orders",
+     {(len({r[3] for r in _ORDERS} - {None}), 2.0, max(r[2] for r in _ORDERS)): 1}),
+    # A group of two columns, each fold keying it by the same digest.
+    ("SELECT g, c0, COUNT(DISTINCT c1 % 3) AS d, SUM(DISTINCT c2 % 4) AS s, MIN(c3) AS m FROM m8 "
+     "GROUP BY g, c0",
+     {(*k, len({r[3] % 3 for r in g}), sum({r[4] % 4 for r in g}), min(r[5] for r in g)): 1
+      for k, g in groups(_M8, lambda r: (r[1], r[2])).items()}),
+    # The PK's set is its rows.
+    ("SELECT pk, COUNT(DISTINCT c1) AS d FROM m8 GROUP BY pk", {(r[0], 1): 1 for r in _M8}),
 ]
 
 
@@ -397,6 +424,22 @@ def test_the_per_worker_group_cap_aborts_and_the_worker_keeps_serving(own_server
         every_row = {(i, i): 1 for i in range(1, 101)}
         assert bag(rows(client, "SELECT DISTINCT * FROM t")) == every_row
         assert bag(rows(client, "SELECT DISTINCT pk, g FROM t")) == every_row
+
+
+def test_distinct_aggregates_fold_each_arguments_values_under_the_cap(own_server):
+    """A read of DISTINCT aggregates over several arguments holds, per worker,
+    one partial per group and one per value of each argument: their sum, which
+    fits the cap, where their combinations do not. Past the cap the read is
+    still refused."""
+    with gnitz.connect(own_server.start(extra_env={"GNITZ_ADHOC_GROUP_CAP": "16"}).target) as client:
+        client.execute_sql("CREATE TABLE t (pk BIGINT PRIMARY KEY, a BIGINT NOT NULL, b BIGINT NOT NULL, "
+                           "c BIGINT NOT NULL)")
+        src = [(i, i % 6, i % 5, i) for i in range(1, 201)]
+        insert(client, "t", src)
+        q = "SELECT COUNT(DISTINCT a) AS da, COUNT(DISTINCT b) AS db, SUM(DISTINCT b) AS sb, COUNT(*) AS n FROM t"
+        assert bag(rows(client, q)) == {(6, 5, 10, 200): 1}
+        with pytest.raises(gnitz.GnitzRefusedError, match="CREATE VIEW"):
+            rows(client, "SELECT COUNT(DISTINCT a) AS da, COUNT(DISTINCT c) AS dc FROM t")
 
 
 # ---------------------------------------------------------------------------

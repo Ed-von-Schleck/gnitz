@@ -43,7 +43,7 @@ pub use map::MapPlan;
 pub use route::{Placement, Slot, ground_owner};
 pub use sink::SinkPlan;
 
-pub use aggregate::{Agg, AggValues, FoldGroups, Groups, ReduceShape, check_narrow_sums, resolve_aggs};
+pub use aggregate::{Agg, AggValues, FoldGroups, Groups, ReduceShape, check_narrow_sums, fold_all, resolve_aggs};
 pub use copy::{ColMoves, copy_columns};
 pub use group_key::{GroupOrdinals, GroupOutKey, GroupPrefix, GroupScratch, OutPk, PkFirsts, ground_pk, pk_firsts};
 pub use order::{OrderCol, RowRanking, cmp_order_keys, order_cols};

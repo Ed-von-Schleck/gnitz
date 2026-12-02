@@ -95,7 +95,3 @@ documented_in = "sql/views.md: an aggregate over a window with no ORDER BY needs
 [[refusal]]
 pattern = "a grouped query takes a subquery only in its WHERE"
 documented_in = "sql/limitations.md: a subquery outside the WHERE of a query with GROUP BY or aggregates"
-
-[[refusal]]
-pattern = "every DISTINCT aggregate of one query must read the same argument"
-documented_in = "sql/limitations.md: DISTINCT aggregates over different arguments"

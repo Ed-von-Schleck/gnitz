@@ -70,13 +70,13 @@ fn lt(col: u32, lit: i64) -> Vec<u8> {
 
 /// `COUNT(*)` and `SUM(sum_col)` per group of `group_cols`, over `map`'s output.
 fn fold(map: Option<ComputeMap>, group_cols: Vec<u32>, sum_col: u32) -> ReadSink {
-    let aggs = vec![
-        AggDescriptor::COUNT_STAR,
-        AggDescriptor { agg_op: AggFunc::Sum, col_idx: sum_col },
-    ];
+    let aggs = vec![AggDescriptor::COUNT_STAR, AggDescriptor::of(AggFunc::Sum, sum_col)];
     ReadSink {
         map,
-        kind: SinkKind::Fold(GroupAggs { group_cols, aggs }),
+        kind: SinkKind::Fold {
+            agg: GroupAggs { group_cols, aggs },
+            also: Vec::new(),
+        },
     }
 }
 

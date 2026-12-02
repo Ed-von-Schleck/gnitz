@@ -421,10 +421,7 @@ fn a_replay_runs_past_what_its_seed_does_not_reach_and_integrates_nothing() {
 #[test]
 fn a_global_min_mints_its_ground_row_then_tracks_its_history() {
     let schema = make_schema_u128_i64();
-    let aggs = [
-        AggDescriptor { col_idx: 1, agg_op: AggFunc::Min },
-        AggDescriptor::COUNT_STAR,
-    ];
+    let aggs = [AggDescriptor::of(AggFunc::Min, 1), AggDescriptor::COUNT_STAR];
     let plan = stream::ReducePlan::from_wire(&schema, &[], &aggs, true).unwrap();
     let mut p = ProgramBuilder::default();
     let r0 = p.seed(schema);

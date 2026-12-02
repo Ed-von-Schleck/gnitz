@@ -5,11 +5,11 @@
 use std::num::NonZeroU64;
 use std::ops::Range;
 
-use crate::MAX_PK_BYTES;
 use crate::codec::{Reader, Wire, Writer, decode_all};
 use crate::operator::{ComputeMap, GroupAggs, OrderKey, order_keys};
 use crate::pk::PkKeys;
 use crate::range::KeyRange;
+use crate::{MAX_COLUMNS, MAX_PK_BYTES};
 
 wire_enum! {
     /// The tag a [`ReadBound`] leads with.
@@ -60,9 +60,15 @@ pub enum SinkKind {
     Rows { cut: Option<RowsCut> },
     /// Fold rows into per-group accumulators (GROUP BY / global aggregate /
     /// DISTINCT) on each worker and emit partial reduce-output rows: a `Reduce`'s
-    /// output over the same group set. `group_cols` and `aggs[].col_idx` index the
-    /// sink input, and `aggs` is the physical reduce layout, not the SELECT list.
-    Fold(GroupAggs),
+    /// output over the same group set. `agg`'s `group_cols` and `aggs[].col_idx`
+    /// index the sink input, and `agg.aggs` is the physical reduce layout, not
+    /// the SELECT list.
+    ///
+    /// The sink input is each survivor as [`ReadSink::map`] gives it, and its
+    /// image under each of `also` beside it, over the same source schema to the
+    /// same layout: a fold of the union of those projections. `also` is empty
+    /// where there is no map.
+    Fold { agg: GroupAggs, also: Vec<ComputeMap> },
 }
 
 impl ReadSink {
@@ -73,6 +79,16 @@ impl ReadSink {
             map: None,
             kind: SinkKind::Rows { cut: None },
         }
+    }
+
+    /// Each map a survivor goes through, its images together the sink's
+    /// input; none for a sink reading the survivors themselves.
+    pub fn maps(&self) -> impl Iterator<Item = &ComputeMap> {
+        let also = match &self.kind {
+            SinkKind::Fold { also, .. } => &also[..],
+            SinkKind::Rows { .. } => &[],
+        };
+        self.map.iter().chain(also)
     }
 }
 
@@ -152,7 +168,7 @@ impl ReadSpec {
             // `k`, or `0` for no cut; only a cut carries an order list.
             SinkKind::Rows { cut: None } => w.put(&SinkTag::Rows).u64(0),
             SinkKind::Rows { cut: Some(cut) } => w.put(&SinkTag::Rows).u64(cut.k.get()).list(&cut.order),
-            SinkKind::Fold(g) => w.put(&SinkTag::Fold).put(g),
+            SinkKind::Fold { agg, also } => w.put(&SinkTag::Fold).put(agg).list(also),
         };
         w.into_vec()
     }
@@ -179,7 +195,10 @@ impl ReadSpec {
                     };
                     SinkKind::Rows { cut }
                 }
-                SinkTag::Fold => SinkKind::Fold(r.get()?),
+                SinkTag::Fold => SinkKind::Fold {
+                    agg: r.get()?,
+                    also: r.list("fold map list", MAX_COLUMNS)?,
+                },
             };
 
             Ok(ReadSpec {

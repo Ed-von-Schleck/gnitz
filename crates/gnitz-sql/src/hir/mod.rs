@@ -76,7 +76,7 @@ pub(crate) fn bind_and_lower<'a>(
 }
 
 pub(crate) use bind::ranking_names;
-pub(crate) use read::{AdhocRead, AdhocShape, FoldPieces, RowsReply};
+pub(crate) use read::{AdhocRead, AdhocShape, FoldPieces, RowsReply, SetFolds};
 
 /// The ad-hoc read path's entry to the same core: bind a query that reads one
 /// relation — its CTEs, then its body — and lower it to one read of that
@@ -403,11 +403,14 @@ impl OrderCol {
 }
 
 /// One physical reduce column: the op, the column it reads (`None` for COUNT(*)),
-/// and its output identity and def.
+/// the rows it reads it on, and its output identity and def.
 #[derive(Clone)]
 pub(crate) struct AggCol {
     pub op: WireAggFunc,
     pub arg: Option<ColId>,
+    /// The DISTINCT argument whose `(group columns, argument)` set it folds, one
+    /// row per distinct value of each group; `None` folds the reduce's input rows.
+    pub over: Option<ColId>,
     pub col: HirCol,
 }
 
@@ -421,10 +424,11 @@ impl AggCol {
 }
 
 /// The columns a reduce over `group_cols` computing `aggs` reads: the group
-/// columns, then each aggregate argument not already listed.
+/// columns, then each aggregate argument and DISTINCT argument not already
+/// listed.
 pub(crate) fn reduce_reads(group_cols: &[ColId], aggs: &[AggCol]) -> Vec<ColId> {
     let mut reads = group_cols.to_vec();
-    for id in aggs.iter().filter_map(|c| c.arg) {
+    for id in aggs.iter().flat_map(|c| c.arg.into_iter().chain(c.over)) {
         if !reads.contains(&id) {
             reads.push(id);
         }
@@ -479,26 +483,25 @@ impl HirAgg {
         is_global: bool,
         prior: &[HirAgg],
     ) -> Result<Self, GnitzSqlError> {
-        let arg_distinct = arg.is_distinct();
         let read = arg.ignoring_distinct();
+        let over = read.filter(|_| arg.is_distinct());
         let arg_def = read.map(|id| &hircol_of(env, id).def);
         let (value, count) = crate::agg::agg_ops(func, arg_def, is_global)?;
         let col = |op: WireAggFunc| {
             // COUNT(*) reads no column, whatever argument the aggregate names.
             let arg = read.filter(|_| op != WireAggFunc::Count);
             let def = crate::agg::agg_col_def(op, arg.and(arg_def), is_global);
-            // A DISTINCT call's columns are reduced over another set than a plain
-            // call's, so the two share none.
+            // A column folding another set of rows is another column.
             match prior
                 .iter()
-                .filter(|p| p.arg.is_distinct() == arg_distinct)
                 .flat_map(HirAgg::cols)
-                .find(|c| c.op == op && c.arg == arg && c.col.def == def)
+                .find(|c| c.op == op && c.arg == arg && c.over == over && c.col.def == def)
             {
                 Some(shared) => shared.clone(),
                 None => AggCol {
                     op,
                     arg,
+                    over,
                     col: HirCol::new(ids.next(), def),
                 },
             }

@@ -274,6 +274,13 @@ const SHAPES: &[Row] = &[
     ("SELECT g + v AS k, SUM(g * v) AS s FROM t GROUP BY g + v HAVING SUM(g * v) > 3", 1, &[Some(&[1])], &[(Reduce, 1), (Filter, 1)]),
     ("SELECT k, COUNT(*) AS n FROM (SELECT id, g AS k FROM t) d GROUP BY k", 1, &[Some(&[1])], &[(Reduce, 1)]),
     ("SELECT DISTINCT g + 1 AS g1, v FROM t", 1, &[PK], &[(Distinct, 1)]),
+    // A DISTINCT aggregate reads its argument's set, keyed by its element in the
+    // reduce's own circuit, which cuts no segment; beside the rows or another
+    // set, it reads their union.
+    ("SELECT g, COUNT(DISTINCT v) AS n FROM t GROUP BY g", 1, &[PK, Some(&[0])], &[(Distinct, 1), (Reduce, 1)]),
+    ("SELECT g, COUNT(DISTINCT v) AS n, SUM(v) AS s FROM t GROUP BY g", 1, &[PK, Some(&[1])], &[(Distinct, 1), (Reduce, 1)]),
+    ("SELECT COUNT(DISTINCT g) AS a, COUNT(DISTINCT v) AS b FROM t", 1, &[PK, PK, Some(&[])], &[(Distinct, 2), (Reduce, 1), (GlobalGround, 1)]),
+    ("SELECT g, COUNT(DISTINCT v) AS n, COUNT(DISTINCT id + v) AS m, MAX(v) AS x FROM t WHERE v > 0 GROUP BY g HAVING COUNT(*) > 1", 1, &[PK, PK, Some(&[1])], &[(Distinct, 2), (Reduce, 1), (Filter, 2)]),
     ("SELECT v * 2 AS x FROM t EXCEPT SELECT g FROM u", 1, &[PK, PK], &[(Distinct, 1), (PositivePart, 1)]),
     // Window: a whole-partition frame joins the source to one reduce over it; a
     // cumulative frame is one window over the source.

@@ -10,11 +10,11 @@ use gnitz_wire::{Circuit, ColumnDef, NARROW_PK_MAX_BYTES, NodeId, NullKeys, Read
 use std::rc::Rc;
 
 /// A leaf emitted into the circuit: its columns, its node, and the frame that
-/// node's rows are addressed by.
-struct Leaf {
-    cols: Vec<HirCol>,
-    node: NodeId,
-    frame: Frame,
+/// node's rows are addressed by, which may hold other columns too.
+pub(super) struct Leaf {
+    pub(super) cols: Vec<HirCol>,
+    pub(super) node: NodeId,
+    pub(super) frame: Frame,
 }
 
 /// What every leaf is keyed by.
@@ -31,23 +31,36 @@ enum ElementKey {
 /// clamps and set operations is one circuit over its leaves, each opened and
 /// emitted once.
 pub(super) fn lower_setop(chain: &mut ViewChain, rel: &Rc<RelExpr>) -> Result<EmitPieces, GnitzSqlError> {
-    let out = rel.cols();
-    let unique = rel.unique_key();
-    let mut cb = Circuit::default();
+    let mut circuit = Circuit::default();
     // The leaves, in the order `combine` reads them, which is scan order.
     let mut leaves: Vec<Leaf> = Vec::new();
     combine(&mut Circuit::default(), rel, false, &mut |dry, side| {
         let cols = side.cols().into_owned();
         let spine = peel(chain, side, &cols.iter().map(|c| c.id).collect()).open(chain)?;
-        let (node, frame) = spine.emit(&mut cb, Relabel::Slots, None)?;
+        let (node, frame) = spine.emit(&mut circuit, Relabel::Slots, None)?;
         leaves.push(Leaf { cols, node, frame });
         Ok(dry.input_delta(0, ReadBound::None))
     })?;
+    let out = emit_keyed(&mut circuit, rel, &leaves)?;
+    Ok(EmitPieces {
+        circuit,
+        out,
+        pk_repeats: rel.unique_key().is_none(),
+    })
+}
+
+/// Emit `rel`, a `Distinct` or `SetOp`, into `cb` over `leaves`, its leaves
+/// already emitted in the order `combine` reads them: each keyed by its
+/// element's identity, and combined. Answers the frame of the rows `cb`'s last
+/// node holds.
+pub(super) fn emit_keyed(cb: &mut Circuit, rel: &Rc<RelExpr>, leaves: &[Leaf]) -> Result<Frame, GnitzSqlError> {
+    let out = rel.cols();
+    let unique = rel.unique_key();
     // The positions in its columns of each leaf's PK slots, where every leaf names
     // them all, at the same positions and at `out`'s column types.
     let carried = 'carried: {
         let mut key: Option<Vec<usize>> = None;
-        for leaf in &leaves {
+        for leaf in leaves {
             if leaf.cols.iter().zip(out.iter()).any(|(c, o)| c.def.ty != o.def.ty) {
                 break 'carried None;
             }
@@ -97,7 +110,7 @@ pub(super) fn lower_setop(chain: &mut ViewChain, rel: &Rc<RelExpr>) -> Result<Em
     };
 
     let mut next = leaves.iter();
-    combine(&mut cb, rel, false, &mut |cb, _| {
+    combine(cb, rel, false, &mut |cb, _| {
         let leaf = next.next().expect("one leaf per `combine` read, in the same order");
         let slots = || -> Result<Vec<ReindexSlot>, GnitzSqlError> {
             Ok((leaf
@@ -123,12 +136,7 @@ pub(super) fn lower_setop(chain: &mut ViewChain, rel: &Rc<RelExpr>) -> Result<Em
             ElementKey::Hash => cb.map_hash_row(leaf.node, &slots()?),
         })
     })?;
-
-    Ok(EmitPieces {
-        circuit: cb,
-        out: frame,
-        pk_repeats: unique.is_none(),
-    })
+    Ok(frame)
 }
 
 /// `rel` as weight arithmetic over its leaves, each emitted by `leaf` — up to each

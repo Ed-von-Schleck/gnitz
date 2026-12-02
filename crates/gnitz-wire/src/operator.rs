@@ -131,7 +131,12 @@ pub struct AggDescriptor {
 
 impl AggDescriptor {
     /// COUNT(*), which reads no column: column 0 is a placeholder.
-    pub const COUNT_STAR: AggDescriptor = AggDescriptor { col_idx: 0, agg_op: AggFunc::Count };
+    pub const COUNT_STAR: AggDescriptor = AggDescriptor::of(AggFunc::Count, 0);
+
+    /// `agg_op` over column `col_idx`.
+    pub const fn of(agg_op: AggFunc, col_idx: u32) -> AggDescriptor {
+        AggDescriptor { col_idx, agg_op }
+    }
 }
 
 /// The function, then its column.

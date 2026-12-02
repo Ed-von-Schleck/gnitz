@@ -33,6 +33,8 @@ pub(crate) struct Emit {
 /// slot's width, a BOOLEAN slot's truth byte, or a German-string cell (`Str`).
 /// `F32` reads the register as an f64 image, which only a caller that compiled
 /// the register can say it is, and stores it as the F32 it was narrowed to.
+/// `Null16` stores a NULL constant into a 16-byte slot, which no register
+/// holds a value of.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum EmitStore {
     W1,
@@ -42,6 +44,7 @@ pub(crate) enum EmitStore {
     Truth,
     Str,
     F32,
+    Null16,
 }
 
 impl EmitStore {
@@ -53,6 +56,9 @@ impl EmitStore {
     pub(crate) fn for_slot(type_code: TypeCode, src: &LogicalInstr) -> Option<Self> {
         if type_code == TypeCode::Bool {
             return Some(EmitStore::Truth);
+        }
+        if type_code.wire_stride() == 16 && matches!(src, LogicalInstr::LoadNull) {
+            return Some(EmitStore::Null16);
         }
         if type_code.wire_stride() == 8 {
             return Some(EmitStore::W8);
@@ -79,7 +85,7 @@ impl EmitStore {
             EmitStore::W2 => 2,
             EmitStore::W4 | EmitStore::F32 => 4,
             EmitStore::W8 => 8,
-            EmitStore::Str => 16,
+            EmitStore::Str | EmitStore::Null16 => 16,
         }
     }
 }

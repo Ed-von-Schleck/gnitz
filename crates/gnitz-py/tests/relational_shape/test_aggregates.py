@@ -262,13 +262,12 @@ def test_a_global_aggregate_is_one_row_over_any_source(client):
 
 
 def test_a_distinct_aggregate_is_distinct_composed_into_the_aggregate(client):
-    """`agg(DISTINCT x)` lowers to a plain aggregate over a hidden DISTINCT
-    (group cols, x) segment, so it tracks the churn like its definition: NULL is
-    not a distinct value, a group whose only value is NULL still exists, and a
+    """`agg(DISTINCT x)` is the plain aggregate over the set of distinct
+    (group cols, x), so it tracks the churn like its definition: NULL is not a
+    distinct value, a group whose only value is NULL still exists, and a
     cross-group move crosses both groups' boundaries. Every DISTINCT aggregate of
-    one argument shares one segment, including in HAVING and over a computed
-    argument or group key; `MIN`/`MAX(DISTINCT x)` is the plain aggregate, so it
-    may keep company with a COUNT(*) and a second DISTINCT argument."""
+    one argument reads one set, including in HAVING and over a computed argument
+    or group key; `MIN`/`MAX(DISTINCT x)` is the plain aggregate over the rows."""
     client.execute_sql(
         "CREATE TABLE ev (pk BIGINT NOT NULL PRIMARY KEY, k BIGINT NOT NULL, u BIGINT, "
         "s TEXT NOT NULL); "
@@ -312,14 +311,13 @@ def test_a_distinct_aggregate_is_distinct_composed_into_the_aggregate(client):
             for k, (rs, us) in by_k.items()}, sql
 
 
-def test_a_plain_aggregate_beside_a_distinct_one_folds_per_distinct_value(client):
+def test_a_plain_aggregate_beside_a_distinct_one_reads_the_rows(client):
     """A plain aggregate beside `agg(DISTINCT x)` reads the raw rows, not the
-    distinct set: a reduce over `(group cols, x)` folds it once per distinct
-    value, and the reduce above counts those values and folds the partials. A
-    NULL group key is one group at both levels, a NULL `x` one partial the
-    DISTINCT aggregate skips, and the ungrouped form over no rows is the one row
-    of zero counts. Grouped by the key, each `(group cols, x)` is one row
-    already, and the two SUMs share one reduce."""
+    distinct set: the reduce reads the union of the rows and the set, each
+    aggregate the rows of its own. A NULL group key is one group in both, a NULL
+    `x` one element of the set the DISTINCT aggregate skips, and the ungrouped
+    form over no rows is the one row of zero counts. Grouped by the key, each
+    `(group cols, x)` is one row already, so both SUMs read the rows."""
     client.execute_sql(
         "CREATE TABLE ev (pk BIGINT NOT NULL PRIMARY KEY, k BIGINT, u BIGINT, f DOUBLE); "
         "CREATE VIEW mixed AS SELECT k, COUNT(DISTINCT u) AS d, COUNT(*) AS c, COUNT(u) AS cu, "
@@ -356,6 +354,105 @@ def test_a_plain_aggregate_beside_a_distinct_one_folds_per_distinct_value(client
         assert bag(scanned(client, "in_having"), "k", "d") == {
             (k, len({r[1] for r in rs} - {None})): 1 for k, rs in by_k.items()
             if sum(r[1] for r in rs if r[1] is not None) > 10}, sql
+
+
+# (statement, table, {pk: (k, a, b, s, f)}). `k` is a nullable TEXT group key,
+# `a` a nullable DISTINCT argument, `b` and `s` NOT NULL ones; the floats are
+# dyadic, so a sum of them is exact in any order.
+_DISTINCT_CHURN = [
+    inserting("ev", {1: ("x", 1, 1, "p", 0.5), 2: ("x", 1, 2, "q", None), 3: ("x", None, 2, "p", 2.0),
+                     4: ("y", 3, 5, "p", 0.25), 5: (None, 3, 5, "r", 1.0), 6: (None, None, 7, "r", None)}),
+    # `a` = 1 keeps a carrier in "x"; `b` = 1 loses its last one.
+    ("DELETE FROM ev WHERE pk = 1", "ev", {1: None}),
+    ("DELETE FROM ev WHERE pk = 2", "ev", {2: None}),
+    # A value back from zero, and one gaining a second carrier.
+    inserting("ev", {7: ("x", 1, 1, "q", -1.5), 8: ("y", 3, 5, "p", 4.0)}),
+    # A move across groups crosses both groups' boundaries.
+    ("UPDATE ev SET k = 'y' WHERE pk = 3", "ev", {3: ("y", None, 2, "p", 2.0)}),
+    ("UPDATE ev SET a = NULL WHERE pk = 7", "ev", {7: ("x", None, 1, "q", -1.5)}),
+    ("UPDATE ev SET b = 9, s = 'z' WHERE pk = 8", "ev", {8: ("y", 3, 9, "z", 4.0)}),
+    ("DELETE FROM ev WHERE k IS NULL", "ev", {5: None, 6: None}),
+    inserting("ev", {9: (None, 4, 4, "s", 0.5)}),
+]
+
+_DISTINCT_BODIES = {
+    "multi": "SELECT k, COUNT(DISTINCT a) AS da, COUNT(DISTINCT b) AS db, SUM(DISTINCT b) AS sb, "
+             "COUNT(DISTINCT s) AS ds, COUNT(*) AS c, SUM(a) AS sa, MIN(s) AS lo, MAX(b) AS hi, "
+             "AVG(f) AS af, SUM(f) AS sf FROM ev GROUP BY k",
+    "two": "SELECT COUNT(DISTINCT a) AS da, COUNT(DISTINCT b) AS db FROM ev",
+    "mixed": "SELECT COUNT(DISTINCT a) AS da, SUM(DISTINCT b) AS sb, COUNT(*) AS c, MAX(f) AS mf FROM ev",
+    "having": "SELECT k, COUNT(DISTINCT a) AS da, COUNT(DISTINCT b) AS db FROM ev GROUP BY k "
+              "HAVING COUNT(DISTINCT a) < COUNT(DISTINCT b)",
+    "filtered": "SELECT k, COUNT(DISTINCT a) FILTER (WHERE b > 1) AS fa, COUNT(DISTINCT a) AS da, "
+                "SUM(DISTINCT b) FILTER (WHERE s <> 'p') AS fb FROM ev GROUP BY k",
+    "averaged": "SELECT k, AVG(DISTINCT b) AS ab, AVG(DISTINCT a) AS aa, MIN(DISTINCT a) AS ma, "
+                "COUNT(DISTINCT s) AS ds FROM ev GROUP BY k",
+}
+
+_DISTINCT_COLS = {
+    "multi": ("k", "da", "db", "sb", "ds", "c", "sa", "lo", "hi", "af", "sf"),
+    "two": ("da", "db"),
+    "mixed": ("da", "sb", "c", "mf"),
+    "having": ("k", "da", "db"),
+    "filtered": ("k", "fa", "da", "fb"),
+    "averaged": ("k", "ab", "aa", "ma", "ds"),
+}
+
+
+def _distinct_want(rows):
+    """Each of `_DISTINCT_BODIES` over `rows`, by its SQL definition."""
+    by_k = groups(rows.values(), lambda r: r[0])
+
+    def col(rs, i):
+        return [r[i] for r in rs]
+
+    def distinct(vals):
+        return sorted({v for v in vals if v is not None})
+
+    everything = list(rows.values())
+    return {
+        "multi": {(k, len(distinct(col(rs, 1))), len(distinct(col(rs, 2))), sum(distinct(col(rs, 2))),
+                   len(distinct(col(rs, 3))), len(rs), agg("SUM", col(rs, 1)), min(col(rs, 3)),
+                   max(col(rs, 2)), agg("AVG", col(rs, 4)), agg("SUM", col(rs, 4))): 1
+                  for k, rs in by_k.items()},
+        "two": {(len(distinct(col(everything, 1))), len(distinct(col(everything, 2)))): 1},
+        "mixed": {(len(distinct(col(everything, 1))), agg("SUM", distinct(col(everything, 2))),
+                   len(everything), agg("MAX", col(everything, 4))): 1},
+        "having": {(k, len(distinct(col(rs, 1))), len(distinct(col(rs, 2)))): 1 for k, rs in by_k.items()
+                   if len(distinct(col(rs, 1))) < len(distinct(col(rs, 2)))},
+        "filtered": {(k, len(distinct(r[1] for r in rs if r[2] > 1)), len(distinct(col(rs, 1))),
+                      agg("SUM", distinct(r[2] for r in rs if r[3] != "p"))): 1 for k, rs in by_k.items()},
+        "averaged": {(k, agg("AVG", distinct(col(rs, 2))), agg("AVG", distinct(col(rs, 1))),
+                      agg("MIN", col(rs, 1)), len(distinct(col(rs, 3)))): 1 for k, rs in by_k.items()},
+    }
+
+
+def test_distinct_aggregates_over_several_arguments_each_read_their_own_set(client):
+    """DISTINCT aggregates over several arguments beside plain ones, grouped by a
+    nullable TEXT key and global: the reduce reads the union of the rows and each
+    argument's (group cols, argument) set, every aggregate its own rows. Each
+    epoch of the churn moves a distinct value across zero in its group, and every
+    view is its definition over the rows, weights included. A view created after
+    the churn, a backfill of the same body, holds the same Z-set; so does an
+    ad-hoc SELECT of the body, and the global forms over no rows are the one row
+    of zero counts and NULLs."""
+    client.execute_sql(
+        "CREATE TABLE ev (pk BIGINT NOT NULL PRIMARY KEY, k TEXT, a BIGINT, b BIGINT NOT NULL, "
+        "s TEXT NOT NULL, f DOUBLE); "
+        + "; ".join(f"CREATE VIEW {name} AS {body}" for name, body in _DISTINCT_BODIES.items()))
+    assert bag(scanned(client, "two"), "da", "db") == {(0, 0): 1}
+    assert bag(scanned(client, "mixed"), "da", "sb", "c", "mf") == {(0, None, 0, None): 1}
+
+    rows = {}
+    for sql in churn(client, {"ev": rows}, _DISTINCT_CHURN):
+        want = _distinct_want(rows)
+        for name, cols in _DISTINCT_COLS.items():
+            assert bag(scanned(client, name), *cols) == want[name], (sql, name)
+
+    for name, body in _DISTINCT_BODIES.items():
+        client.execute_sql(f"CREATE VIEW {name}_again AS {body}")
+        assert bag(scanned(client, f"{name}_again")) == bag(scanned(client, name)), name
+        assert bag(select_rows(client, body), *_DISTINCT_COLS[name]) == want[name], name
 
 
 def test_a_compound_group_key_is_emitted_in_source_key_order(client):

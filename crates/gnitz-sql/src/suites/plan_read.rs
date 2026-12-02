@@ -271,6 +271,18 @@ fn explain_names_every_decision() {
                 "order/limit: client sort, client slice",
             ],
         ),
+        // The workers fold every row once per branch, tagged: onto its group with
+        // the rows' aggregates, and onto its (group, w) value.
+        (
+            "SELECT v, COUNT(DISTINCT w), COUNT(*) FROM t GROUP BY v",
+            [
+                "read table t",
+                "access: full scan",
+                "predicate: none",
+                "fold: group by (v) and each value of (w): COUNT_NON_NULL(_rows); DISTINCT aggregates folded onto the groups client-side",
+                "order/limit: none",
+            ],
+        ),
         (
             "SELECT v, COUNT(*) FROM t WHERE v = 10 GROUP BY v LIMIT 0",
             [
@@ -513,6 +525,10 @@ fn every_read_shape_plans_to_its_sink() {
         ("SELECT ALL v FROM t", false, true),
         ("SELECT ALL g, COUNT(*) FROM t GROUP BY g", true, true),
         ("SELECT COUNT(*) FROM t LIMIT 0", true, false),
+        // A DISTINCT aggregate's set: the workers fold each value of it, the
+        // client folds those onto the groups.
+        ("SELECT g, COUNT(DISTINCT v) FROM t GROUP BY g", true, true),
+        ("SELECT COUNT(DISTINCT g), COUNT(DISTINCT v), SUM(v) FROM t", true, true),
         ("WITH c AS (SELECT * FROM t) SELECT id FROM c", false, true),
     ] {
         let plan = read(&cat, sql).unwrap_or_else(|e| panic!("`{sql}`: {e:?}"));
@@ -594,6 +610,27 @@ fn a_parenthesized_column_reference_reads_like_a_bare_one() {
     // Peeling the wrapper must not turn a computed item into a column reference.
     let s = read(&cat, "SELECT (v + 1) AS x FROM t").unwrap();
     assert_eq!(visible(s.reply_schema()), ["x"]);
+}
+
+/// A read beside DISTINCT aggregates declares each other aggregate as the read
+/// without them does, NOT NULL where its argument and grouping are.
+#[test]
+fn an_aggregate_beside_distinct_ones_keeps_its_declaration() {
+    let cat = base();
+    let declared = |sql: &str| {
+        let plan = read(&cat, sql).unwrap_or_else(|e| panic!("`{sql}`: {e:?}"));
+        let s = plan.result_schema();
+        let lo = s.columns().iter().find(|c| &*c.name == "lo").expect("a `lo` column");
+        (lo.ty, lo.is_nullable)
+    };
+    let alone = declared("SELECT g, MIN(id) AS lo FROM t GROUP BY g");
+    assert!(!alone.1);
+    for sql in [
+        "SELECT g, COUNT(DISTINCT v) AS d, MIN(id) AS lo FROM t GROUP BY g",
+        "SELECT g, COUNT(DISTINCT v) AS d, SUM(DISTINCT id) AS s, MIN(id) AS lo FROM t GROUP BY g",
+    ] {
+        assert_eq!(declared(sql), alone, "`{sql}`");
+    }
 }
 
 fn visible(s: &gnitz_core::Schema) -> Vec<String> {
@@ -827,11 +864,6 @@ fn a_read_the_planner_rejects_names_its_rule() {
             "SELECT id, RANK() OVER (ORDER BY v) FROM t",
             "only supported in the SELECT list, QUALIFY and ORDER BY of a CREATE VIEW",
         ),
-        // The fold is one stateless pass over one scan: no DISTINCT segment.
-        (
-            "SELECT v, COUNT(DISTINCT w) FROM t GROUP BY v",
-            "(a grouping over a grouping",
-        ),
     ] {
         assert_rejects(sql, read(&cat, sql), msg);
     }
@@ -976,10 +1008,6 @@ fn a_cte_expands_to_the_flat_query() {
         (
             "WITH x AS (SELECT g, COUNT(*) AS n FROM t GROUP BY g) SELECT n, COUNT(*) FROM x GROUP BY n",
             "derives a new one (a grouping over a grouping",
-        ),
-        (
-            "SELECT g, COUNT(DISTINCT v), SUM(v) FROM t GROUP BY g",
-            "(a grouping over a grouping",
         ),
         (
             "WITH x AS (SELECT t.id FROM t JOIN u ON t.g = u.g) SELECT id FROM x",

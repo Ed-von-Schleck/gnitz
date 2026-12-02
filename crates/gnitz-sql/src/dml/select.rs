@@ -96,6 +96,12 @@ impl ReadPlan {
         }
     }
 
+    /// The result's schema, after any client finishing.
+    #[cfg(test)]
+    pub(crate) fn result_schema(&self) -> &Schema {
+        &self.schema
+    }
+
     /// Whether the read locks the rows it returns.
     #[cfg(test)]
     pub(crate) fn locks(&self) -> bool {
@@ -218,14 +224,19 @@ pub(crate) fn plan_read(query: &Query, cat: &dyn Catalog) -> Result<ReadPlan, Gn
             let FoldPieces {
                 reduce_schema,
                 agg,
-                pre,
+                maps,
+                sets,
                 having,
                 finalize: RowsReply { src, schema, program, order, .. },
             } = *pieces;
             // Compiled here rather than at finish, so every rejection is pre-dispatch.
             let finalize = ClientMap::new(program, src, Arc::clone(&schema))?;
-            let finish = FoldFinish::new(&agg.aggs, &having, finalize)?;
-            let sink = ReadSink { map: pre, kind: SinkKind::Fold(agg) };
+            let finish = FoldFinish::new(&agg, sets, &having, finalize)?;
+            let mut maps = maps.into_iter();
+            let sink = ReadSink {
+                map: maps.next(),
+                kind: SinkKind::Fold { agg, also: maps.collect() },
+            };
             let case = ReadCase::Fold {
                 read: read(sink),
                 finish: Box::new(finish),
