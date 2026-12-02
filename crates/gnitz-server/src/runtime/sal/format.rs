@@ -81,6 +81,7 @@ gnitz_wire::wire_enum! {
         Backup = 16,
         ReleasePreflight = 17,
         HasPkIndex = 19,
+        Storage = 20,
     }
 }
 

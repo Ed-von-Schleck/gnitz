@@ -24,7 +24,9 @@ mod follow;
 mod occ;
 mod read;
 mod repl;
+mod server_table;
 mod snapshot;
+mod storage;
 mod tick;
 mod validate;
 mod write;
@@ -38,6 +40,7 @@ use std::time::Duration;
 use self::committer::{CommitRequests, Committer};
 use self::ddl::{allocate_ids, handle_ddl_txn, reserve_serial_range};
 use self::delta::{Feeds, Subscriptions, handle_delta_poll};
+use self::server_table::ServerTable;
 use self::snapshot::HeldSnapshots;
 use self::write::{OpenWrite, Writes};
 use crate::catalog::CatalogEngine;
@@ -75,8 +78,8 @@ enum CatalogLock {}
 /// Shared executor state held by every task. Never freed, as the tasks that
 /// hold it never end.
 ///
-/// Lock order: the clock, then the catalog, then a table lock, then the apply
-/// lock, then the SAL writer.
+/// Lock order: a server-written table's step lock, then the catalog, then a
+/// table lock, then the apply lock, then the SAL writer.
 struct Shared {
     dispatcher: MasterDispatcher,
     committer: Committer,
@@ -92,7 +95,7 @@ struct Shared {
     /// The directory BACKUP writes its entries into (`--backup-dir`); `None`
     /// refuses BACKUP.
     backup_dir: Option<String>,
-    clock: clock::Clock,
+    server_tables: server_table::ServerTables,
     /// What this server follows, when it was started as a follower.
     follower: Option<follow::Follower>,
 }
@@ -118,7 +121,7 @@ impl Shared {
             hello_timeout,
             last_snapshot: Cell::new(0),
             backup_dir,
-            clock: clock::Clock::default(),
+            server_tables: server_table::ServerTables::default(),
             follower,
         }));
         (shared, committer_rx, asks)
@@ -154,8 +157,7 @@ pub(super) async fn serve(
         (gnitz_wire::CONNECT_TIMEOUT * 3 / 2).as_millis() as u64,
     ));
     let patient_gap = Duration::from_millis(gnitz_foundation::env::env_num("GNITZ_PATIENT_TICK_GAP_MS", 10));
-    let clock_resolution =
-        Duration::from_millis(gnitz_foundation::env::env_num("GNITZ_CLOCK_RESOLUTION_MS", 1000).max(1));
+    let step_intervals = ServerTable::ALL.map(ServerTable::interval);
     let followed = dispatcher.cat().followed();
     let follower = follow.map(|target| follow::Follower::new(target, followed));
     let (shared, committer_rx, asks) = Shared::new(dispatcher, hello_timeout, backup_dir, follower);
@@ -174,13 +176,11 @@ pub(super) async fn serve(
     if let Some(follower) = &shared.follower {
         reactor.spawn(follow::run(shared, follower));
     }
-    // The views reaching the clock were rebuilt against the time it held
-    // before this process, or none: they read this process's time from the
-    // first request on.
-    if shared.cat().dag.is_scanned(gnitz_wire::CLOCK.id)
-        && let Err(e) = clock::advance(shared).await
-    {
-        gnitz_warn!("clock: the boot step failed: {e}");
+    // The views reaching a server-written table were rebuilt over what it held
+    // before this process, or nothing: they read this process's time and
+    // stores from the first request on.
+    for table in ServerTable::ALL {
+        table.step_if_scanned(shared, "boot step").await;
     }
     // Past the last env knob the boot reads, so one it refuses stops the
     // server before it reports ready.
@@ -191,7 +191,9 @@ pub(super) async fn serve(
         reactor.spawn(accept_loop(shared, listener));
     }
     reactor.spawn(tick::tick_loop(shared, patient_gap));
-    reactor.spawn(clock::clock_loop(shared, clock_resolution));
+    for (table, interval) in ServerTable::ALL.into_iter().zip(step_intervals) {
+        reactor.spawn(table.step_loop(shared, interval));
+    }
     reactor.spawn(delta::pump(shared, asks));
 
     // Until SIGTERM/SIGINT: reload the TLS listener on each SIGHUP.
@@ -468,7 +470,7 @@ fn target_kind(cat: &CatalogEngine, target: Target, access: Access) -> Result<Re
             cat.qualified_name(target_id)
         )
         .into()),
-        Access::Write if target_id == gnitz_wire::CLOCK.id => {
+        Access::Write if gnitz_wire::server_written(target_id) => {
             Err(format!("{} is written by the server alone", cat.qualified_name(target_id)).into())
         }
         Access::Write if !kind.is_ingestion_point() => Err(format!(

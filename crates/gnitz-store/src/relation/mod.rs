@@ -9,7 +9,7 @@ use rustc_hash::FxHashMap;
 use gnitz_zset::algebra::{KeySpec, index_entries};
 use gnitz_zset::schema::SchemaDescriptor;
 
-pub use crate::storage::Cut;
+pub use crate::storage::{Cut, StoreSize};
 use crate::storage::{RecoverySource, Table};
 use gnitz_trace::runs::{PkSetGather, ReadCursor, StorageError, StoredRow};
 use gnitz_wire::{PkColList, PkKeys, ViewBudget};
@@ -305,6 +305,19 @@ impl Relation {
         self.feed.as_ref()
     }
 
+    /// What this process's stores of the relation hold: its rows' and its
+    /// indexes'. A view's operator traces are its circuit's, sized by
+    /// [`CircuitState::size`].
+    pub fn size(&self) -> StoreSize {
+        let indexes = self.indexes.iter().filter_map(|ix| ix.table.as_ref());
+        self.table.iter().chain(indexes).map(Table::size).sum()
+    }
+
+    /// The bytes this process's delta feed of the relation retains; 0 without one.
+    pub fn feed_bytes(&self) -> u64 {
+        self.feed.as_ref().map_or(0, |f| f.bytes() as u64)
+    }
+
     /// By value: the borrow of `relations` ends with the call, so the descriptor
     /// survives a later `&mut` on the registry.
     pub fn schema(&self) -> SchemaDescriptor {
@@ -317,6 +330,12 @@ impl Relation {
 
     pub fn kind(&self) -> RelationKind {
         self.spec.kind
+    }
+
+    /// Whether a restart replays this relation's writes from the log: a base
+    /// table's, unless only the server writes it.
+    pub fn writes_replayed(&self) -> bool {
+        self.kind().is_base_table() && !gnitz_wire::server_written(self.id())
     }
 
     /// Where this relation's rows live.
@@ -634,6 +653,11 @@ impl RelationRegistry {
     /// See [`StoreConfig::scan_chunk_rows`].
     pub fn scan_chunk_rows(&self) -> usize {
         self.config.scan_chunk_rows
+    }
+
+    /// Every registered relation, in no order.
+    pub fn relations(&self) -> impl Iterator<Item = &Relation> {
+        self.relations.values()
     }
 
     /// The relation `id` names, or `None` for an unknown id.

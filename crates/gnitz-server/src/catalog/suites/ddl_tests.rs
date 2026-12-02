@@ -68,7 +68,7 @@ fn assert_self_description(engine: &CatalogEngine) {
 
     // Driven off the bootstrap list rather than a hand-written one, so a family
     // added later is covered without touching this test.
-    for def in bootstrap_tables() {
+    for (def, _) in bootstrap_tables() {
         let mut rows = described
             .remove(&def.id)
             .unwrap_or_else(|| panic!("{} describes no columns", def.name));
@@ -106,7 +106,7 @@ fn an_unpublished_tables_family_is_reseeded_alone() {
     let dir = tmp.path().to_str().unwrap();
     let engine = CatalogEngine::open(dir, 1).unwrap();
 
-    let col_rows: usize = bootstrap_tables().map(|def| def.cols.len()).sum();
+    let col_rows: usize = bootstrap_tables().map(|(def, _)| def.cols.len()).sum();
     for (family, rows) in [
         (SysFamily::Schema, 2),
         (SysFamily::Column, col_rows),

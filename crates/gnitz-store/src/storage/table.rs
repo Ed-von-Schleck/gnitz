@@ -107,6 +107,36 @@ pub(crate) fn flush_barrier<'a>(
     StoreDir::publish(work)
 }
 
+/// What stores hold, as their tiers count it: one store's, or several summed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StoreSize {
+    /// Rows across every tier, cross-run duplicates and ghosts included: an
+    /// upper bound on the rows a walk emits.
+    pub entries: u64,
+    /// The bytes the RAM tiers charge against their budgets.
+    pub ram_bytes: u64,
+    /// The file bytes of every registered shard.
+    pub shard_bytes: u64,
+}
+
+impl std::ops::Add for StoreSize {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        StoreSize {
+            entries: self.entries + other.entries,
+            ram_bytes: self.ram_bytes + other.ram_bytes,
+            shard_bytes: self.shard_bytes + other.shard_bytes,
+        }
+    }
+}
+
+impl std::iter::Sum for StoreSize {
+    fn sum<I: Iterator<Item = Self>>(sizes: I) -> Self {
+        sizes.fold(Self::default(), std::ops::Add::add)
+    }
+}
+
 impl Table {
     /// Open a table at `dir`. `recovery_source` decides what this does with
     /// whatever is already on disk; `capacity`, which bounds the registered
@@ -475,6 +505,15 @@ impl Table {
     /// Raw rows across every tier, cross-run duplicates and ghosts included.
     pub(crate) fn estimated_rows(&self) -> usize {
         self.ram_tiers(Cut::Now).map(|s| s.row_count()).sum::<usize>() + self.shard_index.total_rows()
+    }
+
+    /// What this store holds now.
+    pub(crate) fn size(&self) -> StoreSize {
+        StoreSize {
+            entries: self.estimated_rows() as u64,
+            ram_bytes: self.ram_tiers(Cut::Now).map(RunSet::bytes).sum::<usize>() as u64,
+            shard_bytes: self.shard_index.resident_bytes(),
+        }
     }
 
     /// `(L0 shard count, L1 and terminal guard counts)`.

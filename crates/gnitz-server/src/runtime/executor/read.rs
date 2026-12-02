@@ -63,6 +63,11 @@ struct Scanned {
 /// frame.
 pub(super) async fn handle_scan(shared: &Shared, peer: &mut Peer, body: &[u8]) -> Result<(), WireFault> {
     let scans = &gnitz_wire::multi_frame::decode_scan_multi(body).map_err(decode_fault)?;
+    // `_system.storage` holds what the stores held at its last step: a scan of
+    // it reads what they hold now.
+    if scans.iter().any(|s| s.target.tid == gnitz_wire::STORAGE.id) {
+        super::server_table::ServerTable::Storage.step(shared).await?;
+    }
     // Every target's kind is resolved under this guard, so a DDL during the
     // drain is caught there and an unknown tid is rejected there.
     let catalog = fresh_read_lock(

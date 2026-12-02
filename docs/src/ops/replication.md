@@ -116,6 +116,7 @@ emptied and reused that way. A follower's data directory started without
   are not sent to followers: a view over a stream holds on a follower what it
   holds on a primary after a restart.
 - A view reading `NOW()` reads the follower's own clock.
+- `_system.storage` reports the follower's own stores.
 - A floating-point `SUM` or `AVG` depends on the order it adds in, which a
   different worker count changes: it may differ from the primary's in its
   last digits.

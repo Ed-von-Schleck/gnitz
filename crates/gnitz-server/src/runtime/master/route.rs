@@ -75,6 +75,7 @@ pub(super) fn route_read(read: &Read<'_>, registry: &RelationRegistry, nw: usize
         | Read::Unpin { .. }
         | Read::SnapshotPage { .. }
         | Read::Backup { .. }
+        | Read::Storage
         | Read::ReleasePreflight => return whole(WorkerSet::ALL),
     };
     let rel = registry

@@ -56,6 +56,11 @@ impl Feed {
         }
     }
 
+    /// What the rounds held are charged.
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     /// The highest round this feed no longer holds: a cursor below it has lost
     /// rounds.
     pub(crate) fn dropped_through(&self) -> u64 {

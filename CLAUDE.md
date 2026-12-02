@@ -582,8 +582,9 @@ table. A view may scan one, and is then maintained from catalog deltas as it is
 from a table's: **a DDL's catalog rows have reached every view that scans them
 before the DDL is acknowledged.**
 
-`_system` holds nothing else but `clock` (see *The clock*), and no client
-write reaches a family but a DDL, an id allocation or a SERIAL reservation.
+`_system` holds nothing else but `clock` (see *The clock*) and `storage`, and
+no client write reaches a family but a DDL, an id allocation or a SERIAL
+reservation.
 `sequences` is read but never scanned: it holds the master's positions, not a
 set, moves with every id allocation, SERIAL reservation and checkpoint, and
 reaches no worker.
@@ -599,6 +600,14 @@ writes, moving it forward while a view reads it. It is admitted in one WHERE
 conjunct comparing it against an expression over one relation, and refused
 anywhere else; **a step costs the rows that cross its bound, not the rows the
 window holds.** A view reaching the clock is rebuilt at every boot.
+
+## Storage metrics
+
+`_system.storage` holds, per worker and relation, what that worker's stores of
+the relation hold. Only the server writes it: **a scan of it reads the stores as
+they are when it runs**, every acknowledged push ticked in, and a view over it
+is created over them and follows them while it exists. A restart replays none of
+its writes from the log, and a view reaching it is rebuilt at every boot.
 
 ## Window functions
 
@@ -686,8 +695,8 @@ Durable operations are atomic: crash recovery applies an operation in full
 or not at all, so a crash never leaves a half-written DDL or push behind.
 They fdatasync before the ACK. Everything else needs no sync: the command-only
 operations — view ticks, scans, seeks, backfills, validation queries — plus a
-push to a **stream** and a step of the clock, neither of which a restart
-recovers. The
+push to a **stream** and a step of the clock or of `_system.storage`, none of
+which a restart replays. The
 dichotomy is what must be recovered, not what carries rows.
 
 A SERIAL reservation is ACKed unsynced: a crash may reissue ids no committed row

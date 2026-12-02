@@ -1183,7 +1183,7 @@ impl ShardIndex {
     /// Sum of every registered shard's file size — the quantity a
     /// capacity-bounded store is held under. The published superseded files
     /// awaiting the barrier's drain are on disk but not counted.
-    fn resident_bytes(&self) -> u64 {
+    pub(super) fn resident_bytes(&self) -> u64 {
         self.all_entries().map(|e| e.shard.file_len()).sum()
     }
 }

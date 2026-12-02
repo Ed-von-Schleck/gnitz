@@ -181,6 +181,11 @@ impl RunSet {
         self.bytes > self.budget - self.budget / ROOM_SHARE
     }
 
+    /// The bytes the set charges against its budget.
+    pub(super) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     pub(super) fn row_count(&self) -> usize {
         self.batches().map(|r| r.len()).sum()
     }

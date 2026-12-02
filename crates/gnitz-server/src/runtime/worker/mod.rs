@@ -295,6 +295,7 @@ fn answer(
             cat.registry.link_published_into(dir)?;
             Ok(Rows::Nothing)
         }
+        Read::Storage => Ok(Rows::from(cat.storage_rows()?)),
     }
 }
 

@@ -17,6 +17,7 @@ mod index_tests;
 mod reopen_rebuild_tests;
 mod schema_codec;
 mod source_cursor_tests;
+mod storage_tests;
 mod stream_tests;
 mod sys_retraction_tests;
 mod uuid_tests;

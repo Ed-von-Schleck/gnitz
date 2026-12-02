@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use super::{ChildKind, RelationRegistry};
-use crate::storage::{Cut, RecoverySource, Table};
+use crate::storage::{Cut, RecoverySource, StoreSize, Table};
 use gnitz_trace::runs::{PkSetGather, ReadCursor, StorageError};
 use gnitz_wire::{PkBuf, PkKeys};
 use gnitz_zset::repr::Batch;
@@ -55,6 +55,11 @@ pub struct CircuitState {
 }
 
 impl CircuitState {
+    /// What every child store holds, summed.
+    pub fn size(&self) -> StoreSize {
+        self.tables.iter().map(Table::size).sum()
+    }
+
     /// Open every trace registered view `view_id` keeps, in its directory at
     /// this registry's rank.
     pub fn open(reg: &RelationRegistry, view_id: u64) -> Result<Self, String> {

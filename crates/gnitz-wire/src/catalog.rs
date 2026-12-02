@@ -642,7 +642,7 @@ const fn fold_family(mut h: u64, f: &WireSysFamily) -> u64 {
 /// does, with no hand bump.
 ///
 /// The family half is folded straight over [`SysFamily::ALL`], so a family added
-/// there is covered without a second edit, and over [`CLOCK`]. The version consts cover what that
+/// there is covered without a second edit, and over [`SERVER_TABLES`]. The version consts cover what that
 /// fold cannot see: a `Blob` column's bytes are as durable as its neighbours',
 /// but its internal layout is invisible to a fold over names and types. They
 /// cover a circuit, the expression programs inside one, and a view's definition.
@@ -653,7 +653,11 @@ pub const SYS_SCHEMA_DIGEST: u64 = {
         h = fold_family(h, SysFamily::ALL[i].def());
         i += 1;
     }
-    h = fold_family(h, &CLOCK);
+    let mut j = 0;
+    while j < SERVER_TABLES.len() {
+        h = fold_family(h, SERVER_TABLES[j].def);
+        j += 1;
+    }
     h = fnv_word(h, crate::circuit::CIRCUIT_VERSION as u64);
     h = fnv_word(h, EXPR_BLOB_VERSION as u64);
     fnv_word(h, VIEW_DEF_VERSION as u64)
@@ -675,8 +679,7 @@ pub const FIRST_USER_TABLE_ID: u64 = 16;
 
 /// `_system.clock`: one row, keyed `0`, holding the server's current time. A
 /// view body's `NOW()` reads its `now` column. It is an ordinary replicated base
-/// table under a bootstrap id, seeded at open beside the families' entries and
-/// written by the server alone.
+/// table, one of [`SERVER_TABLES`].
 pub const CLOCK: WireSysFamily = WireSysFamily {
     id: 12,
     name: "clock",
@@ -689,6 +692,74 @@ pub const CLOCK: WireSysFamily = WireSysFamily {
     ],
     pk_cols: &[0],
 };
+
+/// `_system.storage`: per worker and relation, what that worker's stores of the
+/// relation hold — its rows, its indexes and its operator traces summed, and
+/// its delta feed apart. A base table keyed by `(worker, relation_id)`, one of
+/// [`SERVER_TABLES`].
+pub const STORAGE: WireSysFamily = WireSysFamily {
+    id: 13,
+    name: "storage",
+    cols: &[
+        WireSysCol { name: "worker", type_code: TypeCode::U64 },
+        WireSysCol {
+            name: "relation_id",
+            type_code: TypeCode::U64,
+        },
+        WireSysCol {
+            name: "entries",
+            type_code: TypeCode::U64,
+        },
+        WireSysCol {
+            name: "ram_bytes",
+            type_code: TypeCode::U64,
+        },
+        WireSysCol {
+            name: "shard_bytes",
+            type_code: TypeCode::U64,
+        },
+        WireSysCol {
+            name: "feed_bytes",
+            type_code: TypeCode::U64,
+        },
+    ],
+    pk_cols: &[0, 1],
+};
+
+/// A table only the server writes, seeded at open beside the families' entries
+/// under a bootstrap id. No client write reaches one, and no restart replays a
+/// write to one.
+pub struct ServerTable {
+    pub def: &'static WireSysFamily,
+    /// How the table is placed across the workers.
+    pub distribution: TableDistribution,
+}
+
+/// Every table only the server writes. The clock is replicated, as a view joins
+/// it on every worker; `_system.storage` is placed by its key, so a worker holds
+/// no more of it than its share.
+pub const SERVER_TABLES: [ServerTable; 2] = [
+    ServerTable {
+        def: &CLOCK,
+        distribution: TableDistribution::Replicated,
+    },
+    ServerTable {
+        def: &STORAGE,
+        distribution: TableDistribution::Keyed { prefix_len: 0 },
+    },
+];
+
+/// Whether table `id` is one of [`SERVER_TABLES`].
+pub const fn server_written(id: u64) -> bool {
+    let mut i = 0;
+    while i < SERVER_TABLES.len() {
+        if SERVER_TABLES[i].def.id == id {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
 
 /// A tripwire on catalog object-id allocation, not a live limit: reaching it
 /// needs 2^31 durable CREATEs. Schema, relation and index ids all live below it,

@@ -9,10 +9,11 @@
 //! A sequence advance needs none of that: it has no DAG evaluation, and the
 //! row it logs is one no worker reads.
 
+use super::server_table::ServerTable;
 use super::validate;
 use super::{Shared, decode_fault, park_until};
 use crate::catalog::{
-    AppliedDdl, CatalogEngine, DdlBundle, SysFamily, SysFamilyExt, ZoneError, ZoneSink, circuits_scan,
+    AppliedDdl, CatalogEngine, DdlBundle, SysFamily, SysFamilyExt, ZoneError, ZoneSink, circuit_sources,
 };
 use crate::runtime::master::ApplyLock;
 use crate::runtime::sal::Read;
@@ -55,7 +56,7 @@ pub(super) async fn handle_ddl_txn(shared: &Shared, frame: &[u8], body: Range<us
     // Decoded up front, before any lock.
     let families = decode_bundle(frame, body)?;
     let zone = CatalogZone {
-        scans_clock: families.circuit_scans(gnitz_wire::CLOCK.id),
+        steps: ServerTable::scanned(families.circuit_sources()),
         creates_views: families.get(SysFamily::Circuit).is_some(),
         unique_creates: families.unique_index_creates(),
     };
@@ -87,7 +88,7 @@ pub(super) async fn apply_replicated(
     }
     let circuits = || (groups.iter()).filter(|(family, _)| *family == SysFamily::Circuit);
     let zone = CatalogZone {
-        scans_clock: circuits().any(|(_, rows)| circuits_scan(rows, gnitz_wire::CLOCK.id)),
+        steps: ServerTable::scanned(circuits().flat_map(|(_, rows)| circuit_sources(rows))),
         creates_views: circuits().next().is_some(),
         unique_creates: Vec::new(),
     };
@@ -99,8 +100,8 @@ pub(super) async fn apply_replicated(
 /// What the protocol of a catalog zone that may change the DAG needs to know
 /// of it ahead of its apply.
 struct CatalogZone {
-    /// A circuit it creates scans the clock.
-    scans_clock: bool,
+    /// Every table only the server writes that a circuit it creates scans.
+    steps: Vec<ServerTable>,
     /// It holds circuit rows.
     creates_views: bool,
     /// Every unique index it creates, pre-flighted before the apply.
@@ -123,12 +124,13 @@ impl CatalogZone {
         shared: &Shared,
         apply: impl FnOnce(&mut CatalogEngine, &mut ZoneSink<'_>) -> Result<AppliedDdl, ZoneError>,
     ) -> Result<u64, WireFault> {
-        // A view reading the clock is computed against the time of its
-        // creation, not the one the clock held when nothing read it, or no
-        // time at all. Ahead of the catalog write: a step takes the catalog
-        // read, and the tick below takes the step before the view exists.
-        if self.scans_clock {
-            super::clock::advance(shared).await?;
+        // A view reading a server-written table is computed against what the
+        // table holds at its creation — the time, the stores — not what the
+        // last step, or the last process, left it holding. Ahead of the catalog
+        // write: a step takes the catalog read, and the tick below takes the
+        // step before the view exists.
+        for table in &self.steps {
+            table.step(shared).await?;
         }
 
         // A checkpoint already queued, or due before the writes queued with

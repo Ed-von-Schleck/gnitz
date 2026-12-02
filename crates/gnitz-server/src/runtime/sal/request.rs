@@ -51,6 +51,8 @@ pub(crate) enum Read<'a> {
     SnapshotPage { snapshot: u64, tid: u64, page: &'a [u8] },
     /// Link every store this process published into the data directory `dir`.
     Backup { dir: &'a str },
+    /// This process's rows of `_system.storage`.
+    Storage,
 }
 
 /// A request every worker runs and ACKs once done; a worker that cannot has
@@ -160,6 +162,7 @@ impl Read<'_> {
             Read::Unpin { snapshot } => (head(K::Unpin, 0, snapshot, 0), none),
             Read::SnapshotPage { snapshot, tid, page } => (head(K::SnapshotPage, tid, snapshot, 0), page),
             Read::Backup { dir } => (head(K::Backup, 0, 0, 0), dir.as_bytes()),
+            Read::Storage => (head(K::Storage, 0, 0, 0), none),
         }
     }
 
@@ -228,6 +231,7 @@ impl<'r> SalRequest<'r> {
                 dir: std::str::from_utf8(blob).map_err(|_| "a backup directory that is not UTF-8")?,
             }
             .into(),
+            SalMessageKind::Storage => Read::Storage.into(),
         })
     }
 }

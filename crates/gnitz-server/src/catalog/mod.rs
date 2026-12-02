@@ -30,6 +30,7 @@ mod precheck;
 mod relations;
 mod replica;
 mod sequences;
+mod storage;
 mod sys_reads;
 mod sys_tables;
 mod write_path;
@@ -52,7 +53,7 @@ use relations::CatalogCacheSet;
 pub(crate) use relations::FkEdge;
 #[cfg(test)]
 pub(crate) use sys_tables::PUBLIC_SCHEMA_ID;
-pub(crate) use sys_tables::{DdlBundle, SysFamily, SysFamilyExt, circuits_scan};
+pub(crate) use sys_tables::{DdlBundle, SysFamily, SysFamilyExt, circuit_sources};
 pub(crate) use write_path::{AppliedDdl, ZoneError, ZoneSink};
 
 // ---------------------------------------------------------------------------

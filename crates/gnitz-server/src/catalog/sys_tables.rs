@@ -239,14 +239,18 @@ pub(super) fn check_batch_shape(family: SysFamily, batch: &Batch) -> Result<Vec<
     Ok(sigs)
 }
 
-/// Whether a live row of `circuits`, rows of `_system.circuits`, scans
-/// relation `id`. A row that does not decode is skipped: the precheck refuses
-/// a client's write over it.
-pub(crate) fn circuits_scan(circuits: &Batch, id: u64) -> bool {
-    circuits.live_rows().any(|i| {
+/// The relations the live rows of `circuits`, rows of `_system.circuits`, scan,
+/// a relation once per circuit scanning it. A row that does not decode is
+/// skipped: the precheck refuses a client's write over it.
+pub(crate) fn circuit_sources(circuits: &Batch) -> Vec<u64> {
+    let mut sources = Vec::new();
+    for i in circuits.live_rows() {
         let Ok(row) = gnitz_wire::CircuitRow::read(circuits, i);
-        gnitz_wire::Circuit::decode(&row.circuit).is_ok_and(|c| c.sources().any(|src| src == id))
-    })
+        if let Ok(circuit) = gnitz_wire::Circuit::decode(&row.circuit) {
+            sources.extend(circuit.sources());
+        }
+    }
+    sources
 }
 
 /// One family's block of a `DDL_TXN` bundle, which [`check_batch_shape`]
@@ -297,11 +301,11 @@ impl DdlBundle {
         sigs.iter().filter(|s| s.shape() == PkShape::Create).map(|s| s.leading)
     }
 
-    /// Whether a circuit the bundle leaves live scans relation `id`, read before
-    /// the precheck: see [`circuits_scan`].
-    pub(crate) fn circuit_scans(&self, id: u64) -> bool {
+    /// The relations the circuits the bundle leaves live scan, read before the
+    /// precheck: see [`circuit_sources`].
+    pub(crate) fn circuit_sources(&self) -> Vec<u64> {
         self.get(SysFamily::Circuit)
-            .is_some_and(|b| circuits_scan(&b.batch, id))
+            .map_or_else(Vec::new, |b| circuit_sources(&b.batch))
     }
 
     /// The distinct `(owner, cols)` of every unique index the bundle's IDX_TAB
@@ -422,10 +426,15 @@ pub(crate) trait SysFamilyExt: Copy {
     fn master_only(self) -> bool;
 }
 
-/// Every table a fresh database's TABLE_TAB and COL_TAB describe: the system
-/// families, then the clock.
-pub(super) fn bootstrap_tables() -> impl Iterator<Item = &'static gnitz_wire::WireSysFamily> {
-    SysFamily::ALL.iter().map(|f| f.def()).chain([&gnitz_wire::CLOCK])
+/// Every table a fresh database's TABLE_TAB and COL_TAB describe, with its
+/// placement: the system families, replicated as registered at open, then the
+/// tables the server writes.
+pub(super) fn bootstrap_tables()
+-> impl Iterator<Item = (&'static gnitz_wire::WireSysFamily, gnitz_wire::TableDistribution)> {
+    let families = SysFamily::ALL
+        .iter()
+        .map(|f| (f.def(), gnitz_wire::TableDistribution::Replicated));
+    families.chain(gnitz_wire::SERVER_TABLES.iter().map(|t| (t.def, t.distribution)))
 }
 
 impl SysFamilyExt for SysFamily {
@@ -455,19 +464,15 @@ impl SysFamilyExt for SysFamily {
                 }
             }
             SysFamily::Table => {
-                for def in bootstrap_tables() {
-                    // Replicated, as registered at open.
-                    let props = TableProps {
-                        distribution: gnitz_wire::TableDistribution::Replicated,
-                        ..Default::default()
-                    };
+                for (def, distribution) in bootstrap_tables() {
+                    let props = TableProps { distribution, ..Default::default() };
                     let pk = PkColList::from_slice(def.pk_cols);
                     let row = TableTabRow::of(def.id, SYSTEM_SCHEMA_ID, def.name, pk, props);
                     row.write(bb, 1);
                 }
             }
             SysFamily::Column => {
-                for def in bootstrap_tables() {
+                for (def, _) in bootstrap_tables() {
                     for (i, col) in def.column_defs().enumerate() {
                         ColTabRow::of(def.id, i as u64, &col, None).write(bb, 1);
                     }

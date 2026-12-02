@@ -12,7 +12,7 @@ use std::collections::hash_map::Entry;
 
 use crate::query::compiler::{self, CompileOutput};
 use crate::query::vm;
-use gnitz_store::relation::{CircuitState, RelationKind, RelationRegistry, StateLayout};
+use gnitz_store::relation::{CircuitState, RelationKind, RelationRegistry, StateLayout, StoreSize};
 use gnitz_wire::PkKeys;
 use gnitz_zset::algebra::{self, Placement, ScatterPlan, Slot};
 use gnitz_zset::repr::Batch;
@@ -161,6 +161,15 @@ impl DagEngine {
         !self.dependents_of(id).is_empty()
     }
 
+    /// What view `view_id`'s operator traces hold in this process: nothing until
+    /// the first epoch this process runs of it opens them.
+    pub(crate) fn trace_size(&self, view_id: u64) -> StoreSize {
+        self.views
+            .get(&view_id)
+            .and_then(|v| v.state.as_ref())
+            .map_or_else(StoreSize::default, CircuitState::size)
+    }
+
     /// The relations `view_id` scans directly, each once, in its plan's scan order.
     /// Empty when it is no registered view.
     pub(crate) fn sources_of(&self, view_id: u64) -> impl Iterator<Item = u64> {
@@ -252,13 +261,12 @@ impl DagEngine {
 
     /// The views reached by a relation whose deltas no boot replays into a kept
     /// view. Boot replays a base table's tail alone: a stream's rows are gone, and
-    /// a system family's tail is applied before any view exists. The clock's
-    /// steps are not recovered either, and it may stand earlier at this boot
-    /// than at the last, below rows a kept view's traces dropped.
+    /// a system family's tail is applied before any view exists. The steps of a
+    /// table the server writes are not recovered either: the clock may stand
+    /// earlier at this boot than at the last, below rows a kept view's traces
+    /// dropped.
     fn over_unreplayed_sources(&self, registry: &RelationRegistry) -> FxHashSet<u64> {
-        let unreplayed = |root: &u64| {
-            *root == gnitz_wire::CLOCK.id || registry.relation(*root).is_some_and(|r| !r.kind().is_base_table())
-        };
+        let unreplayed = |root: &u64| registry.relation(*root).is_some_and(|r| !r.writes_replayed());
         self.views
             .iter()
             .filter(|(_, v)| v.roots.iter().any(unreplayed))

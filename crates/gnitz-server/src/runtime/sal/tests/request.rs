@@ -65,6 +65,7 @@ fn every_request() -> Vec<SalRequest<'static>> {
         Read::Unpin { snapshot: 45 }.into(),
         Read::SnapshotPage { snapshot: 46, tid: 47, page: &[48, 49] }.into(),
         Read::Backup { dir: "/backup" }.into(),
+        Read::Storage.into(),
     ]
 }
 

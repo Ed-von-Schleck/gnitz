@@ -238,6 +238,11 @@ impl MasterDispatcher {
         }
     }
 
+    /// True when no relation has a commit no emitted tick has taken.
+    pub(crate) fn nothing_pending(&self) -> bool {
+        self.ticks.pending.borrow().is_empty()
+    }
+
     /// True when none of `relations` has a commit no emitted tick has taken.
     pub(crate) fn none_pending(&self, relations: impl IntoIterator<Item = u64>) -> bool {
         let pending = self.ticks.pending.borrow();
