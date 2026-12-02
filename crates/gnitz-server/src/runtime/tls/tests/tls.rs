@@ -19,7 +19,7 @@ use rustls::pki_types::{CertificateDer, ServerName};
 
 use super::config::{TLS_CERT_FILE, TLS_KEY_FILE};
 use super::*;
-use crate::runtime::reactor::test_support::{accepted_pair, make_reactor, poll_until};
+use crate::runtime::reactor::test_support::{make_reactor, poll_until};
 use crate::runtime::reactor::{Peer, Reactor, SendBody};
 use crate::runtime::test_support::{read_nonblocking, within};
 
@@ -278,9 +278,8 @@ fn a_handshake_message_past_the_buffer_is_refused() {
 /// end, which is the client's, and the PEM the client trusts.
 fn tls_over_socketpair() -> (Reactor, Peer, UnixStream, String) {
     let r = make_reactor();
-    let (accepted, receiver) = accepted_pair(r);
     let (served, pem, _dir) = load_minted(TlsArgs::on(LOOPBACK));
-    let peer = r.connect(accepted, Some(served.session()));
+    let (peer, receiver) = Peer::over_socketpair_under(r, Some(served.session()));
     (r, peer, receiver, pem)
 }
 

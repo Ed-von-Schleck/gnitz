@@ -193,41 +193,31 @@ impl From<FrameLenError> for RecvEnd {
 /// The inbound half of one client connection its tasks reach: the frames its
 /// recvs have completed, the single task awaiting them, and what admits the
 /// next.
+#[derive(Default)]
 struct FrameSink {
-    /// Complete messages awaiting pickup by `recv().await`, and the one task
+    /// Complete messages awaiting pickup by [`Peer::recv`], and the one task
     /// awaiting them. A queue, not a slot: with one slot a pipelined client
     /// deadlocks once the kernel socket buffer fills.
     frames: WakeQueue<RecvBuf>,
-    budget: Rc<Budget>,
-    /// What this connection holds of `budget` outside its task: the frames
-    /// queued in `frames` and the payload in progress, charged from its header.
-    /// Exact only while the recv side runs: a refund once it has ended — the
-    /// queue [`ClientConn::retire`] clears, or a payload in progress dropped
-    /// with its recv entry — leaves `held` as it was, and nothing reads
-    /// [`Self::over`] after that.
+    /// What this connection holds of the inbound budget outside its task: the
+    /// frames queued in `frames` and the payload in progress, charged from its
+    /// header. Read only while the connection is not gone: a retire refunds
+    /// what it discards without counting it off here.
     held: usize,
-    /// The largest payload admitted: [`HANDSHAKE_FRAME_MAX`] until the
-    /// handshake admits the client, then [`MAX_FRAME_PAYLOAD`].
-    max_frame: usize,
+    /// The handshake admitted the client. Until then [`HANDSHAKE_FRAME_MAX`]
+    /// is the largest payload; the deframer caps every one at
+    /// [`MAX_FRAME_PAYLOAD`].
+    admitted: bool,
 }
 
 impl FrameSink {
-    fn new(budget: Rc<Budget>) -> Self {
-        FrameSink {
-            frames: WakeQueue::default(),
-            budget,
-            held: 0,
-            max_frame: HANDSHAKE_FRAME_MAX,
-        }
-    }
-
     /// Deframe `src` through `deframer`, the connection's own, queueing every
-    /// frame it completes. Each payload in progress is charged to the budget
+    /// frame it completes. Each payload in progress is charged to `budget`
     /// from its header on.
-    fn feed(&mut self, deframer: &mut Deframer<Charge>, mut src: &[u8]) -> Result<(), RecvEnd> {
-        let (budget, max_frame, held) = (&self.budget, self.max_frame, &mut self.held);
+    fn feed(&mut self, budget: &Rc<Budget>, deframer: &mut Deframer<Charge>, mut src: &[u8]) -> Result<(), RecvEnd> {
+        let (admitted, held) = (self.admitted, &mut self.held);
         while let Some((buf, charge)) = deframer.feed(&mut src, |len| {
-            if len > max_frame {
+            if !admitted && len > HANDSHAKE_FRAME_MAX {
                 return Err(RecvEnd::Oversize);
             }
             // A 64-byte floor per frame, so a flood of tiny frames is bounded
@@ -247,12 +237,6 @@ impl FrameSink {
         self.frames.pop().inspect(|f| self.held -= f.charge.weight)
     }
 
-    /// Hand the next frame to the awaiter, `None` once the recv side has ended
-    /// and is drained, or park it.
-    fn poll(&mut self, cx: &Context<'_>) -> Poll<Option<RecvBuf>> {
-        self.frames.poll_ready(cx).map(|()| self.try_recv())
-    }
-
     /// Whether the connection holds more than `share` of the budget outside its
     /// task with a frame queued for it. A payload in progress past the share
     /// with nothing queued is still received: no take of the task's could bring
@@ -262,83 +246,49 @@ impl FrameSink {
     }
 }
 
-/// An accepted socket and its slot under the connection cap, which the
-/// connection built over it holds for its life.
-pub(crate) struct Accepted {
-    fd: OwnedFd,
-    /// Held, never read: dropped after `fd`, it frees the place under the cap.
-    _slot: Charge,
-}
-
-/// How far a [`ClientConn`] has ended.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum End {
-    Open,
-    /// No frame is delivered any more; the socket stays open for what
-    /// [`Peer::close`] sends.
-    Retired,
-    /// The socket is shut down: nothing is sent on it any more.
-    Shut,
-}
-
 /// One client connection: its socket and the frames deframed off it. The socket
 /// closes with the last holder, and every SQE naming it is queued through one.
 struct ClientConn {
-    /// The socket and its place under the connection cap.
-    sock: Accepted,
+    fd: OwnedFd,
+    /// Held, never read: dropped after `fd`, it frees the place under the
+    /// connection cap.
+    _slot: Charge,
     q: RefCell<FrameSink>,
-    end: Cell<End>,
+    /// Set by [`Self::retire`]: no frame is delivered any more.
+    gone: Cell<bool>,
     /// `None` on a plain socket.
     session: Option<Rc<dyn Session>>,
 }
 
 impl ClientConn {
     fn fd(&self) -> i32 {
-        self.sock.fd.as_raw_fd()
+        self.fd.as_raw_fd()
     }
 
     fn is_gone(&self) -> bool {
-        self.end.get() != End::Open
+        self.gone.get()
     }
 
     /// Finish the connection and discard the frames it queued. The socket stays
     /// open for what [`Peer::close`] sends before shutting it down.
     fn retire(&self) {
-        if self.is_gone() {
+        if self.gone.replace(true) {
             return;
         }
-        self.end.set(End::Retired);
         let mut q = self.q.borrow_mut();
         q.frames.clear();
         q.frames.close();
     }
 
     /// [`Self::retire`], and shut the socket down now: the client is owed
-    /// nothing more. `shutdown(SHUT_RDWR)` errors out a pending recv or send on
-    /// the socket, which `close` would not; a peer already gone is not an error.
+    /// nothing more, and a send on it fails at once. `shutdown(SHUT_RDWR)`
+    /// errors out a pending recv or send on the socket, which `close` would
+    /// not; a peer already gone is not an error.
     fn fail(&self) {
         self.retire();
-        self.end.set(End::Shut);
         // SAFETY: the connection's own fd, open while `self` lives; shutdown
         // reads or writes no memory.
         unsafe { libc::shutdown(self.fd(), libc::SHUT_RDWR) };
-    }
-
-    /// Next frame, or `None` once the recv side has ended and is drained. What
-    /// a session owes the socket meanwhile is [`Peer::recv`]'s to send.
-    async fn recv(&self) -> Option<RecvBuf> {
-        std::future::poll_fn(|cx| self.q.borrow_mut().poll(cx)).await
-    }
-
-    /// Resolves once [`Self::recv`] would: a frame is queued, or the recv side
-    /// has ended. Takes no frame.
-    async fn readable(&self) {
-        std::future::poll_fn(|cx| self.q.borrow_mut().frames.poll_ready(cx)).await
-    }
-
-    /// Whether [`Self::readable`] would resolve at once.
-    fn is_readable(&self) -> bool {
-        self.q.borrow().frames.is_ready()
     }
 }
 
@@ -371,15 +321,15 @@ const CARRY_BYTES: usize = 32 * 1024;
 /// Size of the carry of a connection under a session, which every recv lands in.
 const CIPHER_WINDOW_BYTES: usize = 64 * 1024;
 
-/// The reactor's connection state: every armed recv, the budgets connections
-/// are charged to, and their limits.
+/// The reactor's connection state: every connection it receives on, the
+/// budgets connections are charged to, and their limits.
 pub(super) struct Conns {
     /// Every connection the reactor receives on, by the key its recv's
-    /// user_data carries: those with a recv armed, and those in `paused`.
-    recvs: RefCell<Slab<Armed>>,
-    /// The keys of the connections over their `Limits::conn_inbound_share`,
-    /// whose recv is re-armed once their task takes them back under it.
-    paused: RefCell<Vec<usize>>,
+    /// user_data carries: those with a recv in flight, and those in `unarmed`.
+    recvs: RefCell<Slab<RecvSide>>,
+    /// The keys of the connections with no recv in flight: new, or over their
+    /// `Limits::conn_inbound_share` until their task takes frames back under it.
+    unarmed: RefCell<Vec<usize>>,
     /// The OOM guard shared by every connection, charged per inbound frame.
     inbound: Rc<Budget>,
     /// Open client connections under `Limits::max_conns`; each [`ClientConn`]
@@ -395,7 +345,7 @@ impl Conns {
     pub(super) fn new(limits: Limits) -> Self {
         Conns {
             recvs: RefCell::new(Slab::new()),
-            paused: RefCell::new(Vec::new()),
+            unarmed: RefCell::new(Vec::new()),
             inbound: Budget::new(limits.inbound_cap),
             slots: Budget::new(limits.max_conns),
             spans: Budget::new(limits.write_span_cap),
@@ -404,21 +354,41 @@ impl Conns {
     }
 }
 
-/// A connection the reactor receives on — its whole per-connection state. The
-/// entry exists while the recv SQE is outstanding, or while the connection is
-/// paused with none.
-struct Armed {
+/// The receiving side of a connection the reactor receives on: the memory its
+/// recv lands in, which only this entry names, and the deframer over it.
+struct RecvSide {
     conn: Rc<ClientConn>,
-    /// Memory only this entry names, which the recv in flight writes into.
     carry: Box<[MaybeUninit<u8>]>,
     deframer: Deframer<Charge>,
 }
 
-/// A send in flight: the connection whose fd its SQE names, and the bytes the
-/// kernel reads. Each kernel send's op holds it until that send's CQE.
-struct Outbound {
-    _conn: Rc<ClientConn>,
-    body: SendBody,
+impl RecvSide {
+    /// The recv [`Reactor::arm_recvs`] queued landed `n` bytes: queue the
+    /// frames they complete on the connection, charged to `budget`.
+    ///
+    /// # Safety
+    /// `n` counts the bytes that recv wrote, at the head of its window.
+    unsafe fn ingest(&mut self, n: usize, budget: &Rc<Budget>) -> Result<(), RecvEnd> {
+        let RecvSide { conn, carry, deframer } = self;
+        let sink = &mut *conn.q.borrow_mut();
+        match &conn.session {
+            None => {
+                // SAFETY: the caller's contract.
+                let src = unsafe { deframer.landed(carry, n) };
+                sink.feed(budget, deframer, src)
+            }
+            Some(session) => {
+                // SAFETY: the caller's contract; the window was the carry.
+                let cipher = unsafe { carry[..n].assume_init_ref() };
+                let ingested = session.ingest(cipher, &mut |plain| sink.feed(budget, deframer, plain));
+                if session.owes() {
+                    // For [`Peer::recv`], parked on the frames.
+                    sink.frames.wake();
+                }
+                ingested
+            }
+        }
+    }
 }
 
 /// An owned client-bound payload whose bytes stay in place when it moves.
@@ -430,7 +400,7 @@ pub(crate) enum SendBody {
 }
 
 impl SendBody {
-    pub(crate) fn bytes(&self) -> &[u8] {
+    fn bytes(&self) -> &[u8] {
         match self {
             SendBody::Owned(b) => b,
             SendBody::Slot(s) => s.frame_bytes(),
@@ -438,33 +408,20 @@ impl SendBody {
         }
     }
 
-    /// Ready once the W2M ring of a slot body was given back
-    /// ([`W2mSlot::poll_give_back`]); never for any other body.
-    fn poll_give_back(&self, cx: &mut Context<'_>) -> Poll<()> {
-        match self {
-            SendBody::Slot(s) => s.poll_give_back(cx),
-            _ => Poll::Pending,
-        }
-    }
-
-    /// Copy a slot body out of its ring; a no-op on any other body.
-    fn detach(&mut self) {
-        if let SendBody::Slot(s) = self {
-            s.detach();
-        }
-    }
-
     /// `fut`'s output, awaited while holding this body: should the body's W2M
-    /// ring be given back meanwhile, its bytes are copied out of the ring, so
-    /// no slot waits on what `fut` waits on. `fut` must not read the body.
-    pub(crate) async fn holding<F: Future>(&mut self, fut: F) -> F::Output {
+    /// ring be given back meanwhile ([`W2mSlot::poll_give_back`]), its bytes
+    /// are copied out of the ring, so no slot waits on what `fut` waits on.
+    /// `fut` must not read the body.
+    async fn holding<F: Future>(&mut self, fut: F) -> F::Output {
         let mut fut = std::pin::pin!(fut);
         std::future::poll_fn(|cx| {
             if let Poll::Ready(out) = fut.as_mut().poll(cx) {
                 return Poll::Ready(out);
             }
-            if self.poll_give_back(cx).is_ready() {
-                self.detach();
+            if let SendBody::Slot(s) = self
+                && s.poll_give_back(cx).is_ready()
+            {
+                s.detach();
             }
             Poll::Pending
         })
@@ -476,66 +433,18 @@ impl SendBody {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct PeerGone;
 
-impl Armed {
-    /// Arm (or re-arm) the recv: into the deframer's window over the carry on
-    /// a plain socket, so a large payload lands in place, else into the carry.
-    /// The entry's `key` rides the udata id, so the completion routes back to
-    /// it. Not flushed (see the module header).
-    fn arm(&mut self, key: usize, reactor: Reactor) {
-        let fd = self.conn.fd();
-        let w = match self.conn.session {
-            None => self.deframer.window(&mut self.carry),
-            Some(_) => &mut self.carry[..],
-        };
-        let sqe = opcode::Recv::new(types::Fd(fd), w.as_mut_ptr().cast(), w.len() as u32).build();
-        // SAFETY: the window is the entry's carry or its deframer's payload in
-        // progress, which nothing touches until [`Self::ingest`]. Only this
-        // recv's CQE removes or refills entry `key`, which holds them and the
-        // connection (so `fd`); nothing cancels a recv by its user_data, so the
-        // key needs no generation.
-        unsafe { reactor.push(sqe, udata(KIND_RECV, key as u64)) };
-    }
-
-    /// The recv [`Self::arm`] queued landed `n` bytes: queue the frames they
-    /// complete on the connection.
-    ///
-    /// # Safety
-    /// `n` counts the bytes that recv wrote, at the head of its window.
-    unsafe fn ingest(&mut self, n: usize) -> Result<(), RecvEnd> {
-        let Armed { conn, carry, deframer } = self;
-        let sink = &mut *conn.q.borrow_mut();
-        match &conn.session {
-            None => {
-                // SAFETY: the caller's contract.
-                let src = unsafe { deframer.landed(carry, n) };
-                sink.feed(deframer, src)
-            }
-            Some(session) => {
-                // SAFETY: the caller's contract; the window was the carry.
-                let cipher = unsafe { carry[..n].assume_init_ref() };
-                let ingested = session.ingest(cipher, &mut |plain| sink.feed(deframer, plain));
-                if session.owes() {
-                    // For [`Peer::recv`], parked on the frames.
-                    sink.frames.wake();
-                }
-                ingested
-            }
-        }
-    }
-}
-
 /// A failed accept is retried after this long, so closing connections get a
 /// window to free fds.
 const ACCEPT_REARM_BACKOFF: Duration = Duration::from_millis(50);
 
 impl Reactor {
-    /// The next connection accepted on `listener`. A failed accept is retried after
+    /// The next socket accepted on `listener`. A failed accept is retried after
     /// [`ACCEPT_REARM_BACKOFF`], so an error that persists — fd exhaustion
     /// above all, which closing connections relieve — is not retried in a hot loop.
     ///
     /// Not cancel-safe: a future dropped mid-accept leaves an op whose later
     /// result is a raw fd nothing owns.
-    pub(crate) async fn accept(self, listener: BorrowedFd<'static>) -> Accepted {
+    pub(crate) async fn accept(self, listener: BorrowedFd<'static>) -> OwnedFd {
         loop {
             let sqe = opcode::Accept::new(
                 types::Fd(listener.as_raw_fd()),
@@ -546,20 +455,19 @@ impl Reactor {
             // SAFETY: the SQE names no memory, and `listener` is open for the
             // process's life.
             let (res, ()) = unsafe { self.push_op(sqe, ()) }.await;
-            if res < 0 {
-                self.sleep(ACCEPT_REARM_BACKOFF).await;
-                continue;
+            if res >= 0 {
+                // SAFETY: a fresh fd from the kernel, owned by nothing else.
+                return unsafe { OwnedFd::from_raw_fd(res) };
             }
-            // SAFETY: a fresh fd from the kernel, owned by nothing else.
-            if let Some(accepted) = self.admit(unsafe { OwnedFd::from_raw_fd(res) }) {
-                return accepted;
-            }
+            self.sleep(ACCEPT_REARM_BACKOFF).await;
         }
     }
 
-    /// `fd`, holding one slot under the connection cap; `None`, closing `fd`, at
-    /// the cap.
-    pub(super) fn admit(self, fd: OwnedFd) -> Option<Accepted> {
+    /// A connection over `fd`, charging frames to the inbound budget, under
+    /// the session `session` builds if it builds one; the reactor receives on
+    /// it until the recv side ends. `None`, closing `fd` with no session built,
+    /// at the connection cap.
+    pub(crate) fn connect(self, fd: OwnedFd, session: impl FnOnce() -> Option<Rc<dyn Session>>) -> Option<Peer> {
         let Some(slot) = self.conns.slots.charge(1) else {
             gnitz_warn!(
                 "connection cap {} reached; closing fd={}",
@@ -568,69 +476,55 @@ impl Reactor {
             );
             return None;
         };
-        Some(Accepted { fd, _slot: slot })
-    }
-
-    /// A connection over `accepted`, charging frames to the inbound budget, its
-    /// first recv armed, under `session` if it has one; the reactor holds it
-    /// until the recv side ends.
-    pub(crate) fn connect(self, accepted: Accepted, session: Option<Rc<dyn Session>>) -> Peer {
+        let session = session();
         let carry = Box::new_uninit_slice(match session {
             None => CARRY_BYTES,
             Some(_) => CIPHER_WINDOW_BYTES,
         });
         let conn = Rc::new(ClientConn {
-            sock: accepted,
-            q: RefCell::new(FrameSink::new(Rc::clone(&self.conns.inbound))),
-            end: Cell::new(End::Open),
+            fd,
+            _slot: slot,
+            q: RefCell::default(),
+            gone: Cell::new(false),
             session,
         });
-        let mut recvs = self.conns.recvs.borrow_mut();
-        let entry = recvs.vacant_entry();
-        let key = entry.key();
-        entry
-            .insert(Armed {
-                conn: Rc::clone(&conn),
-                carry,
-                deframer: Deframer::default(),
-            })
-            .arm(key, self);
-        Peer {
+        let key = self.conns.recvs.borrow_mut().insert(RecvSide {
+            conn: Rc::clone(&conn),
+            carry,
+            deframer: Deframer::default(),
+        });
+        self.conns.unarmed.borrow_mut().push(key);
+        Some(Peer {
             reactor: self,
             conn,
-            egress: None,
+            egress: Vec::new(),
             fence: None,
-        }
+        })
     }
 
     pub(super) fn handle_recv_cqe(self, key: usize, res: i32) {
         let mut recvs = self.conns.recvs.borrow_mut();
-        let armed = recvs.get_mut(key).expect("a recv's entry lives until its CQE");
+        let side = recvs.get_mut(key).expect("a recv's entry lives until its CQE");
         let end = match res {
-            // Retired while this recv was in flight: its bytes are discarded.
-            _ if armed.conn.is_gone() => None,
+            // Retired while this recv was in flight: its bytes are discarded,
+            // and `arm_recvs` lets go of the entry.
+            _ if side.conn.is_gone() => None,
             ..0 => Some(RecvEnd::Socket),
             0 => Some(RecvEnd::PeerClosed),
-            // SAFETY: this CQE completes the recv `arm` queued, and `n` counts
-            // the bytes it wrote.
-            n => match unsafe { armed.ingest(n as usize) } {
-                Err(end) => Some(end),
-                // Not re-armed: the socket's bytes stay in the kernel, whose
-                // flow control holds the client off.
-                Ok(()) if armed.conn.q.borrow().over(self.conns.limits.conn_inbound_share) => {
-                    return self.conns.paused.borrow_mut().push(key);
-                }
-                Ok(()) => return armed.arm(key, self),
-            },
+            // SAFETY: this CQE completes the recv `arm_recvs` queued, and `n`
+            // counts the bytes it wrote.
+            n => unsafe { side.ingest(n as usize, &self.conns.inbound) }.err(),
         };
-        let armed = recvs.remove(key);
-        let Some(end) = end else { return };
-        let fd = armed.conn.fd();
+        let Some(end) = end else {
+            return self.conns.unarmed.borrow_mut().push(key);
+        };
+        let side = recvs.remove(key);
+        let fd = side.conn.fd();
         if let RecvEnd::PeerClosed = end {
             gnitz_debug!("reactor: fd={fd} recv side ended: {end}");
             // The client closed its sending side. Frames already queued are
             // still delivered, and replies still go out.
-            return armed.conn.q.borrow_mut().frames.close();
+            return side.conn.q.borrow_mut().frames.close();
         }
         gnitz_warn!(
             "reactor: fd={fd} recv side ended: {end} (res={res}, inbound held={} of {} B)",
@@ -640,111 +534,48 @@ impl Reactor {
         // A session owing the client its alert leaves the socket to the
         // connection's task, which sends it ahead of the shutdown. Otherwise the
         // client is owed nothing, and possibly not reading.
-        if armed.conn.session.as_ref().is_some_and(|s| s.owes()) {
-            armed.conn.retire();
+        if side.conn.session.as_ref().is_some_and(|s| s.owes()) {
+            side.conn.retire();
         } else {
-            armed.conn.fail();
+            side.conn.fail();
         }
-    } // `armed` drops: the reactor's hold on the connection ends
+    } // `side` drops: the reactor's hold on the connection ends
 
-    /// Re-arm the recv of every paused connection its task has taken back under
-    /// its share, and let go of every paused one that is gone, whose bytes no
-    /// recv will read. Run ahead of every submit, so a pass that took frames
-    /// re-arms before the loop sleeps.
-    pub(super) fn resume_recvs(self) {
-        if self.conns.paused.borrow().is_empty() {
+    /// Arm the recv of every connection with none in flight, and let go of
+    /// every one that is gone. A connection [`over`](FrameSink::over) its
+    /// share stays unarmed, the socket's bytes left in the kernel, whose flow
+    /// control holds the client off. Run ahead of every submit, so a pass that
+    /// took frames arms before the loop sleeps.
+    pub(super) fn arm_recvs(self) {
+        if self.conns.unarmed.borrow().is_empty() {
             return;
         }
-        let mut paused = self.conns.paused.borrow_mut();
         let share = self.conns.limits.conn_inbound_share;
         let mut recvs = self.conns.recvs.borrow_mut();
-        paused.retain(|&key| {
-            let armed = &mut recvs[key];
-            if armed.conn.is_gone() {
+        self.conns.unarmed.borrow_mut().retain(|&key| {
+            let RecvSide { conn, carry, deframer } = &mut recvs[key];
+            if conn.is_gone() {
                 recvs.remove(key); // the reactor's hold on the connection ends
                 return false;
             }
-            if armed.conn.q.borrow().over(share) {
+            if conn.q.borrow().over(share) {
                 return true;
             }
-            armed.arm(key, self);
+            // On a plain socket the recv lands in the deframer's window over
+            // the carry, so a large payload lands in place.
+            let w = match conn.session {
+                None => deframer.window(carry),
+                Some(_) => &mut carry[..],
+            };
+            let sqe = opcode::Recv::new(types::Fd(conn.fd()), w.as_mut_ptr().cast(), w.len() as u32).build();
+            // SAFETY: the window is the entry's carry or its deframer's payload
+            // in progress, which nothing touches until the CQE. Only that CQE
+            // removes entry `key` or puts it back in `unarmed`, and the entry
+            // holds them and the connection (so the fd); nothing cancels a recv
+            // by its user_data, so the key needs no generation.
+            unsafe { self.push(sqe, udata(KIND_RECV, key as u64)) };
             false
         });
-    }
-
-    /// Send `body`'s whole byte range on `conn`. Loops on short sends; each kernel
-    /// send has its own `Limits::client_send_timeout` deadline, past which the
-    /// client is evicted. A failed or evicted send finishes the connection
-    /// ([`ClientConn::fail`]). An empty body sends nothing, and nothing is sent
-    /// on a socket already shut down.
-    ///
-    /// A W2M slot is sent from its ring until the ring is given back while a
-    /// send waits on the client: that send is cancelled, the slot copied out,
-    /// and the rest sent from the copy.
-    async fn send_owned(self, conn: &Rc<ClientConn>, body: SendBody) -> Result<(), PeerGone> {
-        if conn.end.get() == End::Shut {
-            return Err(PeerGone);
-        }
-        if body.bytes().is_empty() {
-            return Ok(());
-        }
-        let mut out = Outbound { _conn: Rc::clone(conn), body };
-        let mut sent = 0usize;
-        while sent < out.body.bytes().len() {
-            let rest = &out.body.bytes()[sent..];
-            // A send longer than an SQE carries goes out over several.
-            let len = u32::try_from(rest.len()).unwrap_or(u32::MAX);
-            let sqe = opcode::Send::new(types::Fd(conn.fd()), rest.as_ptr(), len).build();
-            // SAFETY: the op holds `out` until the CQE, and its bytes stay in
-            // place as it moves.
-            let mut op = unsafe { self.push_op(sqe, out) };
-            let mut given_back = false;
-            let waited = select2(
-                std::future::poll_fn(|cx| {
-                    let polled = Pin::new(&mut op).poll(cx);
-                    if polled.is_pending() && !given_back && op.carry().body.poll_give_back(cx).is_ready() {
-                        op.cancel();
-                        given_back = true;
-                    }
-                    polled
-                }),
-                self.sleep(self.conns.limits.client_send_timeout),
-            )
-            .await;
-            let rc = match waited {
-                Either::A((rc, carry)) => {
-                    out = carry;
-                    if given_back {
-                        // The CQE has come, so no SQE reads the body.
-                        out.body.detach();
-                        // Cut short for the copy: no progress, and no failure.
-                        if rc == -libc::ECANCELED || rc == -libc::EINTR {
-                            continue;
-                        }
-                    }
-                    rc
-                }
-                // Evicted; a completion that raced the timer still counts as failed.
-                // The abandoned send completes only once the socket errors; its
-                // op's slot holds the connection and body until then.
-                Either::B(()) => {
-                    gnitz_warn!(
-                        "client fd={} made no send progress for {:?}; evicting",
-                        conn.fd(),
-                        self.conns.limits.client_send_timeout
-                    );
-                    conn.fail();
-                    return Err(PeerGone);
-                }
-            };
-            // A zero is the kernel accepting nothing, which is not progress either.
-            if rc <= 0 {
-                conn.fail();
-                return Err(PeerGone);
-            }
-            sent += rc as usize;
-        }
-        Ok(())
     }
 }
 
@@ -761,8 +592,8 @@ pub(crate) struct Peer {
     reactor: Reactor,
     conn: Rc<ClientConn>,
     /// Replies written but not yet sent, concatenated so a run of pipelined
-    /// requests leaves as one send. `None` when nothing is pending.
-    egress: Option<Vec<u8>>,
+    /// requests leaves as one send.
+    egress: Vec<u8>,
     /// A level, and the value it must reach before this peer sends a byte;
     /// see [`Self::fence`]. Left up once reached, which holds nothing back.
     fence: Option<(&'static Level, u64)>,
@@ -778,7 +609,7 @@ impl Peer {
     /// Admit frames up to [`MAX_FRAME_PAYLOAD`]: the handshake admitted the
     /// client, which until then sends no frame past [`HANDSHAKE_FRAME_MAX`].
     pub(crate) fn admit_full_frames(&self) {
-        self.conn.q.borrow_mut().max_frame = MAX_FRAME_PAYLOAD;
+        self.conn.q.borrow_mut().admitted = true;
     }
 
     /// The client's TCP address; `None` on the AF_UNIX socket.
@@ -793,8 +624,8 @@ impl Peer {
     /// cancel-safe under a session: see [`Self::recv`].
     pub(crate) async fn next_request(&mut self) -> Option<RecvBuf> {
         self.flush_if_full().await.ok()?;
-        // Not `is_readable`: a client that closed its sending side is readable,
-        // and is still owed what is corked.
+        // Not `request_queued`: a client that closed its sending side has its
+        // end queued, and is still owed what is corked.
         if let Some(buf) = self.conn.q.borrow_mut().try_recv() {
             return Some(buf);
         }
@@ -805,16 +636,17 @@ impl Peer {
     /// Whether [`Self::next_request`] would answer without parking: a request,
     /// or the end of them, is queued.
     pub(crate) fn request_queued(&self) -> bool {
-        self.conn.is_readable()
+        self.conn.q.borrow().frames.is_ready()
     }
 
     /// What `waited` resolves to, or `None` once [`Self::next_request`] would
     /// not park. What is corked ships first, so `waited` is raced with no send.
     pub(crate) async fn until_request<T>(&mut self, waited: impl Future<Output = T>) -> Result<Option<T>, PeerGone> {
-        if !self.conn.is_readable() {
+        if !self.request_queued() {
             self.flush_egress().await?;
         }
-        Ok(match select2(waited, self.conn.readable()).await {
+        let queued = std::future::poll_fn(|cx| self.conn.q.borrow_mut().frames.poll_ready(cx));
+        Ok(match select2(waited, queued).await {
             Either::A(done) => Some(done),
             Either::B(()) => None,
         })
@@ -823,15 +655,10 @@ impl Peer {
     /// The cork: replies appended here leave with whatever is corked beside
     /// them.
     pub(crate) fn corked(&mut self) -> &mut Vec<u8> {
-        self.egress
-            .get_or_insert_with(|| Vec::with_capacity(COALESCE_MAX_BYTES))
-    }
-
-    /// Append `payload` framed: its length prefix, then its bytes.
-    pub(crate) fn cork_frame(&mut self, payload: &[u8]) {
-        let out = self.corked();
-        out.extend_from_slice(&gnitz_wire::frame_len_prefix(payload.len()));
-        out.extend_from_slice(payload);
+        if self.egress.capacity() == 0 {
+            self.egress.reserve(COALESCE_MAX_BYTES);
+        }
+        &mut self.egress
     }
 
     /// Append `frame`'s bytes.
@@ -839,17 +666,11 @@ impl Peer {
         self.corked().extend_from_slice(frame);
     }
 
-    /// Bytes currently corked.
-    fn corked_len(&self) -> usize {
-        self.egress.as_ref().map_or(0, |b| b.len())
-    }
-
     /// Ship what is corked once it reaches [`COALESCE_MAX_BYTES`], bounding the
     /// accumulator across a long pipelined run.
     pub(crate) async fn flush_if_full(&mut self) -> Result<(), PeerGone> {
-        self.live()?;
-        if self.corked_len() < COALESCE_MAX_BYTES {
-            return Ok(());
+        if self.egress.len() < COALESCE_MAX_BYTES {
+            return self.live();
         }
         self.flush_egress().await
     }
@@ -857,9 +678,10 @@ impl Peer {
     /// Write everything corked, as one send. No-op when nothing is pending.
     pub(crate) async fn flush_egress(&mut self) -> Result<(), PeerGone> {
         self.live()?;
-        let Some(buf) = self.egress.take() else {
+        if self.egress.is_empty() {
             return Ok(());
-        };
+        }
+        let buf = std::mem::take(&mut self.egress);
         self.send_raw(SendBody::Owned(buf)).await
     }
 
@@ -869,12 +691,11 @@ impl Peer {
     pub(crate) async fn send(&mut self, mut body: SendBody) -> Result<(), PeerGone> {
         self.live()?;
         let len = body.bytes().len();
-        let corked = self.corked_len();
-        if corked == 0 || corked + len > COALESCE_MAX_BYTES {
+        if self.egress.len() + len > COALESCE_MAX_BYTES {
             body.holding(self.flush_egress()).await?;
-            if len > COALESCE_MAX_BYTES / 2 {
-                return self.send_raw(body).await;
-            }
+        }
+        if self.egress.is_empty() && len > COALESCE_MAX_BYTES / 2 {
+            return self.send_raw(body).await;
         }
         self.cork(body.bytes());
         Ok(())
@@ -885,16 +706,11 @@ impl Peer {
     /// already up is raised to `at` if `at` is higher; it must be on the same
     /// level.
     pub(crate) fn fence(&mut self, level: &'static Level, at: u64) {
-        if level.get() >= at {
-            return;
-        }
-        match &mut self.fence {
-            Some((up, v)) => {
-                debug_assert!(std::ptr::eq(*up, level), "one level fences a peer");
-                *v = (*v).max(at);
-            }
-            None => self.fence = Some((level, at)),
-        }
+        let up = self.fence.map_or(0, |(up, v)| {
+            debug_assert!(std::ptr::eq(up, level), "one level fences a peer");
+            v
+        });
+        self.fence = Some((level, at.max(up)));
     }
 
     fn live(&self) -> Result<(), PeerGone> {
@@ -910,25 +726,90 @@ impl Peer {
     /// [`abort`](Self::abort).
     pub(super) async fn recv(&self) -> Option<RecvBuf> {
         let conn = &self.conn;
-        let Some(session) = &conn.session else {
-            return conn.recv().await;
-        };
         loop {
-            let frame = std::future::poll_fn(|cx| {
-                if session.owes() {
-                    return Poll::Ready(None);
-                }
-                conn.q.borrow_mut().poll(cx).map(Some)
+            let owed = std::future::poll_fn(|cx| match &conn.session {
+                Some(session) if session.owes() => Poll::Ready(Some(session.seal(&[]))),
+                _ => conn.q.borrow_mut().frames.poll_ready(cx).map(|()| None),
             })
             .await;
-            match frame {
-                Some(frame) => return frame,
-                None => {
-                    let flight = SendBody::Owned(session.seal(&[]));
-                    self.reactor.send_owned(conn, flight).await.ok()?
-                }
-            }
+            let Some(flight) = owed else {
+                return conn.q.borrow_mut().try_recv();
+            };
+            self.send_owned(SendBody::Owned(flight)).await.ok()?;
         }
+    }
+
+    /// Send `body`'s whole byte range. Loops on short sends; each kernel
+    /// send has its own `Limits::client_send_timeout` deadline, past which the
+    /// client is evicted. A failed or evicted send finishes the connection
+    /// ([`ClientConn::fail`]).
+    ///
+    /// A W2M slot is sent from its ring until the ring is given back while a
+    /// send waits on the client: that send is cancelled, the slot copied out,
+    /// and the rest sent from the copy.
+    async fn send_owned(&self, body: SendBody) -> Result<(), PeerGone> {
+        let (reactor, conn) = (self.reactor, &self.conn);
+        let mut out = (body, Rc::clone(conn));
+        let mut sent = 0usize;
+        while sent < out.0.bytes().len() {
+            let rest = &out.0.bytes()[sent..];
+            // A send longer than an SQE carries goes out over several.
+            let len = u32::try_from(rest.len()).unwrap_or(u32::MAX);
+            let sqe = opcode::Send::new(types::Fd(conn.fd()), rest.as_ptr(), len).build();
+            // SAFETY: the op holds `out` until the CQE: the body, whose bytes
+            // stay in place as it moves, and the connection whose fd the SQE names.
+            let mut op = unsafe { reactor.push_op(sqe, out) };
+            let mut given_back = false;
+            let waited = select2(
+                std::future::poll_fn(|cx| {
+                    let polled = Pin::new(&mut op).poll(cx);
+                    if polled.is_pending()
+                        && !given_back
+                        && let SendBody::Slot(s) = &op.carry().0
+                        && s.poll_give_back(cx).is_ready()
+                    {
+                        op.cancel();
+                        given_back = true;
+                    }
+                    polled
+                }),
+                reactor.sleep(reactor.conns.limits.client_send_timeout),
+            )
+            .await;
+            let rc = match waited {
+                Either::A((rc, carry)) => {
+                    out = carry;
+                    if given_back && let SendBody::Slot(s) = &mut out.0 {
+                        // The CQE has come, so no SQE reads the body.
+                        s.detach();
+                        // Cut short for the copy: no progress, and no failure.
+                        if rc == -libc::ECANCELED || rc == -libc::EINTR {
+                            continue;
+                        }
+                    }
+                    rc
+                }
+                // Evicted; a completion that raced the timer still counts as failed.
+                // The abandoned send completes only once the socket errors; its
+                // op's slot holds the connection and body until then.
+                Either::B(()) => {
+                    gnitz_warn!(
+                        "client fd={} made no send progress for {:?}; evicting",
+                        conn.fd(),
+                        reactor.conns.limits.client_send_timeout
+                    );
+                    conn.fail();
+                    return Err(PeerGone);
+                }
+            };
+            // A zero is the kernel accepting nothing, which is not progress either.
+            if rc <= 0 {
+                conn.fail();
+                return Err(PeerGone);
+            }
+            sent += rc as usize;
+        }
+        Ok(())
     }
 
     /// Send `body`: as it is on a plain socket, sealed by the session
@@ -937,26 +818,24 @@ impl Peer {
     /// W2M slot whose ring was given back; the last is sent with `body`
     /// dropped. Waits out the [`fence`](Self::fence) first.
     async fn send_raw(&self, mut body: SendBody) -> Result<(), PeerGone> {
-        if let Some((level, at)) = &self.fence
-            && level.get() < *at
+        if let Some((level, at)) = self.fence
+            && level.get() < at
         {
-            body.holding(std::future::poll_fn(|cx| level.poll_reached(*at, cx)))
+            body.holding(std::future::poll_fn(|cx| level.poll_reached(at, cx)))
                 .await;
         }
         let conn = &self.conn;
         let Some(session) = &conn.session else {
-            return self.reactor.send_owned(conn, body).await;
+            return self.send_owned(body).await;
         };
         let len = body.bytes().len();
         let mut off = 0;
         loop {
-            if conn.is_gone() {
-                return Err(PeerGone);
-            }
+            self.live()?;
             let turn = (len - off).min(SEAL_TURN_BYTES);
             let records = session.seal(&body.bytes()[off..off + turn]);
             off += turn;
-            let sending = self.reactor.send_owned(conn, SendBody::Owned(records));
+            let sending = self.send_owned(SendBody::Owned(records));
             if off == len {
                 drop(body);
                 return sending.await;
@@ -971,7 +850,7 @@ impl Peer {
         let conn = &self.conn;
         conn.retire();
         if let Some(session) = &conn.session {
-            let _ = self.reactor.send_owned(conn, SendBody::Owned(session.close())).await;
+            let _ = self.send_owned(SendBody::Owned(session.close())).await;
         }
         conn.fail();
     }

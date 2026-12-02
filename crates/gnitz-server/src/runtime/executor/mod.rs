@@ -224,7 +224,9 @@ async fn accept_loop(shared: &'static Shared, listener: ClientListener) {
     loop {
         let accepted = reactor.accept(fd.as_fd()).await;
         let served = tls.map(TlsListener::current);
-        let mut peer = reactor.connect(accepted, served.as_ref().map(|s| s.session()));
+        let Some(mut peer) = reactor.connect(accepted, || served.as_ref().map(|s| s.session())) else {
+            continue;
+        };
         reactor.spawn(async move {
             serve_connection(&mut peer, shared, served).await;
             // The one exit: ship what is corked, a refusal included, then
@@ -291,7 +293,7 @@ async fn handshake(peer: &mut Peer, served: Option<Rc<Served>>) -> bool {
     let Ok(token) = gnitz_wire::read_client_hello(hello.as_slice()) else {
         // This build's HELLO, so a client of another version reports the
         // mismatch, and its release, which the client names.
-        peer.cork_frame(&gnitz_wire::refusal_hello());
+        peer.cork(&gnitz_wire::framed(&gnitz_wire::refusal_hello()));
         return false;
     };
     let admitted = match served.as_deref().and_then(|s| s.tokens.as_ref()) {
@@ -311,11 +313,12 @@ async fn handshake(peer: &mut Peer, served: Option<Rc<Served>>) -> bool {
             }
         },
     };
-    peer.cork_frame(&gnitz_wire::server_hello(if admitted {
+    let status = if admitted {
         gnitz_wire::AuthStatus::Accepted
     } else {
         gnitz_wire::AuthStatus::Refused
-    }));
+    };
+    peer.cork(&gnitz_wire::framed(&gnitz_wire::server_hello(status)));
     admitted
 }
 

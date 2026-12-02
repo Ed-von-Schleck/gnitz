@@ -19,12 +19,11 @@ fn capped_reactor(cap: usize) -> Reactor {
     make_reactor_with(Limits { inbound_cap: cap, ..Limits::TEST })
 }
 
-/// The connection of a [`Peer::over_socketpair`] past its handshake, and the
-/// other end.
-fn admitted(r: Reactor) -> (Rc<ClientConn>, UnixStream) {
+/// A [`Peer::over_socketpair`] past its handshake, and the other end.
+fn admitted(r: Reactor) -> (Peer, UnixStream) {
     let (peer, partner) = Peer::over_socketpair(r);
     peer.admit_full_frames();
-    (peer.conn, partner)
+    (peer, partner)
 }
 
 /// Write what of `wire[*written..]` the nonblocking `s` takes now.
@@ -35,14 +34,14 @@ fn write_some(mut s: &UnixStream, wire: &[u8], written: &mut usize) {
     }
 }
 
-/// Whether `conn`'s recv is held off past its share.
-fn is_paused(r: Reactor, conn: &Rc<ClientConn>) -> bool {
+/// Whether `peer` has no recv in flight: after a tick, held off past its share.
+fn is_unarmed(r: Reactor, peer: &Peer) -> bool {
     let recvs = r.conns.recvs.borrow();
     r.conns
-        .paused
+        .unarmed
         .borrow()
         .iter()
-        .any(|&key| Rc::ptr_eq(&recvs[key].conn, conn))
+        .any(|&key| Rc::ptr_eq(&recvs[key].conn, &peer.conn))
 }
 
 /// A session whose records are its plaintext, sealed behind what it owes, and
@@ -86,14 +85,11 @@ pub(super) type Deframed = (Vec<Vec<u8>>, Option<RecvEnd>);
 /// The frames `stream` deframes to under a `cap`-byte budget, fed `step` bytes a
 /// read, and why the feed ended, if it did.
 pub(super) fn deframe(stream: &[u8], step: usize, admitted: bool, cap: usize) -> Deframed {
-    let mut q = FrameSink::new(Budget::new(cap));
-    if admitted {
-        q.max_frame = MAX_FRAME_PAYLOAD;
-    }
+    let (mut q, budget) = (FrameSink { admitted, ..FrameSink::default() }, Budget::new(cap));
     let mut deframer = Deframer::default();
     let mut frames = Vec::new();
     for read in stream.chunks(step) {
-        let fed = q.feed(&mut deframer, read);
+        let fed = q.feed(&budget, &mut deframer, read);
         while let Some(f) = q.try_recv() {
             frames.push(f.as_slice().to_vec());
         }
@@ -152,12 +148,12 @@ fn a_refusal_discards_the_queue_and_shuts_the_socket_down() {
         (250, framed(&[0xAB; 100]).repeat(3)),
     ] {
         let r = capped_reactor(cap);
-        let (conn, partner) = admitted(r);
+        let (peer, partner) = admitted(r);
         (&partner).write_all(&wire).expect("write");
 
-        assert!(poll_until(r, || conn.is_gone()), "cap={cap}");
+        assert!(poll_until(r, || peer.conn.is_gone()), "cap={cap}");
         assert!(
-            matches!(try_poll_once(conn.recv()), Some(None)),
+            matches!(try_poll_once(peer.recv()), Some(None)),
             "cap={cap}: recv never parks after a refusal"
         );
         assert_eq!(r.conns.inbound.held(), 0, "cap={cap}");
@@ -176,7 +172,7 @@ fn a_refusal_discards_the_queue_and_shuts_the_socket_down() {
 fn inbound_cap_counts_in_flight_and_refuses_new_conn() {
     // Exactly one 10_000-byte in-flight buffer fits.
     let r = capped_reactor(10_000);
-    let (conn1, partner1) = admitted(r);
+    let (peer1, partner1) = admitted(r);
 
     // The header claims 10_000 bytes but only 100 arrive: the buffer is charged
     // at the header, yet no frame completes.
@@ -188,12 +184,12 @@ fn inbound_cap_counts_in_flight_and_refuses_new_conn() {
         poll_until(r, || r.conns.inbound.held() == 10_000),
         "in-flight buffer was not accounted"
     );
-    assert!(!conn1.is_readable(), "no frame completes from a partial payload");
+    assert!(!peer1.request_queued(), "no frame completes from a partial payload");
 
-    let (conn2, partner2) = admitted(r);
+    let (peer2, partner2) = admitted(r);
     (&partner2).write_all(&framed(&[0x22u8; 100])).expect("write");
     assert!(
-        poll_until(r, || conn2.is_gone()),
+        poll_until(r, || peer2.conn.is_gone()),
         "over-cap second connection was not closed"
     );
     assert_eq!(
@@ -210,14 +206,14 @@ fn inbound_cap_accounting_balances_on_consume() {
     // One recv deframes a whole round and charges every frame in it, so the peak
     // is a round rather than a frame — and the cap below admits one.
     let r = capped_reactor(15_000);
-    let (conn, partner) = admitted(r);
+    let (peer, partner) = admitted(r);
 
     let wire = framed(&[0x7Eu8; 1_000]).repeat(10); // each frame weighs 1_000
     for _round in 0..2 {
         (&partner).write_all(&wire).expect("write");
         r.block_on(async {
             for _ in 0..10 {
-                assert_eq!(conn.recv().await.expect("frame").as_slice().len(), 1_000);
+                assert_eq!(peer.recv().await.expect("frame").as_slice().len(), 1_000);
             }
         });
     }
@@ -251,7 +247,7 @@ fn a_connection_past_its_share_holds_off_and_refuses_no_other() {
     assert!(
         poll_until(r, || {
             write_some(&hog_partner, &wire, &mut written);
-            is_paused(r, &hog)
+            is_unarmed(r, &hog)
         }),
         "the hog's recv is never held off"
     );
@@ -265,10 +261,10 @@ fn a_connection_past_its_share_holds_off_and_refuses_no_other() {
     assert_eq!(got.as_slice(), payload);
     drop(got);
 
-    let drained = Rc::new(Cell::new(0));
-    let (n, conn) = (Rc::clone(&drained), Rc::clone(&hog));
+    let (drained, hog) = (Rc::new(Cell::new(0)), Rc::new(hog));
+    let (n, peer) = (Rc::clone(&drained), Rc::clone(&hog));
     r.spawn(async move {
-        while let Some(frame) = conn.recv().await {
+        while let Some(frame) = peer.recv().await {
             assert_eq!(frame.as_slice().len(), FRAME);
             n.update(|v| v + 1);
         }
@@ -280,9 +276,9 @@ fn a_connection_past_its_share_holds_off_and_refuses_no_other() {
         }),
         "the hog's frames are delivered once its task takes them"
     );
-    assert!(!hog.is_gone() && !other.is_gone());
+    assert!(!hog.conn.is_gone() && !other.conn.is_gone());
     assert_eq!(r.conns.inbound.held(), 0);
-    hog.retire(); // ends the draining task
+    hog.conn.retire(); // ends the draining task
     r.block_until_idle();
 }
 
@@ -294,7 +290,7 @@ fn a_frame_past_the_share_is_received_whole() {
         conn_inbound_share: 1_000,
         ..Limits::TEST
     });
-    let (conn, partner) = admitted(r);
+    let (peer, partner) = admitted(r);
     partner.set_nonblocking(true).expect("nonblocking");
     let payload = [0x55; 100_000];
     let wire = framed(&payload);
@@ -302,7 +298,7 @@ fn a_frame_past_the_share_is_received_whole() {
     assert!(
         poll_until(r, || {
             write_some(&partner, &wire, &mut written);
-            got = try_poll_once(conn.recv()).flatten();
+            got = try_poll_once(peer.recv()).flatten();
             got.is_some()
         }),
         "the frame never completes"
@@ -315,42 +311,44 @@ fn a_frame_past_the_share_is_received_whole() {
 #[test]
 fn a_held_off_connection_retired_is_let_go_of() {
     let r = make_reactor_with(Limits { conn_inbound_share: 0, ..Limits::TEST });
-    let (conn, partner) = admitted(r);
+    let (peer, partner) = admitted(r);
     (&partner).write_all(&framed(b"queued")).expect("write");
     assert!(
-        poll_until(r, || is_paused(r, &conn)),
+        poll_until(r, || is_unarmed(r, &peer)),
         "one queued frame is past a zero share"
     );
-    conn.retire();
+    peer.conn.retire();
     r.tick();
-    assert_eq!(Rc::strong_count(&conn), 1, "the reactor let go of the connection");
+    assert_eq!(Rc::strong_count(&peer.conn), 1, "the reactor let go of the connection");
     assert_eq!(r.conns.inbound.held(), 0);
 }
 
-/// `readable` resolves on a queued frame and on the end of the recv side, and
-/// takes nothing: the frame is still there for `recv`.
+/// `until_request` gives up its wait on a queued frame and on the end of the
+/// recv side, and takes nothing: the frame is still there for `recv`.
 #[test]
-fn readable_reports_a_frame_or_the_end_and_takes_neither() {
+fn until_request_ends_on_a_frame_or_the_end_and_takes_neither() {
     let r = make_reactor();
-    let (conn, partner) = admitted(r);
-    assert!(try_poll_once(conn.readable()).is_none(), "nothing sent yet");
-
+    let (mut peer, partner) = admitted(r);
+    let mut waiting = Box::pin(peer.until_request(std::future::pending::<()>()));
+    assert_eq!(try_poll_once(&mut waiting), None, "nothing sent yet");
     let payload = [7u8; 16];
     (&partner).write_all(&framed(&payload)).expect("write");
     assert!(
-        poll_until(r, || try_poll_once(conn.readable()).is_some()),
+        poll_until(r, || try_poll_once(&mut waiting) == Some(Ok(None))),
         "a frame is queued"
     );
-    let frame = try_poll_once(conn.recv())
+    drop(waiting);
+    let frame = try_poll_once(peer.recv())
         .flatten()
-        .expect("the frame readable reported");
+        .expect("the frame until_request saw");
     assert_eq!(frame.as_slice(), payload);
     drop(frame);
-    assert!(try_poll_once(conn.readable()).is_none(), "and nothing behind it");
 
+    let mut waiting = Box::pin(peer.until_request(std::future::pending::<()>()));
+    assert_eq!(try_poll_once(&mut waiting), None, "and nothing behind it");
     drop(partner);
     assert!(
-        poll_until(r, || try_poll_once(conn.readable()).is_some()),
+        poll_until(r, || try_poll_once(&mut waiting) == Some(Ok(None))),
         "the peer is gone"
     );
 }
@@ -370,16 +368,16 @@ fn shrink(conn: &ClientConn, partner: &UnixStream, bytes: i32) {
 #[test]
 fn a_closed_connection_delivers_its_queue_and_closes_with_its_last_holder() {
     let r = make_reactor();
-    let (conn, partner) = admitted(r);
+    let (peer, partner) = admitted(r);
     (&partner).write_all(&framed(b"last")).expect("write");
     partner.shutdown(std::net::Shutdown::Write).expect("half-close");
 
-    let (last, end) = r.block_on(async { (conn.recv().await, conn.recv().await) });
+    let (last, end) = r.block_on(async { (peer.recv().await, peer.recv().await) });
     assert_eq!(last.expect("the queued frame").as_slice(), b"last");
     assert!(end.is_none(), "then recv reports the end");
-    assert_eq!(Rc::strong_count(&conn), 1, "the reactor let go of the connection");
+    assert_eq!(Rc::strong_count(&peer.conn), 1, "the reactor let go of the connection");
     assert!(
-        !conn.is_gone(),
+        !peer.conn.is_gone(),
         "the end of the recv side does not finish the connection"
     );
 
@@ -388,7 +386,7 @@ fn a_closed_connection_delivers_its_queue_and_closes_with_its_last_holder() {
         None,
         "the socket stays open while the connection is held"
     );
-    drop(conn);
+    drop(peer);
     assert_eq!(
         read_nonblocking(&partner, 1),
         Some(vec![]),
@@ -404,15 +402,18 @@ fn the_connection_cap_refuses_past_it_until_a_connection_ends() {
     let r = make_reactor_with(Limits { max_conns: 1, ..Limits::TEST });
     let (first, _a) = admitted(r);
     let (b, b_partner) = UnixStream::pair().expect("socketpair");
-    assert!(r.admit(OwnedFd::from(b)).is_none(), "the cap refuses a second");
+    assert!(
+        r.connect(OwnedFd::from(b), || None).is_none(),
+        "the cap refuses a second"
+    );
     assert_eq!(
         read_nonblocking(&b_partner, 1),
         Some(vec![]),
         "and closes the refused fd"
     );
-    first.fail();
+    first.abort();
     assert!(
-        poll_until(r, || Rc::strong_count(&first) == 1),
+        poll_until(r, || Rc::strong_count(&first.conn) == 1),
         "the shutdown ends the recv"
     );
     drop(first);
@@ -420,19 +421,24 @@ fn the_connection_cap_refuses_past_it_until_a_connection_ends() {
 }
 
 /// `retire` leaves the socket open; `fail` shuts it down now, which ends an
-/// armed recv — even one not yet submitted — so a silent peer cannot pin the
-/// connection.
+/// armed recv, so a silent peer cannot pin the connection.
 #[test]
 fn retire_leaves_the_socket_open_and_fail_ends_the_recv() {
     let r = make_reactor();
-    let (conn, partner) = admitted(r);
+    let (peer, partner) = admitted(r);
+    r.tick(); // the recv is submitted
 
-    conn.retire();
+    peer.conn.retire();
     assert_eq!(read_nonblocking(&partner, 1), None, "the socket stays open");
-    conn.fail();
+    peer.conn.fail();
     assert_eq!(read_nonblocking(&partner, 1), Some(vec![]), "fail shuts it down");
+    assert_eq!(
+        r.block_on(peer.send_owned(SendBody::Owned(vec![1]))),
+        Err(PeerGone),
+        "a send on the shut socket fails at once"
+    );
     assert!(
-        poll_until(r, || Rc::strong_count(&conn) == 1),
+        poll_until(r, || Rc::strong_count(&peer.conn) == 1),
         "the shutdown ends the armed recv"
     );
 }
@@ -442,18 +448,18 @@ fn retire_leaves_the_socket_open_and_fail_ends_the_recv() {
 #[test]
 fn a_recv_landing_after_retire_is_discarded() {
     let r = make_reactor();
-    let (conn, mut partner) = admitted(r);
+    let (peer, mut partner) = admitted(r);
     r.tick(); // the recv is submitted
 
-    conn.retire();
+    peer.conn.retire();
     partner.write_all(&gnitz_wire::framed(b"late")).expect("write");
     assert!(
-        poll_until(r, || Rc::strong_count(&conn) == 1),
+        poll_until(r, || Rc::strong_count(&peer.conn) == 1),
         "the recv's completion releases the connection"
     );
     assert_eq!(r.conns.inbound.held(), 0, "the late bytes were never charged");
     assert_eq!(
-        try_poll_once(conn.recv()).map(|f| f.is_none()),
+        try_poll_once(peer.recv()).map(|f| f.is_none()),
         Some(true),
         "the late frame was not queued"
     );
@@ -467,8 +473,8 @@ fn a_recv_landing_after_retire_is_discarded() {
 fn a_session_seals_what_is_sent_and_closes_behind_its_goodbye() {
     let r = make_reactor();
     let session = Rc::new(Passthrough::default());
-    let (accepted, mut partner) = accepted_pair(r);
-    let peer = Rc::new(r.connect(accepted, Some(session.clone())));
+    let (peer, mut partner) = Peer::over_socketpair_under(r, Some(session.clone()));
+    let peer = Rc::new(peer);
 
     session.owed.borrow_mut().extend_from_slice(b"flight");
     let received = Rc::new(Cell::new(false));
@@ -516,15 +522,15 @@ fn a_session_seals_what_is_sent_and_closes_behind_its_goodbye() {
 #[test]
 fn send_owned_loops_until_full_payload_sent_over_socketpair() {
     let r = make_reactor();
-    let (conn, receiver) = admitted(r);
-    shrink(&conn, &receiver, 8 * 1024);
+    let (peer, receiver) = admitted(r);
+    shrink(&peer.conn, &receiver, 8 * 1024);
     let payload_len = 200 * 1024;
     let drain_t = spawn_drain(receiver, payload_len);
 
-    let sent = r.block_on(r.send_owned(&conn, SendBody::Owned(vec![0x5Au8; payload_len])));
+    let sent = r.block_on(peer.send_owned(SendBody::Owned(vec![0x5Au8; payload_len])));
     // Shuts the socket down before the join: after a truncated send the
     // drain's blocking `read` would otherwise never return.
-    conn.fail();
+    peer.abort();
     let received = drain_t.join().expect("drain thread");
     assert_eq!((sent, received), (Ok(()), payload_len as u64));
     assert_eq!(r.ops.len(), 0);
@@ -535,16 +541,16 @@ fn send_owned_loops_until_full_payload_sent_over_socketpair() {
 #[test]
 fn send_owned_skips_an_empty_body_and_fails_the_connection_on_a_refused_send() {
     let r = make_reactor();
-    let (conn, partner) = admitted(r);
-    let empty = r.send_owned(&conn, SendBody::Owned(Vec::new()));
+    let (peer, partner) = admitted(r);
+    let empty = peer.send_owned(SendBody::Owned(Vec::new()));
     assert_eq!(try_poll_once(empty), Some(Ok(())));
     assert_eq!(r.ops.len(), 0, "no op was pushed");
     assert_eq!(read_nonblocking(&partner, 1), None, "nothing was sent");
 
     drop(partner);
-    let sent = r.block_on(r.send_owned(&conn, SendBody::Owned(vec![1])));
+    let sent = r.block_on(peer.send_owned(SendBody::Owned(vec![1])));
     assert_eq!(sent, Err(PeerGone));
-    assert!(conn.is_gone());
+    assert!(peer.conn.is_gone());
 }
 
 /// A peer that never reads is evicted once a send makes no progress past the
@@ -559,32 +565,32 @@ fn send_owned_evicts_a_client_that_never_drains() {
         ..Limits::TEST
     };
     let r = make_reactor_with(limits);
-    let (conn, receiver) = admitted(r);
-    shrink(&conn, &receiver, 4 * 1024);
+    let (peer, receiver) = admitted(r);
+    shrink(&peer.conn, &receiver, 4 * 1024);
     // Far larger than both buffers, and nothing ever reads the other end: the
     // send stalls partway and only the deadline can end it.
     let (ring, slot) = ring_slot(200 * 1024);
     let held = ring.release_cursor(0);
 
     let start = Instant::now();
-    let res = r.block_on(r.send_owned(&conn, SendBody::Slot(slot)));
+    let res = r.block_on(peer.send_owned(SendBody::Slot(slot)));
     let elapsed = start.elapsed();
     assert_eq!(res, Err(PeerGone), "a client that never drains must be evicted");
-    assert!(conn.is_gone(), "eviction finishes the connection");
+    assert!(peer.conn.is_gone(), "eviction finishes the connection");
     assert!(
         elapsed >= TIMEOUT,
         "evicted after {elapsed:?}, before the {TIMEOUT:?} deadline"
     );
     // No pass has drained since the eviction's.
     assert_eq!(
-        (r.ops.len(), Rc::strong_count(&conn), ring.release_cursor(0)),
+        (r.ops.len(), Rc::strong_count(&peer.conn), ring.release_cursor(0)),
         (1, 3, held),
         "the abandoned send holds its connection and body, beside the recv"
     );
 
     // The eviction shut the socket down, so the abandoned send completes.
     assert!(
-        poll_until(r, || Rc::strong_count(&conn) == 1),
+        poll_until(r, || Rc::strong_count(&peer.conn) == 1),
         "the abandoned send must complete and let go of the connection"
     );
     assert!(ring.release_cursor(0) > held, "and of its body");
@@ -620,9 +626,11 @@ fn accept_retries_after_a_failure_and_names_its_peer() {
         poll_until(r, || accepted.borrow().is_some()),
         "the retry takes the connection"
     );
-    let conn = r.connect(accepted.take().expect("just seen"), None);
+    let peer = r
+        .connect(accepted.take().expect("just seen"), || None)
+        .expect("under the cap");
     for _ in 0..2 {
-        assert_eq!(conn.peer_addr(), client.local_addr().ok(), "the fd stays open");
+        assert_eq!(peer.peer_addr(), client.local_addr().ok(), "the fd stays open");
     }
     assert_eq!(
         Peer::over_socketpair(r).0.peer_addr(),
@@ -669,15 +677,15 @@ fn a_held_body_is_copied_out_when_its_ring_is_given_back() {
 #[test]
 fn a_stalled_send_gives_its_slot_back_with_its_ring() {
     let (r, mut writers) = reactor_with_rings(1);
-    let (conn, receiver) = admitted(r);
-    shrink(&conn, &receiver, 4 * 1024);
+    let (peer, receiver) = admitted(r);
+    shrink(&peer.conn, &receiver, 4 * 1024);
     let slot = writers[0].publish_slot(&r.w2m, 0, 24 * 1024);
     let wire = slot.frame_bytes().to_vec();
     let held = r.w2m.release_cursor(0);
 
     let done = Rc::new(Cell::new(None));
-    let (out, c) = (Rc::clone(&done), Rc::clone(&conn));
-    r.spawn(async move { out.set(Some(r.send_owned(&c, SendBody::Slot(slot)).await)) });
+    let out = Rc::clone(&done);
+    r.spawn(async move { out.set(Some(peer.send_owned(SendBody::Slot(slot)).await)) });
     for _ in 0..100 {
         r.tick();
     }
@@ -747,7 +755,7 @@ fn send_corks_what_fits_and_never_reorders() {
             Ships::Both => (&all[..], 0),
         };
         assert_eq!(
-            (&wire[..], peer.corked_len()),
+            (&wire[..], peer.egress.len()),
             (want_wire, want_corked),
             "pre={pre} pad={pad} shared={shared}"
         );
@@ -771,7 +779,7 @@ fn flush_if_full_ships_only_a_full_cork() {
         let (mut peer, receiver) = Peer::over_socketpair(r);
         peer.cork(&vec![0x3Cu8; corked]);
         r.block_on(peer.flush_if_full()).expect("an open peer");
-        let left = peer.corked_len();
+        let left = peer.egress.len();
         let wire = read_nonblocking(&receiver, 64 * 1024).map_or(0, |b| b.len());
         let full = corked == COALESCE_MAX_BYTES;
         assert_eq!(
@@ -801,7 +809,7 @@ fn a_failed_send_finishes_the_peer() {
             "a small slot is corked, not sent"
         );
         assert_eq!(peer.flush_egress().await, Err(PeerGone), "its flush fails");
-        assert_eq!(peer.corked_len(), 0);
+        assert_eq!(peer.egress.len(), 0);
         assert_eq!(peer.send(SendBody::Slot(big)).await, Err(PeerGone));
         assert_eq!(peer.flush_if_full().await, Err(PeerGone));
         assert_eq!(peer.flush_egress().await, Err(PeerGone));
@@ -828,7 +836,7 @@ fn next_request_keeps_the_cork_while_requests_are_queued() {
         peer.next_request().await.expect("the second request, already queued");
     });
 
-    assert_eq!(peer.corked_len(), 5, "the reply stays corked");
+    assert_eq!(peer.egress.len(), 5, "the reply stays corked");
     assert!(read_nonblocking(&partner, 64).is_none(), "nothing shipped");
 }
 
@@ -842,7 +850,7 @@ fn next_request_ships_to_a_half_closed_client() {
     partner.shutdown(std::net::Shutdown::Write).expect("shutdown");
 
     r.block_on(peer.next_request()).expect("the one request");
-    assert!(poll_until(r, || peer.conn.is_readable()), "the close lands");
+    assert!(poll_until(r, || peer.request_queued()), "the close lands");
     peer.cork(b"reply");
     assert!(r.block_on(peer.next_request()).is_none(), "no request follows it");
 

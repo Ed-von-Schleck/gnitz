@@ -4,7 +4,6 @@
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 
-use super::conn::Accepted;
 use super::op::Op;
 use super::*;
 use crate::runtime::park::WorkerSet;
@@ -89,19 +88,20 @@ pub(super) fn nop(r: Reactor) -> Op<()> {
     unsafe { r.push_op(opcode::Nop::new().build(), ()) }
 }
 
-/// One end of a fresh socketpair admitted under the connection cap, and the
-/// other end.
-pub(crate) fn accepted_pair(r: Reactor) -> (Accepted, UnixStream) {
-    let (local, partner) = UnixStream::pair().expect("socketpair");
-    (r.admit(OwnedFd::from(local)).expect("under the cap"), partner)
-}
-
 impl Peer {
-    /// A plain connection over one end of an [`accepted_pair`], its recv armed,
-    /// and the other end.
+    /// A connection under `session` over one end of a fresh socketpair, and
+    /// the other end.
+    pub(crate) fn over_socketpair_under(r: Reactor, session: Option<Rc<dyn Session>>) -> (Peer, UnixStream) {
+        let (local, partner) = UnixStream::pair().expect("socketpair");
+        (
+            r.connect(OwnedFd::from(local), || session).expect("under the cap"),
+            partner,
+        )
+    }
+
+    /// A plain connection over one end of a fresh socketpair, and the other end.
     pub(crate) fn over_socketpair(r: Reactor) -> (Peer, UnixStream) {
-        let (accepted, partner) = accepted_pair(r);
-        (r.connect(accepted, None), partner)
+        Self::over_socketpair_under(r, None)
     }
 }
 
