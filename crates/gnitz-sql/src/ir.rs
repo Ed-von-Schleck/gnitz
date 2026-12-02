@@ -813,8 +813,9 @@ impl<R> BExpr<R> {
         )
     }
 
-    /// A literal as an error message quotes it: a fractional one as the exact
-    /// decimal it spells while it has one, a DATE/TIMESTAMP as its typed string.
+    /// A literal as SQL spells it, and so as an error message quotes it: a
+    /// fractional one as the exact decimal it spells while it has one, a
+    /// DATE/TIMESTAMP as its typed string.
     pub(crate) fn literal_text(&self) -> String {
         let buf = &mut [0; VALUE_TEXT_MAX];
         match self {
@@ -825,7 +826,7 @@ impl<R> BExpr<R> {
             BExpr::LitWide(n) => n.to_string(),
             BExpr::LitTemporal { tc: TypeCode::Date, v } => format!("DATE '{}'", write_date(*v, buf)),
             BExpr::LitTemporal { v, .. } => format!("TIMESTAMP '{}'", write_timestamp(*v, buf)),
-            BExpr::LitStr(s) => format!("'{s}'"),
+            BExpr::LitStr(s) => format!("'{}'", s.replace('\'', "''")),
             BExpr::LitBool(true) => "TRUE".to_string(),
             BExpr::LitBool(false) => "FALSE".to_string(),
             _ => "NULL".to_string(),

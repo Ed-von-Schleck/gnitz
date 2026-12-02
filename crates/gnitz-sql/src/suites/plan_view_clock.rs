@@ -84,7 +84,7 @@ fn the_clock_takes_no_name() {
 fn now_under_equality_or_grouping() {
     let cat = cat();
     let chain = view(&cat, "SELECT id FROM ev WHERE ts = NOW()");
-    assert!(joins(&chain).contains(&JoinKind::Equi));
+    assert!(joins(&chain).iter().any(|k| matches!(k, JoinKind::Equi { .. })));
     view(&cat, "SELECT COUNT(*) AS n FROM ev WHERE ts > NOW() - 5");
 }
 

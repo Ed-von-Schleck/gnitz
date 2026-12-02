@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use super::*;
-use gnitz_wire::{ReindexSlot, TypeCode};
+use gnitz_wire::{JoinSide, ReindexSlot, TypeCode};
 
 /// Per-view circuit metadata, derived from one circuit load: every worker routes
 /// its own partitions by it, so no two workers can route one round differently.
@@ -47,8 +47,14 @@ struct SourceUse<'c> {
 }
 
 impl<'a> ViewMeta<'a> {
-    /// Derive `circuit`'s routing metadata.
-    pub(super) fn derive(circuit: &Circuit, registry: &'a RelationRegistry) -> Result<ViewMeta<'a>, String> {
+    /// Derive `circuit`'s routing metadata. A `bounded` view's joins meet on
+    /// the key's owner whatever small side they state: its replays read the
+    /// rows a key holds on the worker owning it.
+    pub(super) fn derive(
+        circuit: &Circuit,
+        registry: &'a RelationRegistry,
+        bounded: bool,
+    ) -> Result<ViewMeta<'a>, String> {
         // One forward pass: what the circuit does with each source's delta, by
         // source in ascending order — so every process reports the same offender.
         let mut uses: BTreeMap<u64, SourceUse> = BTreeMap::new();
@@ -114,6 +120,11 @@ impl<'a> ViewMeta<'a> {
         let all_replicated = sources.values().all(|s| s.relation.placement().is_replicated());
         let self_contained = all_replicated || registry.slot().of <= 1;
 
+        let broadcast = match bounded || self_contained {
+            true => None,
+            false => broadcast_join(circuit, &sources, &uses, &owner, registry.slot().of as usize),
+        };
+
         let replicated = |tid: u64| sources[&tid].relation.placement().is_replicated();
         let keyed = || uses.iter().filter_map(|(&tid, u)| Some((tid, u, u.key?)));
         // A replicated partner holds every row on every worker, so each match is
@@ -125,25 +136,31 @@ impl<'a> ViewMeta<'a> {
 
         for (tid, use_, key) in keyed() {
             let source = sources.get_mut(&tid).expect("a scanned source");
+            // Refused whether or not the relay is skipped below.
+            let keyed_plan = (!key.is_empty())
+                .then(|| ScatterPlan::join(&source.relation.schema(), key))
+                .transpose()
+                .map_err(|e| format!("source {tid} scatter key: {e}"))?;
+            // The large side's rows stay where its store holds them; the small
+            // side's delta is broadcast, as a keyless one is.
+            let (keyed_plan, key) = match broadcast {
+                Some(Broadcast { large, .. }) if tid == large => continue,
+                Some(Broadcast { small, .. }) if tid == small => (None, &[][..]),
+                _ => (keyed_plan, key),
+            };
             let replicated = source.relation.placement().is_replicated();
-            let plan = if key.is_empty() {
+            let plan = match keyed_plan {
                 // Every worker already holds the whole delta a broadcast would
                 // hand it.
-                if replicated {
-                    continue;
-                }
-                ScatterPlan::broadcast()
-            } else {
-                // Refused whether or not the relay is skipped below.
-                let plan = ScatterPlan::join(&source.relation.schema(), key)
-                    .map_err(|e| format!("source {tid} scatter key: {e}"))?;
+                None if replicated => continue,
+                None => ScatterPlan::broadcast(),
                 // Only a keyed relay can skip: a broadcast's matches spread
                 // over the whole other side.
-                if plan.routes_to_native_owner(source.relation.placement()) {
+                Some(plan) if plan.routes_to_native_owner(source.relation.placement()) => {
                     source.dist = Dist::on(key);
                     continue;
                 }
-                plan
+                Some(plan) => plan,
             };
             // Every key is non-empty where the partner makes every match. A
             // clamp over one worker's slice admits the key once per worker.
@@ -174,6 +191,83 @@ impl<'a> ViewMeta<'a> {
             .as_ref()
             .filter(|_| !self.self_contained)
     }
+}
+
+/// A join met by handing every worker the small side's delta, the large
+/// side's staying where its table's store holds it.
+#[derive(Clone, Copy)]
+struct Broadcast {
+    small: u64,
+    large: u64,
+}
+
+/// The circuit's one join, met by broadcasting its small side, where that keeps
+/// less than meeting both sides on the join key's owner would. Met by key, each
+/// side's delta is relayed and each worker keeps its share of both sides'
+/// integrals. Broadcast, every worker keeps the small side's whole integral,
+/// and the large side's integral is its table's store, which a relay by key
+/// would leave on other workers than the key's owner: the small side is kept
+/// `workers - 1` times over, and the large side's copy and its relay are
+/// saved. A table its store places by the join key needs neither met by key.
+/// Decided from the small side the planner stated and the worker count alone,
+/// so a plan is the same at every boot at one worker count, and a view's state
+/// never crosses another.
+fn broadcast_join(
+    circuit: &Circuit,
+    sources: &BTreeMap<u64, SourceMeta<'_>>,
+    uses: &BTreeMap<u64, SourceUse<'_>>,
+    owner: &[Option<u64>],
+    workers: usize,
+) -> Option<Broadcast> {
+    let mut joins = circuit.ops().filter(|(_, op)| matches!(op, OpNode::Join(_)));
+    let (nid, OpNode::Join(JoinKind::Equi { small: Some(stated) })) = joins.next()? else {
+        return None;
+    };
+    if joins.next().is_some() {
+        return None;
+    }
+    let &[da, db, ia, ib] = circuit.inputs(nid) else {
+        return None;
+    };
+    let sides = [owner[da]?, owner[db]?];
+    // Each side a source this join alone reads, by a stated key, and no
+    // worker holds whole.
+    let alone = |tid: u64| {
+        let u = &uses[&tid];
+        let replicated = sources[&tid].relation.placement().is_replicated();
+        u.key.is_some_and(|k| !k.is_empty()) && !u.outside_join && !u.set_fed && !replicated
+    };
+    if sides[0] == sides[1] || !sides.iter().all(|&t| alone(t)) {
+        return None;
+    }
+    if workers > usize::from(stated.workers) {
+        return None;
+    }
+    let (small, large, integrand) = match stated.side {
+        JoinSide::Left => (sides[0], sides[1], ib),
+        JoinSide::Right => (sides[1], sides[0], ia),
+    };
+    // The large side's store is its integral only where it is a base table's,
+    // placed by key, re-keyed straight off its scan onto leading columns of
+    // its PK: what the emitter's `source_rekey` finds of the program.
+    let relation = sources[&large].relation;
+    if !matches!(relation.placement(), Placement::Keyed { .. }) {
+        return None;
+    }
+    // A store already placed by the join key is the integral met by key too.
+    let key = uses[&large].key?;
+    let plan = ScatterPlan::join(&relation.schema(), key).ok()?;
+    if plan.routes_to_native_owner(relation.placement()) {
+        return None;
+    }
+    let OpNode::Map(mk @ MapKind::Reindex { .. }) = circuit.op(integrand) else {
+        return None;
+    };
+    let scan = circuit.inputs(integrand)[0];
+    let scanned = matches!(circuit.op(scan), OpNode::ScanDelta { source, .. } if *source == large);
+    let rekey = MapPlan::from_wire(&relation.schema(), mk).ok()?;
+    (relation.kind().is_base_table() && scanned && rekey.rekeys_onto_pk_prefix().is_some())
+        .then_some(Broadcast { small, large })
 }
 
 // ---------------------------------------------------------------------------

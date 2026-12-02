@@ -56,7 +56,7 @@ impl Node {
 
     fn matches(self, op: &OpNode) -> bool {
         match self {
-            EquiJoin => matches!(op, OpNode::Join(JoinKind::Equi)),
+            EquiJoin => matches!(op, OpNode::Join(JoinKind::Equi { .. })),
             RangeJoin => matches!(op, OpNode::Join(JoinKind::Range { .. })),
             CrossJoin => matches!(op, OpNode::Join(JoinKind::Cross)),
             Reduce => matches!(op, OpNode::Reduce { .. }),
@@ -811,7 +811,7 @@ fn an_inner_join_of_many_relations_is_ordered_by_its_filters_and_keys() {
 /// column by the one range they leave.
 #[test]
 fn an_inner_join_an_analyze_plans_is_ordered_by_what_its_relations_hold() {
-    use crate::analyze::{Measures, Measuring};
+    use crate::analyze::{Analyzed, Measures, Measuring};
     use crate::catalog::ColMeasures;
     let i = TypeCode::I64;
     let cat = catalog(vec![
@@ -841,16 +841,77 @@ fn an_inner_join_an_analyze_plans_is_ordered_by_what_its_relations_hold() {
     };
     let mut items = measured(400.0, &[(0, 400.0), (1, 100.0), (2, 400.0)]);
     items.cols.get_mut(&2).unwrap().bounds = Some((0.0, 10_000.0));
-    let measures = [
+    let rels = [
         (50, measured(20_000.0, &[(0, 20_000.0), (1, 1_000.0)])),
         (51, measured(1_000.0, &[(0, 1_000.0), (1, 50.0)])),
         (52, items),
     ]
     .into_iter()
     .collect();
-    let analyzed = Measuring::new(&cat, &measures);
+    let read = Analyzed { rels, joins: Default::default() };
+    let analyzed = Measuring::new(&cat, &read);
     // Four items in a hundred categories against twenty users on one plan of fifty.
     assert_eq!(first_segment(&analyzed, by_cat), vec![50, 52]);
     // The two bounds leave one range, a hundredth of the prices: four items.
     assert_eq!(first_segment(&analyzed, by_price), vec![50, 52]);
+}
+
+/// Planned by an `ANALYZE` that read the joins, a join is ordered by what each
+/// pair of its relations joins to: a filter keeping fewer users than items is
+/// taken first by the relations' measures, and last once the users it keeps
+/// turn out to make most of the events.
+#[test]
+fn an_inner_join_an_analyze_plans_is_ordered_by_what_its_joins_hold() {
+    use crate::analyze::{Analyzed, Measures, Measuring};
+    use crate::catalog::{ColMeasures, JoinMeasures, JoinOperand};
+    let i = TypeCode::I64;
+    let cat = catalog(vec![
+        (
+            "events",
+            table(50, vec![col("id", i), col("user_id", i), col("item_id", i)], vec![0]),
+        ),
+        ("users", table(51, vec![col("id", i), col("plan", i)], vec![0])),
+        ("items", table(52, vec![col("id", i), col("cat", i)], vec![0])),
+    ]);
+    let sql = "SELECT e.id FROM events e, users u, items i \
+               WHERE e.user_id = u.id AND e.item_id = i.id AND u.plan = 1 AND i.cat = 7";
+    let measured = |rows: f64, cols: &[(usize, f64)]| Measures {
+        rows: Some(rows),
+        cols: (cols.iter())
+            .map(|&(at, distinct)| (at, ColMeasures { distinct: Some(distinct), bounds: None }))
+            .collect(),
+    };
+    let rels = [
+        (50, measured(20_000.0, &[(0, 20_000.0)])),
+        (51, measured(1_000.0, &[(0, 1_000.0), (1, 500.0)])),
+        (52, measured(400.0, &[(0, 400.0), (1, 100.0)])),
+    ]
+    .into_iter()
+    .collect();
+    // Two users against four items.
+    let mut read = Analyzed { rels, joins: Default::default() };
+    assert_eq!(first_segment(&Measuring::new(&cat, &read), sql), vec![50, 51]);
+
+    // The two plan-1 users make three events in four, and the four cat-7
+    // items one in a hundred.
+    let side = |tid, col: &str, filter: &str| JoinOperand {
+        tid,
+        cols: vec![col.into()],
+        filter: filter.into(),
+    };
+    let joined = |rows, joined| Some(JoinMeasures { rows, joined });
+    read.joins = [
+        (
+            [side(50, "user_id", ""), side(51, "id", "plan = 1")],
+            joined([20_000.0, 2.0], 15_000.0),
+        ),
+        (
+            [side(50, "item_id", ""), side(52, "id", "cat = 7")],
+            joined([20_000.0, 4.0], 200.0),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    let analyzed = Measuring::new(&cat, &read);
+    assert_eq!(first_segment(&analyzed, sql), vec![50, 52]);
 }

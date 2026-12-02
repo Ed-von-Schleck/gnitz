@@ -42,7 +42,7 @@ impl EmitCtx<'_> {
                 }
                 (self.regs[origin], Integral::Relation(*source), None)
             }
-            OpNode::Join(JoinKind::Equi) => {
+            OpNode::Join(JoinKind::Equi { .. }) => {
                 let &[da, db, ia, ib] = circuit.inputs(origin) else {
                     unreachable!("a join is wired on four inputs")
                 };

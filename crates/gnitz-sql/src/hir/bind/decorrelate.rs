@@ -112,6 +112,7 @@ impl<'s> Joins<'s> {
             Rc::clone(&s.rel),
             kind,
             s.correlation.clone(),
+            None,
         )?;
         self.pending.retain(|p| p.id != s.id);
         Ok(())

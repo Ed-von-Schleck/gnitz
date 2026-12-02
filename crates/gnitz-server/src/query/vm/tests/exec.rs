@@ -291,7 +291,7 @@ fn a_two_term_join_joins_each_delta_with_the_other_sides_past() {
         (false, &[(2, 1, 20), (1, 1, 10), (1, 2, 10), (1, 1, 11)]),
         (true, &[(2, -1, 200), (0, 1, 300)]),
     ];
-    for kind in [JoinKind::Equi, JoinKind::Cross] {
+    for kind in [JoinKind::EQUI, JoinKind::Cross] {
         let plan = |right| stream::JoinPlan::from_wire(kind, right, &schema, &schema).unwrap();
         let out_schema = *plan(false).output_schema();
         let mut p = ProgramBuilder::default();
@@ -367,7 +367,7 @@ fn a_join_over_its_source_reads_it_up_to_its_cut() {
         .unwrap();
 
     let delta = certified(make_batch_u128(&schema, &[(1, 1, 10), (2, 1, 20), (3, 1, 30)]));
-    let (want, rows) = join_reference(JoinKind::Equi, false, &schema, &schema, &delta, &sealed);
+    let (want, rows) = join_reference(JoinKind::EQUI, false, &schema, &schema, &delta, &sealed);
     assert_eq!(rows, 2, "premise: keys 1 and 2 pair, 3 does not");
     assert_eq!(zset_of(&vm.epoch(a, delta.clone()), &out_schema), want);
 

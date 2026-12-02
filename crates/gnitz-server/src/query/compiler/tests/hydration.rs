@@ -17,7 +17,7 @@ fn a_shape_outside_the_equation_is_refused() {
         ("a delta joins another integral than the other delta's", |c| {
             let [da, db] = [100, 200].map(|s| reindexed_on_col1(c, s, TypeCode::I64));
             let other = c.negate(db);
-            c.join([da, db], [da, other], JoinKind::Equi);
+            c.join([da, db], [da, other], JoinKind::EQUI);
         }),
         ("a non-equi kind", |c| {
             let deltas = [100, 200].map(|s| {
@@ -57,16 +57,16 @@ fn a_bounded_view_seeds_from_the_store_holding_its_rows() {
     let table = Source::from(make_schema_u64_i64());
     let on_pk: Build = |c| {
         let [da, db] = [10, 11].map(|s| crate::test_support::scan_keyed(c, s, &[(0, TypeCode::U64)]));
-        c.join([da, db], [da, db], JoinKind::Equi);
+        c.join([da, db], [da, db], JoinKind::EQUI);
     };
     let on_payload: Build = |c| {
         let deltas = [10, 11].map(|s| reindexed_on_col1(c, s, TypeCode::I64));
-        c.join(deltas, deltas, JoinKind::Equi);
+        c.join(deltas, deltas, JoinKind::EQUI);
     };
     let semi: Build = |c| {
         let [da, db] = [10, 11].map(|s| reindexed_on_col1(c, s, TypeCode::I64));
         let db = c.distinct(db);
-        c.join([da, db], [da, db], JoinKind::Equi);
+        c.join([da, db], [da, db], JoinKind::EQUI);
     };
     let linear: Build = |c| {
         let a = scan(c, 10);

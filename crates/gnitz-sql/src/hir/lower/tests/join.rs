@@ -71,6 +71,7 @@ fn join_keep_rules() {
         let class = JoinClass {
             eq: matches!(plan, Equi | Band(_)).then_some(eq).into_iter().collect(),
             range: matches!(plan, Band(_) | PureRange(_)).then_some((range, Le)),
+            small: None,
         };
         class.admit(kind).unwrap();
         assert_eq!(class.plan(), plan);

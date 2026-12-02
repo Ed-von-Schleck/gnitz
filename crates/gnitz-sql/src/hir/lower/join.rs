@@ -13,7 +13,7 @@ use crate::rules::reject_arity;
 use gnitz_core::Schema;
 use gnitz_expr::LogicalProgram;
 use gnitz_wire::{AggDescriptor, AggFunc as WireAggFunc, GroupAggs, JoinKind, ReduceKind};
-use gnitz_wire::{Circuit, ColumnDef, NodeId, NullKeys, RangeRel, ReindexSlot, TypeCode};
+use gnitz_wire::{Circuit, ColumnDef, NodeId, NullKeys, RangeRel, ReindexSlot, SmallSide, TypeCode};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -117,7 +117,7 @@ pub(super) fn lower_join_view(
     }
     let k = class.arity();
     let Terms { pairs, splits } = match plan {
-        JoinPlan::Equi => emit_equi(&mut cb, k, kind, &sides),
+        JoinPlan::Equi => emit_equi(&mut cb, k, kind, &sides, class.small),
         JoinPlan::Band(rel) => emit_band(&mut cb, k, rel, kind, &sides),
         JoinPlan::PureRange(rel) => emit_pure_range(&mut cb, rel, kind, &sides),
         // The keyless join `A × B`, INNER only. Each side is keyed on its own source
@@ -443,8 +443,9 @@ fn rekey_pinned(cb: &mut Circuit, node: NodeId, lead: usize, sides: &[JoinSide])
 // ── Equi emission ───────────────────────────────────────────────────────────────
 
 /// The symmetric 2-term join over `[_join_pk, kept-A, kept-B]`, and each side
-/// with a ν split by whether the other side's key set matches it.
-fn emit_equi(cb: &mut Circuit, k: usize, kind: JoinType, sides: &[JoinSide; 2]) -> Terms {
+/// with a ν split by whether the other side's key set matches it, stating the
+/// side estimated the `small`er where the join order did.
+fn emit_equi(cb: &mut Circuit, k: usize, kind: JoinType, sides: &[JoinSide; 2], small: Option<SmallSide>) -> Terms {
     // `(all, reindex)`: a side re-keyed onto its join key, `reindex` without its
     // NULL-keyed rows and `all` with them where it emits its unmatched rows. With no
     // nullable key column the two re-keys keep the same rows.
@@ -466,7 +467,7 @@ fn emit_equi(cb: &mut Circuit, k: usize, kind: JoinType, sides: &[JoinSide; 2]) 
     // side's delta probes. A decorrelated kind reads it only as A's matched rows
     // against a B unique on the key.
     let exists = matches!(kind, JoinType::Exists(_));
-    let inner = (!exists || sides[1].unique).then(|| cb.join(reindex, reindex, JoinKind::Equi));
+    let inner = (!exists || sides[1].unique).then(|| cb.join(reindex, reindex, JoinKind::Equi { small }));
     let mut splits = [None, None];
     for p in (0..2).filter(|&p| kind.has_nu(p)) {
         let o = 1 - p;
@@ -491,7 +492,7 @@ fn emit_equi(cb: &mut Circuit, k: usize, kind: JoinType, sides: &[JoinSide; 2]) 
                 };
                 let mut deltas = reindex;
                 deltas[o] = cb.distinct(keys);
-                cb.join(deltas, deltas, JoinKind::Equi)
+                cb.join(deltas, deltas, JoinKind::EQUI)
             }
         };
         splits[p] = Some(Split {

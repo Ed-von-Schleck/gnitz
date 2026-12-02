@@ -61,7 +61,7 @@ pub(super) fn compile_view(
     view_schema: &SchemaDescriptor,
     bounded: bool,
 ) -> Result<(CompileOutput, Placement, StateLayout), String> {
-    let meta = ViewMeta::derive(circuit, registry)?;
+    let meta = ViewMeta::derive(circuit, registry, bounded)?;
     let ctx = EmitCtx::emit(circuit, &meta, view_id)?;
     let replay = bounded.then(|| ctx.replay_seed()).transpose()?;
     let EmitCtx { prog, regs, sources, dists, .. } = ctx;

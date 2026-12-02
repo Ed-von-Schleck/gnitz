@@ -29,7 +29,7 @@ fn a_join_one_relation_feeds_twice_and_a_corrupt_filter_are_rejected() {
         (
             |c| {
                 let deltas = [10, 10].map(|s| reindexed_on_col1(c, s, I64));
-                c.join(deltas, deltas, JoinKind::Equi);
+                c.join(deltas, deltas, JoinKind::EQUI);
             },
             "join: one relation feeds a delta and the integral it probes",
         ),
@@ -37,7 +37,7 @@ fn a_join_one_relation_feeds_twice_and_a_corrupt_filter_are_rejected() {
             |c| {
                 let da = reindexed_on_col1(c, 10, I64);
                 let dm = c.negate(da);
-                c.join([da, dm], [da, dm], JoinKind::Equi);
+                c.join([da, dm], [da, dm], JoinKind::EQUI);
             },
             "join: one relation feeds a delta and the integral it probes",
         ),
@@ -45,7 +45,7 @@ fn a_join_one_relation_feeds_twice_and_a_corrupt_filter_are_rejected() {
             |c| {
                 let [da, db, again] = [10, 11, 10].map(|s| reindexed_on_col1(c, s, I64));
                 let ib = c.union(db, again);
-                c.join([da, db], [da, ib], JoinKind::Equi);
+                c.join([da, db], [da, ib], JoinKind::EQUI);
             },
             "join: one relation feeds a delta and the integral it probes",
         ),
@@ -70,7 +70,7 @@ fn a_join_one_relation_feeds_twice_and_a_corrupt_filter_are_rejected() {
     }
     let two = plan(&registry, |c| {
         let deltas = [10, 11].map(|s| reindexed_on_col1(c, s, I64));
-        c.join(deltas, deltas, JoinKind::Equi);
+        c.join(deltas, deltas, JoinKind::EQUI);
     });
     assert!(two.is_ok(), "two relations, one delta each");
 }
@@ -106,7 +106,7 @@ fn rekeyed_join(c: &mut Circuit, key: &[ReindexSlot], distinct: bool, kind: Join
 }
 
 const A: [ReindexSlot; 1] = [(0, TypeCode::U64)];
-const ON_A: Build = |c| rekeyed_join(c, &A, false, JoinKind::Equi);
+const ON_A: Build = |c| rekeyed_join(c, &A, false, JoinKind::EQUI);
 
 /// An integral is read off its source table exactly where the table's store
 /// holds, on this worker and in key order, every row the integral would.
@@ -126,7 +126,7 @@ fn an_integral_is_its_source_table_only_where_the_table_holds_what_it_would() {
             BaseTable,
             table,
             partner,
-            |c| rekeyed_join(c, &[(1, U64)], false, JoinKind::Equi),
+            |c| rekeyed_join(c, &[(1, U64)], false, JoinKind::EQUI),
             false,
         ),
         (
@@ -135,7 +135,7 @@ fn an_integral_is_its_source_table_only_where_the_table_holds_what_it_would() {
             BaseTable,
             table,
             partner,
-            |c| rekeyed_join(c, &A, true, JoinKind::Equi),
+            |c| rekeyed_join(c, &A, true, JoinKind::EQUI),
             false,
         ),
         (
@@ -162,7 +162,7 @@ fn an_integral_is_its_source_table_only_where_the_table_holds_what_it_would() {
             BaseTable,
             ab(UUID).into(),
             partner,
-            |c| rekeyed_join(c, &[(0, U128)], false, JoinKind::Equi),
+            |c| rekeyed_join(c, &[(0, U128)], false, JoinKind::EQUI),
             true,
         ),
         (
@@ -324,7 +324,7 @@ fn a_delta_is_relayed_only_where_it_is_not_already_in_place() {
         let key = self_typed_slots(&make_schema_u64_i64(), &[1]);
         let (a, b) = (scan_keyed(c, 7, &key), scan_keyed(c, 9, &key));
         c.negate(a);
-        c.join([a, b], [a, b], JoinKind::Equi);
+        c.join([a, b], [a, b], JoinKind::EQUI);
     };
     type Case = (&'static str, u32, [Source; 2], Build, (usize, usize));
     let cases: [Case; 10] = [
@@ -409,7 +409,7 @@ fn a_delta_is_relayed_only_where_it_is_not_already_in_place() {
             |c| {
                 let key = self_typed_slots(&make_schema_u64_i64(), &[1]);
                 let deltas = [7, 9].map(|source| scan_keyed(c, source, &key));
-                c.join(deltas, deltas, JoinKind::Equi);
+                c.join(deltas, deltas, JoinKind::EQUI);
                 // `scan_keyed` pushed 7's scan first.
                 c.reduce(0, count_by(&[0]), ReduceKind::Aggregate);
             },

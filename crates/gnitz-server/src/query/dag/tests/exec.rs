@@ -178,7 +178,7 @@ fn join_base_with_count(base: u64, counts: u64) -> Circuit {
             .unwrap();
         circuit.map_reindex(scan, &key, &[payload], NullKeys::Keep)
     });
-    circuit.join(deltas, deltas, gnitz_wire::JoinKind::Equi);
+    circuit.join(deltas, deltas, gnitz_wire::JoinKind::EQUI);
     circuit
 }
 
@@ -226,7 +226,7 @@ fn join_on_v(a: u64, b: u64, distinct: bool) -> Circuit {
         };
         circuit.map_reindex(rows, &key, &[0], NullKeys::Keep)
     });
-    circuit.join(deltas, deltas, gnitz_wire::JoinKind::Equi);
+    circuit.join(deltas, deltas, gnitz_wire::JoinKind::EQUI);
     circuit
 }
 
@@ -353,7 +353,7 @@ fn register_join(engine: &mut CatalogEngine, [a, b]: [u64; 2], key: u32, name: &
         _ => {
             let mut circuit = Circuit::default();
             let deltas = [a, b].map(|source| scan_keyed(&mut circuit, source, &[(0, TypeCode::U64)]));
-            circuit.join(deltas, deltas, gnitz_wire::JoinKind::Equi);
+            circuit.join(deltas, deltas, gnitz_wire::JoinKind::EQUI);
             circuit
         }
     };

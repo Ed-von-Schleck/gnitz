@@ -269,7 +269,7 @@ fn desugar<L: ItemLeaf>(
         let on = (partition.iter().zip(keys))
             .map(|(&k, r)| BExpr::bin(BExpr::ColRef(k), BinOp::Eq, BExpr::ColRef(r)))
             .collect();
-        rows = RelExpr::join(ids, rows, part, JoinType::Inner, on)?;
+        rows = RelExpr::join(ids, rows, part, JoinType::Inner, on, None)?;
     }
 
     // A placeholder reads its value.

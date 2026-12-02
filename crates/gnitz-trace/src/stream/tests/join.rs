@@ -46,7 +46,7 @@ fn the_output_lays_out_the_key_then_both_payloads() {
     );
     let cases: [Case; 3] = [
         (
-            JoinKind::Equi,
+            JoinKind::EQUI,
             make_schema_u128_i64(),
             u128_string,
             &[0],
@@ -60,7 +60,7 @@ fn the_output_lays_out_the_key_then_both_payloads() {
             &[U128, U128, I64, String],
         ),
         (
-            JoinKind::Equi,
+            JoinKind::EQUI,
             compound,
             pk_payload_schema(&[U64; 2]),
             &[0, 1],
@@ -88,7 +88,7 @@ fn a_keyed_join_refuses_mismatched_pk_types() {
     let signed = pk_payload_schema(&[TypeCode::I64]);
     let unsigned = pk_payload_schema(&[TypeCode::U64]);
     let narrow = pk_payload_schema(&[TypeCode::U32]);
-    for kind in [JoinKind::Equi, JoinKind::range(RangeRel::Lt)] {
+    for kind in [JoinKind::EQUI, JoinKind::range(RangeRel::Lt)] {
         for (a, b) in [(&signed, &unsigned), (&unsigned, &narrow)] {
             let err = JoinPlan::from_wire(kind, false, a, b)
                 .err()
@@ -119,7 +119,7 @@ fn an_equi_join_claims_the_output_it_writes_in_order() {
     ];
     for (rows, ports) in cases {
         for &delta_is_right in ports {
-            let p = plan(JoinKind::Equi, delta_is_right, &schema, &schema);
+            let p = plan(JoinKind::EQUI, delta_is_right, &schema, &schema);
             let out = op_join_delta_trace(
                 &certified(make_batch(&schema, &rows[..])),
                 &mut |f, l| trace.cursor_within(f, l),
@@ -171,9 +171,9 @@ fn a_clamped_trace_joins_the_clamp_of_its_history() {
     ] {
         let clamped = certified(make_batch(&schema, &clamped));
         for delta_is_right in [false, true] {
-            let (want, _) = join_reference(JoinKind::Equi, delta_is_right, &schema, &schema, &delta, &clamped);
+            let (want, _) = join_reference(JoinKind::EQUI, delta_is_right, &schema, &schema, &delta, &clamped);
             assert!(!want.is_empty(), "premise: the clamped trace matches something");
-            let capped = plan(JoinKind::Equi, delta_is_right, &schema, &schema).clamped_trace(kind);
+            let capped = plan(JoinKind::EQUI, delta_is_right, &schema, &schema).clamped_trace(kind);
             for (runs, hist) in [(1, &one_run), (2, &two_runs)] {
                 let got = op_join_delta_trace(&delta, &mut |f, l| hist.cursor_within(f, l), &capped);
                 assert_eq!(
@@ -280,7 +280,7 @@ proptest! {
     fn join_dt_matches_reference(
         (kind, delta_is_right, (d_pk, t_pk), (d_pay, d_wide), (t_pay, t_wide)) in (
             prop_oneof![
-                Just(JoinKind::Equi),
+                Just(JoinKind::EQUI),
                 prop::sample::select(RangeRel::ALL).prop_map(JoinKind::range),
                 Just(JoinKind::Cross),
             ],
@@ -352,7 +352,7 @@ fn a_reused_plan_writes_what_a_fresh_one_writes() {
         vec![row(0, 1, 2), row(1, 3, 7), row(2, 1, 6), row(3, -2, 3)],
     ];
     let kinds = [
-        JoinKind::Equi,
+        JoinKind::EQUI,
         JoinKind::range(RangeRel::Lt),
         JoinKind::range(RangeRel::Ge),
         JoinKind::Cross,
@@ -533,9 +533,9 @@ fn a_join_over_its_traces_source_is_the_join_over_the_trace() {
         let delta = d.finish().into_consolidated();
 
         for delta_is_right in [false, true] {
-            let stored = plan(JoinKind::Equi, delta_is_right, &delta_schema, &trace_schema);
+            let stored = plan(JoinKind::EQUI, delta_is_right, &delta_schema, &trace_schema);
             let (want, _) = join_reference(
-                JoinKind::Equi,
+                JoinKind::EQUI,
                 delta_is_right,
                 &delta_schema,
                 &trace_schema,

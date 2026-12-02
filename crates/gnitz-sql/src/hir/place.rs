@@ -10,7 +10,7 @@ use crate::error::GnitzSqlError;
 use crate::ir::BExpr;
 use crate::ir::{BinOp, finer_exact_type, operand_ty_pair};
 use crate::rules::{reject_arity, reject_float_keys};
-use gnitz_wire::{ColType, ColumnDef, JoinKeyRule};
+use gnitz_wire::{ColType, ColumnDef, JoinKeyRule, SmallSide};
 use std::rc::Rc;
 
 /// Where a conjunct was written: in the join's own ON, or in a filter over it.
@@ -21,16 +21,19 @@ enum Origin {
 }
 
 impl RelExpr {
-    /// A join over `on`, each conjunct placed; rejects a key the join cannot build.
+    /// A join over `on`, each conjunct placed, stating the side estimated the
+    /// `small`er; rejects a key the join cannot build.
     pub(crate) fn join(
         ids: &ColIdGen,
         left: Rc<RelExpr>,
         right: Rc<RelExpr>,
         kind: JoinType,
         on: Vec<HirExpr>,
+        small: Option<SmallSide>,
     ) -> Result<Rc<RelExpr>, GnitzSqlError> {
         let on = on.into_iter().flat_map(HirExpr::conjuncts).collect();
-        let placed = place(ids, &left, &right, kind, JoinClass::default(), on, Origin::On)?;
+        let class = JoinClass { small, ..JoinClass::default() };
+        let placed = place(ids, &left, &right, kind, class, on, Origin::On)?;
         reject_arity("join key list", placed.class.arity(), gnitz_wire::PK_LIST_MAX_COLS)?;
         placed.class.admit(kind)?;
         reject_outer_with_residual(kind, &placed.above)?;

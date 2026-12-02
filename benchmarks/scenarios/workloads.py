@@ -784,6 +784,13 @@ TPCH_JOINS = Shape(
 SCENARIOS = [
     TPCH,
     TPCH_JOINS,
+    replace(TPCH_JOINS, name="tpch_joins_analyzed", analyze=True,
+            doc="tpch_joins with an ANALYZE after the load, planning its views again by what the tables hold"),
+    replace(TPCH_JOINS, name="tpch_joins_clustered",
+            ddl=[d.replace("PRIMARY KEY (l_order, l_line))", "PRIMARY KEY (l_order, l_line)) CLUSTER BY l_order")
+                 for d in TPCH_JOINS.ddl],
+            doc="tpch_joins over a line item table clustered by its order, whose own store is then the order "
+                "the joins on it read it in"),
     Statements("statements", "sql", Statements.__doc__.split(":")[0]),
     Reads("reads", "sql", "the binary read verbs against views: scan, seek by a group key and by a base key, "
                           "an index seek, an ad-hoc aggregate, and one snapshot of two and of eight views"),

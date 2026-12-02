@@ -24,10 +24,36 @@ pub(crate) trait Catalog {
         ColMeasures::default()
     }
 
+    /// The equi-join of two relations' filtered rows as an `ANALYZE` planning
+    /// this statement read it, `None` where none did.
+    fn measured_join(&self, _sides: &[JoinOperand; 2]) -> Option<JoinMeasures> {
+        None
+    }
+
     /// The relation `name` a statement reads: [`Self::probe`], with absence an error.
     fn probe_relation(&self, name: &RelName) -> Result<Arc<RelDescriptor>, GnitzSqlError> {
         self.probe(name).ok_or_else(|| missing_relation(name))
     }
+}
+
+/// One side of an equi-join: the rows of relation `tid` that `filter`, an SQL
+/// condition over its columns or empty, keeps, keyed by its columns `cols`, as
+/// SQL names them, in the order they are equated to the other side's.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct JoinOperand {
+    pub(crate) tid: u64,
+    pub(crate) cols: Vec<String>,
+    pub(crate) filter: String,
+}
+
+/// What an `ANALYZE` read of an equi-join of two [`JoinOperand`]s.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct JoinMeasures {
+    /// Each side's rows, at least one.
+    pub(crate) rows: [f64; 2],
+    /// The rows their join holds: the pairs that agree on every key column,
+    /// none of them NULL.
+    pub(crate) joined: f64,
 }
 
 /// What an `ANALYZE` read of one column.

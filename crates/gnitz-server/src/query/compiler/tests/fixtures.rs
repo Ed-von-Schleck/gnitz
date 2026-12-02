@@ -9,7 +9,7 @@ use gnitz_zset::algebra::{Placement, Slot};
 
 /// `circuit`'s routing.
 pub(super) fn routing<'a>(circuit: &Circuit, registry: &'a RelationRegistry) -> Result<ViewMeta<'a>, String> {
-    ViewMeta::derive(circuit, registry)
+    ViewMeta::derive(circuit, registry, false)
 }
 
 /// The id the compiled circuit's view goes by.

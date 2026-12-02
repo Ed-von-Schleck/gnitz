@@ -102,6 +102,28 @@ def catalog(n, rng):
     }
 
 
+def skewed(n, rng):
+    """`catalog`'s tables with a user's country and fan-out correlated: one user
+    in fifty is in country 7 and makes three events in five, so a filter on the
+    country keeps a fiftieth of the users and most of their events."""
+    users, items = max(n // 20, 1), max(n // 50, 1)
+    hot = max(users // 50, 1)
+
+    def user_id(k):
+        if scatter(k, 16) % 5 < 3:
+            return 50 * (scatter(k, 40) % hot) + 1                      # a user in country 7
+        u = scatter(k, 40) % users
+        return u + 1 + (u % 50 == 0)                                   # one elsewhere
+    dims, facts = catalog(n, rng)
+    facts.update({
+        "users": Fact(lambda k: dict(id=k + 1, plan=rng.choice(("free", "pro")),
+                                     country=7 if k % 50 == 0 else 8 + rng.randrange(42)), share=1 / 20),
+        "events": Fact(lambda k: dict(id=k + 1, user_id=user_id(k), item_id=rng.randrange(items) + 1,
+                                      amount=rng.randrange(1000))),
+    })
+    return dims, facts
+
+
 RANGE_DIM = 64      # a row of `ra` matches half of `rb`, so the view is 32 times `ra`
 
 
@@ -206,6 +228,23 @@ JOIN_STATS = Shape(
     catalog)
 
 
+JOIN_SKEW = Shape(
+    "join_skew", "join",
+    "three- and four-way joins over events whose users in one country, a fiftieth of them, make three "
+    "events in five: a filter on the country keeps far more events than users, which only the join's own "
+    "data tells",
+    ("l0", "compacted"),
+    [*JOIN_STATS.ddl[:4],
+     "CREATE VIEW v_hot AS SELECT e.id AS id, e.amount AS amount, u.country AS country, i.price AS price "
+     "FROM events e, users u, items i "
+     "WHERE e.user_id = u.id AND e.item_id = i.id AND u.country = 7 AND i.cat <= 10",
+     "CREATE VIEW v_hot_rev AS SELECT c.name AS name, COUNT(*) AS n, SUM(e.amount) AS total "
+     "FROM events e, users u, items i, categories c "
+     "WHERE e.user_id = u.id AND e.item_id = i.id AND i.cat = c.id AND u.country = 7 AND c.id <= 10 "
+     "GROUP BY c.name"],
+    skewed)
+
+
 SCENARIOS = [
     Shape(
         "join", "join",
@@ -257,6 +296,9 @@ SCENARIOS = [
     JOIN_STATS,
     replace(JOIN_STATS, name="join_stats_analyzed", analyze=True,
             doc="join_stats with an ANALYZE after the load, planning its views again by what the tables hold"),
+    JOIN_SKEW,
+    replace(JOIN_SKEW, name="join_skew_analyzed", analyze=True,
+            doc="join_skew with an ANALYZE after the load, planning its views again by what the tables hold"),
     Shape(
         "range_joins", "join",
         f"a band join, an inner and a left join on an inequality alone against {RANGE_DIM} rows, whose "

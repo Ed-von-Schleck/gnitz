@@ -187,7 +187,7 @@ impl<'a> EmitCtx<'a> {
         rekey.rekeys_onto_pk_prefix()?;
         // An equal-key probe alone walks rows keyed wider than its delta.
         let probes_are_equi = self.circuit.readers(of).all(|n| match self.circuit.op(n) {
-            OpNode::Join(kind) if self.circuit.inputs(n)[2..].contains(&of) => *kind == JoinKind::Equi,
+            OpNode::Join(kind) if self.circuit.inputs(n)[2..].contains(&of) => matches!(kind, JoinKind::Equi { .. }),
             _ => true,
         });
         probes_are_equi.then_some((relation, entry, &**rekey))
@@ -536,7 +536,7 @@ fn emit_join_term(
         _ => {
             let key_cols = delta_schema.pk_cols().len();
             let matched = match kind {
-                JoinKind::Equi => key_cols,
+                JoinKind::Equi { .. } => key_cols,
                 JoinKind::Range { .. } => key_cols - 1,
                 JoinKind::Cross => 0,
             };

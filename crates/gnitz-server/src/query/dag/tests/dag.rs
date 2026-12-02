@@ -108,7 +108,7 @@ fn a_clamp_history_seed_is_read_through_the_clamp() {
     let twice = circuit.union(ra, ra);
     let da = circuit.distinct(twice);
     let db = reindexed_on_col1(&mut circuit, b, TypeCode::U64);
-    circuit.join([da, db], [da, db], JoinKind::Equi);
+    circuit.join([da, db], [da, db], JoinKind::EQUI);
     let join_cols = ["k", "a_id", "b_id"].map(|name| col_def(name, TypeCode::U64));
     let view = try_register_view(&mut engine, circuit, "bounded_distinct_join", &join_cols, 1 << 20, 0).unwrap();
     let schema = engine.registry.relation_or_err(a).unwrap().schema();

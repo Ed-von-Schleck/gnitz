@@ -2,8 +2,8 @@
 record: each layer perturbs what it observes.
 
     cpu      one `perf record` of the whole machine: where each process's
-             cycles go (user and kernel frames), and where it waits, from the
-             stack it left the CPU with
+             cycles go (user and kernel frames), each worker's apart from the
+             others' too, and where it waits, from the stack it left the CPU with
     kernel   syscalls, io_uring operations and syncs, by count and by time
     malloc   allocations by count, bytes and call site
     writes   every shard byte each store wrote, and the part a manifest published
@@ -361,6 +361,7 @@ class Layers:
     def __init__(self, names, out_dir: Path):
         self.names, self.out = names, out_dir
         self.groups = {os.getpid(): "client"}       # pid -> group, over every boot
+        self.workers = {}                           # a worker's pid -> its own name, over every boot
         self.maps = {}
         self._written, self._published = defaultdict(int), defaultdict(int)
         self._readings = {}
@@ -379,18 +380,31 @@ class Layers:
         if "cpu" in names:
             comms = ("gnitz-server*", "python*", "iou-*")
             switch = " || ".join(f'{side}_comm ~ "{c}"' for c in comms for side in ("prev", "next"))
+            # Started disabled and enabled over its control pipe, answered once
+            # it records: a whole-machine record can take seconds to start, and
+            # a phase run before it would go unrecorded.
+            ctl_r, ctl_w = os.pipe()
+            ack_r, ack_w = os.pipe()
             self._perf = subprocess.Popen(
                 ["perf", "record", "-a", "-g", "-F", "4999", "-k", "CLOCK_MONOTONIC", "-o", str(out_dir / "perf.data"),
-                 "-e", "cycles", "-e", "sched:sched_switch", "--filter", switch],
-                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-            time.sleep(1.0)
-            if self._perf.poll() is not None:
-                raise RuntimeError(f"perf record did not start:\n{self._perf.stderr.read()}")
+                 "-e", "cycles", "-e", "sched:sched_switch", "--filter", switch,
+                 "--delay", "-1", "--control", f"fd:{ctl_r},{ack_w}"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, pass_fds=(ctl_r, ack_w))
+            os.close(ctl_r)
+            os.close(ack_w)
+            os.write(ctl_w, b"enable\n")
+            acked = os.read(ack_r, 16)
+            os.close(ctl_w)
+            os.close(ack_r)
+            if not acked:
+                raise RuntimeError(f"perf record did not start:\n{self._perf.communicate()[1]}")
 
     def server_started(self, groups):
         """A boot's processes, as `{group: pid}`."""
         for group, pid in groups.items():
             self.groups[pid] = "workers" if group.startswith("worker") else group
+            if group.startswith("worker"):
+                self.workers[pid] = group
             self.maps[pid] = read_maps(pid)
         if "writes" in self.names:
             self._trace = WriteTrace([pid for g, pid in groups.items() if g.startswith("worker")],
@@ -512,6 +526,7 @@ class Layers:
             return spans[i][2] if i >= 0 and t <= spans[i][1] else None
 
         on = defaultdict(lambda: defaultdict(int))          # (phase, group) -> folded stack -> cycles
+        on_worker = defaultdict(lambda: defaultdict(int))   # (phase, worker) -> folded stack -> cycles
         off = defaultdict(lambda: defaultdict(int))         # (phase, group) -> folded stack -> ns
         layers = defaultdict(lambda: defaultdict(int))
         leaves = defaultdict(lambda: defaultdict(int))
@@ -525,7 +540,11 @@ class Layers:
                 g, phase = self.groups.get(pid), phase_at(t)
                 if g and phase:
                     key = (phase, g)
-                    on[key][";".join(s for s, _ in stack) or "[unknown]"] += period
+                    folded = ";".join(s for s, _ in stack) or "[unknown]"
+                    on[key][folded] += period
+                    # Each worker's own, to tell what one does that the others do not.
+                    if w := self.workers.get(pid):
+                        on_worker[(phase, w)][folded] += period
                     layer, leaf = classify(stack)
                     layers[key][layer] += period
                     leaves[key][leaf] += period
@@ -568,6 +587,9 @@ class Layers:
         script.wait()
 
         by_phase, files, data = defaultdict(list), [], defaultdict(dict)
+        for (phase, w), stacks in sorted(on_worker.items()):
+            folded_path = self.out / f"oncpu.{phase}.{w}.folded"
+            folded_path.write_text("".join(f"{s} {n}\n" for s, n in stacks.items()))
         for kind, folded, unit in (("oncpu", on, "cycles"), ("offcpu", off, "ns")):
             for (phase, g), stacks in sorted(folded.items()):
                 folded_path = self.out / f"{kind}.{phase}.{g}.folded"

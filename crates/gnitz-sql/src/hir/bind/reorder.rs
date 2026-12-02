@@ -14,11 +14,21 @@
 //! relation's columns are equated to is taken for a dimension of it, a fixed
 //! fraction of its size, and every other relation counts as the same size, so
 //! where nothing tells two orders apart the written one stands.
+//!
+//! Where that `ANALYZE` counted every relation's rows, it also read each pair of
+//! relations an equality joins: each one's rows its constant conjuncts keep, and
+//! the rows their join holds. A step joining a relation to the prefix only
+//! through such measured pairs grows it by the share of each pair's product
+//! its join keeps, so a conjunct correlated with how many rows a key joins is
+//! priced as the data has it.
 
 use super::super::{ColId, ColIdGen, HirExpr, JoinType, RelExpr};
-use crate::catalog::{Catalog, ColMeasures};
+use crate::catalog::{Catalog, ColMeasures, JoinOperand};
 use crate::error::GnitzSqlError;
 use crate::ir::{BExpr, BinOp};
+use crate::names::column_text;
+use gnitz_core::RelDescriptor;
+use gnitz_wire::SmallSide;
 use rustc_hash::FxHashMap;
 use std::rc::Rc;
 
@@ -40,7 +50,7 @@ pub(super) fn build(
         .collect();
     let order = choose(cat, &leaves, &owner, on.iter().chain(&filter));
     let mut pos = vec![0; n];
-    for (k, &leaf) in order.iter().enumerate() {
+    for (k, &(leaf, _)) in order.iter().enumerate() {
         pos[leaf] = k;
     }
     // Each conjunct at the step joining the last leaf it reads, the first step
@@ -54,13 +64,13 @@ pub(super) fn build(
         }
     }
     let [mut on, mut filter] = at.map(|steps| steps.into_iter());
-    let first = RelExpr::filter(ids, Rc::clone(&leaves[order[0]]), filter.next().unwrap_or_default())?;
+    let first = RelExpr::filter(ids, Rc::clone(&leaves[order[0].0]), filter.next().unwrap_or_default())?;
     on.next();
     order[1..]
         .iter()
         .zip(on.zip(filter))
-        .try_fold(first, |acc, (&next, (on, filter))| {
-            let joined = RelExpr::join(ids, acc, Rc::clone(&leaves[next]), JoinType::Inner, on)?;
+        .try_fold(first, |acc, (&(next, small), (on, filter))| {
+            let joined = RelExpr::join(ids, acc, Rc::clone(&leaves[next]), JoinType::Inner, on, small)?;
             RelExpr::filter(ids, joined, filter)
         })
 }
@@ -119,6 +129,7 @@ const OTHER: f64 = 0.5;
 const DIMENSION: f64 = 0.1;
 
 /// What a conjunct over one leaf keeps of its rows.
+#[derive(Clone, Copy)]
 enum Narrows {
     /// This fraction of them.
     Share(f64),
@@ -163,6 +174,42 @@ fn within(c: ColMeasures, lo: f64, hi: f64) -> f64 {
     share.clamp(one, 1.0)
 }
 
+/// `e`, a constant, as SQL spells it, where it is one a read can name: a float
+/// beyond the finite ones has no spelling.
+fn sql_literal(e: &HirExpr) -> Option<String> {
+    let unspelled = matches!(e, BExpr::LitFloat { v, dec: None } if !v.0.is_finite());
+    (e.is_literal() && !unspelled).then(|| e.literal_text())
+}
+
+/// `p`, a conjunct over one leaf, as an SQL condition over its relation's
+/// columns, `name` naming each: a column compared to a constant, or in a list
+/// of them.
+fn sql_condition(p: &HirExpr, name: &impl Fn(ColId) -> Option<String>) -> Option<String> {
+    let operand = |e: &HirExpr| match e.as_col() {
+        Some(c) => name(c),
+        None => sql_literal(e),
+    };
+    match p {
+        BExpr::BinOp(a, op, b) if a.as_col().is_some() != b.as_col().is_some() => {
+            let op = match op {
+                BinOp::Eq => "=",
+                BinOp::Ne => "<>",
+                BinOp::Lt => "<",
+                BinOp::Le => "<=",
+                BinOp::Gt => ">",
+                BinOp::Ge => ">=",
+                _ => return None,
+            };
+            Some(format!("{} {op} {}", operand(a)?, operand(b)?))
+        }
+        BExpr::InList { inner, items } => {
+            let items: Option<Vec<String>> = items.iter().map(sql_literal).collect();
+            Some(format!("{} IN ({})", name(inner.as_col()?)?, items?.join(", ")))
+        }
+        _ => None,
+    }
+}
+
 /// A step joining a prefix to a leaf no comparison connects it to: the cross
 /// product, priced as this many rows of the leaf per prefix row.
 const CROSS: f64 = 1e6;
@@ -174,71 +221,78 @@ const MARGIN: f64 = 0.9;
 /// The left-deep order over `leaves` whose prefixes are estimated smallest: the
 /// written order, unless one of the greedy chains — one from each starting leaf,
 /// each step adding the leaf giving the smallest next prefix — is estimated
-/// clearly smaller.
+/// clearly smaller. Beside each leaf after the first, the side of its step
+/// estimated the smaller: the prefix's, filtered, or the leaf's.
 fn choose<'a>(
     cat: &dyn Catalog,
     leaves: &[Rc<RelExpr>],
     owner: &FxHashMap<ColId, usize>,
     conjuncts: impl Iterator<Item = &'a HirExpr>,
-) -> Vec<usize> {
+) -> Vec<(usize, Option<SmallSide>)> {
     let n = leaves.len();
     if n == 1 {
-        return vec![0];
+        return vec![(0, None)];
     }
     // The relation and schema position of each column of a leaf reading a
     // relation whole, and the leaf's rows as an `ANALYZE` counted them; every
     // leaf is asked, so an `ANALYZE` learns each relation its join reads.
-    let mut origin: FxHashMap<ColId, (u64, usize)> = FxHashMap::default();
+    let mut origin: FxHashMap<ColId, (&RelDescriptor, usize)> = FxHashMap::default();
     let measured_rows: Vec<Option<f64>> = (leaves.iter())
         .map(|leaf| {
             let RelExpr::Get { desc, cols } = &**leaf else {
                 return None;
             };
-            origin.extend(cols.iter().enumerate().map(|(i, c)| (c.id, (desc.tid, i))));
+            origin.extend(cols.iter().enumerate().map(|(i, c)| (c.id, (&**desc, i))));
             cat.measured_rows(desc.tid)
         })
         .collect();
+    let name = |col: ColId| {
+        let (desc, i) = origin.get(&col)?;
+        let def = &desc.schema.columns()[*i];
+        (!def.is_hidden).then(|| column_text(&def.name).into_owned())
+    };
     let measured = |col: ColId| {
         (origin.get(&col))
-            .map(|&(tid, i)| cat.measured_column(tid, i))
+            .map(|&(desc, i)| cat.measured_column(desc.tid, i))
             .unwrap_or_default()
     };
-    let mut keeps = vec![1.0f64; n];
-    // Whether some comparison joins two leaves, and the columns of the first
-    // leaf it equates to bare columns of the second.
-    let mut linked = vec![vec![false; n]; n];
+    // Each conjunct over one leaf, what it keeps of it, and whether no read can
+    // filter by it; and the conditions a read filters each leaf by.
+    let mut local: Vec<(usize, Narrows, bool)> = Vec::new();
+    let mut filters: Vec<Vec<String>> = vec![Vec::new(); n];
+    // The columns of the first leaf a comparison equates to bare columns of
+    // the second, and `keyless` where one is no equality of bare columns.
+    let mut keyless = vec![vec![false; n]; n];
     let mut eq: Vec<Vec<Vec<ColId>>> = vec![vec![Vec::new(); n]; n];
-    // The range each bounded column is narrowed to, and its leaf: bounds on one
-    // column leave one range, which is priced once.
-    let mut ranges: FxHashMap<ColId, (usize, f64, f64)> = FxHashMap::default();
     for p in conjuncts {
         match fact(owner, p) {
-            Some(Fact::Local(i)) => match narrows(p, &measured) {
-                Narrows::Share(k) => keeps[i] *= k,
-                Narrows::Within(col, lo, hi) => {
-                    let range = ranges.entry(col).or_insert((i, f64::NEG_INFINITY, f64::INFINITY));
-                    (range.1, range.2) = (range.1.max(lo), range.2.min(hi));
-                }
-            },
-            Some(Fact::Edge { leaves: [i, j], eq: pair }) => {
-                (linked[i][j], linked[j][i]) = (true, true);
-                if let Some([x, y]) = pair {
-                    eq[i][j].push(x);
-                    eq[j][i].push(y);
-                }
+            Some(Fact::Local(i)) => {
+                let condition = sql_condition(p, &name);
+                local.push((i, narrows(p, &measured), condition.is_none()));
+                filters[i].extend(condition);
             }
+            Some(Fact::Edge { leaves: [i, j], eq: Some([x, y]) }) => {
+                eq[i][j].push(x);
+                eq[j][i].push(y);
+            }
+            Some(Fact::Edge { leaves: [i, j], eq: None }) => (keyless[i][j], keyless[j][i]) = (true, true),
             None => {}
         }
     }
-    for (&col, &(i, lo, hi)) in &ranges {
-        keeps[i] *= within(measured(col), lo, hi);
-    }
+    // Whether some comparison joins two leaves.
+    let linked = |i: usize, j: usize| keyless[i][j] || !eq[i][j].is_empty();
+    // What each leaf's conjuncts keep of it, and of that, what those no read
+    // filters by keep.
+    let keeps = kept_shares(n, local.iter().map(|&(i, k, _)| (i, k)), &measured);
+    let unread = kept_shares(n, local.iter().filter(|l| l.2).map(|&(i, k, _)| (i, k)), &measured);
     let unique: Vec<Option<Vec<ColId>>> = leaves.iter().map(|l| l.unique_key()).collect();
     let covers = |leaf: usize, by: &[ColId]| unique[leaf].as_ref().is_some_and(|k| k.iter().all(|c| by.contains(c)));
     // Each leaf's size: as an `ANALYZE` counted it where it counted every
     // leaf's, else in rows of a relation nothing takes for a dimension, a
     // fraction of the smallest relation it is a dimension of. One round per
     // leaf settles every chain of dimensions, and stops a cycle of them.
+    let counted = measured_rows.iter().all(Option::is_some);
+    let whole = leaves.iter().all(|l| matches!(**l, RelExpr::Get { .. }));
     let rows = measured_rows
         .into_iter()
         .collect::<Option<Vec<f64>>>()
@@ -255,12 +309,53 @@ fn choose<'a>(
             }
             rows
         });
-    let kept: Vec<f64> = (0..n).map(|i| rows[i] * keeps[i]).collect();
+    let mut kept: Vec<f64> = (0..n).map(|i| rows[i] * keeps[i]).collect();
+    // Each pair of leaves only equalities of bare columns join, as an `ANALYZE`
+    // reads it: each leaf's rows its readable conjuncts keep, keyed by its
+    // columns the pair equates. Every such pair of a join of relations read
+    // whole is asked, so an `ANALYZE` learns each one; a measured pair's rows
+    // are rows, so they count only beside relations counted in rows. Where
+    // read, the share of the product of the two leaves' filtered rows their
+    // join keeps.
+    let filters: Vec<String> = (filters.into_iter())
+        .map(|mut f| {
+            f.sort();
+            f.join(" AND ")
+        })
+        .collect();
+    // `None` where a key column is hidden, which no read names.
+    let operand = |i: usize, j: usize| {
+        Some(JoinOperand {
+            tid: origin[&eq[i][j][0]].0.tid,
+            cols: eq[i][j].iter().map(|&c| name(c)).collect::<Option<_>>()?,
+            filter: filters[i].clone(),
+        })
+    };
+    let mut share = vec![vec![None::<f64>; n]; n];
+    for i in (0..n).filter(|_| whole) {
+        for j in (i + 1..n).filter(|&j| !eq[i][j].is_empty() && !keyless[i][j]) {
+            let (Some(a), Some(b)) = (operand(i, j), operand(j, i)) else {
+                continue;
+            };
+            if let Some(m) = cat.measured_join(&[a, b]).filter(|_| counted) {
+                let s = m.joined / (m.rows[0] * m.rows[1]);
+                (share[i][j], share[j][i]) = (Some(s), Some(s));
+                (kept[i], kept[j]) = (m.rows[0] * unread[i], m.rows[1] * unread[j]);
+            }
+        }
+    }
     // A prefix's size, in rows, once `next` joins it.
     let grown = |set: &[bool], size: f64, next: usize| -> f64 {
         let prefix = || (0..n).filter(move |&i| set[i]);
-        if !prefix().any(|i| linked[next][i]) {
+        if !prefix().any(|i| linked(next, i)) {
             return size * kept[next] * CROSS;
+        }
+        // Joined to the prefix through measured pairs alone.
+        let measured: Option<f64> = (prefix().filter(|&i| linked(next, i)))
+            .map(|i| share[i][next])
+            .product();
+        if let Some(s) = measured {
+            return size * kept[next] * s;
         }
         // The key values the step joins on: as many as a side whose unique key
         // its equalities cover has rows, and no fewer than the smaller side's.
@@ -273,12 +368,13 @@ fn choose<'a>(
         size * kept[next] / distinct
     };
     // The order from `start` — each step the lowest leaf left, or with `greedy`
-    // the one giving the smallest next prefix — and the summed sizes of its
-    // prefixes below its last step, whose output is the join's whatever the order.
-    let walk = |start: usize, greedy: bool| -> (f64, Vec<usize>) {
+    // the one giving the smallest next prefix — with each step's smaller side,
+    // and the summed sizes of its prefixes below its last step, whose output is
+    // the join's whatever the order.
+    let walk = |start: usize, greedy: bool| -> (f64, Vec<(usize, Option<SmallSide>)>) {
         let mut set = vec![false; n];
         set[start] = true;
-        let (mut order, mut size, mut total) = (vec![start], kept[start], 0.0);
+        let (mut order, mut size, mut total) = (vec![(start, None)], kept[start], 0.0);
         while order.len() < n {
             let mut left = (0..n).filter(|&j| !set[j]).map(|j| (grown(&set, size, j), j));
             let (s, j) = match greedy {
@@ -287,11 +383,11 @@ fn choose<'a>(
             }
             .expect("a leaf is left");
             set[j] = true;
-            order.push(j);
-            size = s;
-            if order.len() < n {
+            if order.len() > 1 {
                 total += size;
             }
+            order.push((j, SmallSide::estimated([size, kept[j]])));
+            size = s;
         }
         (total, order)
     };
@@ -304,4 +400,28 @@ fn choose<'a>(
         true => best,
         false => written,
     }
+}
+
+/// What the conjuncts `narrowed` over `n` leaves keep of each, by leaf: bounds
+/// on one column leave one range, which is priced once.
+fn kept_shares(
+    n: usize,
+    narrowed: impl Iterator<Item = (usize, Narrows)>,
+    measured: &impl Fn(ColId) -> ColMeasures,
+) -> Vec<f64> {
+    let mut keeps = vec![1.0f64; n];
+    let mut ranges: FxHashMap<ColId, (usize, f64, f64)> = FxHashMap::default();
+    for (i, narrows) in narrowed {
+        match narrows {
+            Narrows::Share(k) => keeps[i] *= k,
+            Narrows::Within(col, lo, hi) => {
+                let range = ranges.entry(col).or_insert((i, f64::NEG_INFINITY, f64::INFINITY));
+                (range.1, range.2) = (range.1.max(lo), range.2.min(hi));
+            }
+        }
+    }
+    for (&col, &(i, lo, hi)) in &ranges {
+        keeps[i] *= within(measured(col), lo, hi);
+    }
+    keeps
 }

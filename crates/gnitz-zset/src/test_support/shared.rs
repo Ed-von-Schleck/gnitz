@@ -334,7 +334,7 @@ pub fn assert_skips_as_zeroes(drain: impl Fn(u64) -> Vec<Batch>, what: &str) {
 fn join_pair_matches(kind: gnitz_wire::JoinKind, delta_is_right: bool, eq_size: usize, dpk: &[u8], tpk: &[u8]) -> bool {
     match kind {
         gnitz_wire::JoinKind::Cross => true,
-        gnitz_wire::JoinKind::Equi => dpk == tpk,
+        gnitz_wire::JoinKind::Equi { .. } => dpk == tpk,
         gnitz_wire::JoinKind::Range { rel, .. } => {
             if dpk[..eq_size] != tpk[..eq_size] {
                 return false;

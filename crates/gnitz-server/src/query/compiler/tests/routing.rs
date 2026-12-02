@@ -66,7 +66,7 @@ fn rekeyed(c: &mut Circuit, input: NodeId, cols: &[u32]) -> NodeId {
 /// of a cross join's.
 fn routed(kind: JoinKind, key_len: usize) -> usize {
     match kind {
-        JoinKind::Equi => key_len,
+        JoinKind::Equi { .. } => key_len,
         JoinKind::Range { .. } => key_len - 1,
         JoinKind::Cross => 0,
     }
@@ -147,7 +147,7 @@ fn a_joins_sources_relay_only_where_their_matches_are_not_already_local() {
     let cases: [Case; 14] = [
         (
             "the key is the PK sequence both sides are placed by",
-            JoinKind::Equi,
+            JoinKind::EQUI,
             &[0, 1],
             plain,
             [compound; 2],
@@ -155,16 +155,16 @@ fn a_joins_sources_relay_only_where_their_matches_are_not_already_local() {
         ),
         (
             "the permuted PK is not the distribution prefix",
-            JoinKind::Equi,
+            JoinKind::EQUI,
             &[1, 0],
             plain,
             [compound; 2],
             [Keyed, Keyed],
         ),
-        ("a payload key", JoinKind::Equi, &[1], plain, [base; 2], [Keyed, Keyed]),
+        ("a payload key", JoinKind::EQUI, &[1], plain, [base; 2], [Keyed, Keyed]),
         (
             "a replicated partner: the partitioned side joins its full local copy",
-            JoinKind::Equi,
+            JoinKind::EQUI,
             &[1],
             plain,
             [replicated, base],
@@ -172,7 +172,7 @@ fn a_joins_sources_relay_only_where_their_matches_are_not_already_local() {
         ),
         (
             "replicated ⋈ replicated",
-            JoinKind::Equi,
+            JoinKind::EQUI,
             &[1],
             plain,
             [replicated; 2],
@@ -180,7 +180,7 @@ fn a_joins_sources_relay_only_where_their_matches_are_not_already_local() {
         ),
         (
             "a partitioned side clamped to a set needs every row of a key on one worker",
-            JoinKind::Equi,
+            JoinKind::EQUI,
             &[1],
             [false, true],
             [replicated, base],
@@ -188,7 +188,7 @@ fn a_joins_sources_relay_only_where_their_matches_are_not_already_local() {
         ),
         (
             "a replicated side clamps its whole copy on every worker",
-            JoinKind::Equi,
+            JoinKind::EQUI,
             &[1],
             [true, false],
             [replicated, base],
@@ -220,7 +220,7 @@ fn a_joins_sources_relay_only_where_their_matches_are_not_already_local() {
         ),
         (
             "an equi join on the key its sources are placed by",
-            JoinKind::Equi,
+            JoinKind::EQUI,
             &[0],
             plain,
             [base; 2],
@@ -265,7 +265,7 @@ fn a_self_contained_view_keeps_no_route_and_still_validates_its_keys() {
     let joined = |key: &[gnitz_wire::ReindexSlot]| {
         let mut c = Circuit::default();
         let deltas = [7, 9].map(|source| scan_keyed(&mut c, source, key));
-        c.join(deltas, deltas, JoinKind::Equi);
+        c.join(deltas, deltas, JoinKind::EQUI);
         c
     };
     let base = Source::from(make_schema_u64_i64());
@@ -285,6 +285,88 @@ fn a_self_contained_view_keeps_no_route_and_still_validates_its_keys() {
     assert!(refused.starts_with("source 7 scatter key"), "{refused}");
 }
 
+/// A join whose sizes are stated broadcasts its small side where that keeps
+/// less than meeting on the key's owner: the large side a table re-keyed onto
+/// leading columns of its PK, which its store holds by another key, and the
+/// small side under `1 / (workers - 1)` of it. Its large side's store is then
+/// its integral.
+#[test]
+fn a_join_broadcasts_its_small_side_where_the_large_ones_store_is_its_integral() {
+    use Route::{Broadcast, Keyed, Stays};
+    use gnitz_store::relation::RelationKind::BaseTable;
+    let small = Source::from(u64_pk_schema(&[SchemaColumn::new(TypeCode::U64, false)]));
+    // Compound PK (a, b) at columns 0, 1, joined on `a`; column 2 is payload.
+    let large = Source::from(pk_payload_schema(&[TypeCode::U64; 2]));
+    let by_a = large.placed(Placement::keyed(&large.schema, 1));
+    let joined = |sizes: [f64; 2]| {
+        let mut c = Circuit::default();
+        let small_key = self_typed_slots(&small.schema, &[1]);
+        let large_key = self_typed_slots(&large.schema, &[0]);
+        let s = c.input_scattered(7, ReadBound::None, Some(small_key.clone())).unwrap();
+        let l = c.input_scattered(9, ReadBound::None, Some(large_key.clone())).unwrap();
+        let keyed = [
+            c.map_reindex(s, &small_key, &[0], NullKeys::Keep),
+            c.map_reindex(l, &large_key, &[2], NullKeys::Keep),
+        ];
+        c.join(
+            keyed,
+            keyed,
+            JoinKind::Equi {
+                small: gnitz_wire::SmallSide::estimated(sizes),
+            },
+        );
+        c
+    };
+    type Case = (&'static str, Slot, Source, [f64; 2], [Route; 2]);
+    let cases: [Case; 5] = [
+        (
+            "a small side",
+            Slot::new(0, 4),
+            large,
+            [10.0, 1000.0],
+            [Broadcast, Stays],
+        ),
+        (
+            "a side over a third of the other at four workers",
+            Slot::new(0, 4),
+            large,
+            [400.0, 1000.0],
+            [Keyed, Keyed],
+        ),
+        (
+            "a side a tenth of the other at sixteen",
+            Slot::new(0, 16),
+            large,
+            [100.0, 1000.0],
+            [Keyed, Keyed],
+        ),
+        (
+            "a large side placed by the join key",
+            Slot::new(0, 4),
+            by_a,
+            [10.0, 1000.0],
+            [Keyed, Stays],
+        ),
+        ("one worker", Slot::SOLO, large, [10.0, 1000.0], [Stays, Stays]),
+    ];
+    for (why, slot, large, sizes, want) in cases {
+        let (registry, _dir) = tables_at(slot, [(7, BaseTable, small), (9, BaseTable, large)]);
+        assert_eq!(routes(&routing(&joined(sizes), &registry).unwrap()), want, "{why}");
+    }
+    // Stated the other way round, the sizes pick the other side.
+    let (registry, _dir) = tables_at(Slot::new(0, 4), [(7, BaseTable, small), (9, BaseTable, large)]);
+    assert_eq!(
+        routes(&routing(&joined([1000.0, 10.0]), &registry).unwrap()),
+        [Keyed, Keyed],
+        "a small side whose partner is no PK prefix"
+    );
+    // The broadcast plan compiles, its large side's integral the table's store.
+    let plan = compile(&joined([10.0, 1000.0]), &registry, false).unwrap();
+    let reads_9 =
+        (plan.vm.ops()).any(|op| matches!(op, crate::query::vm::Op::JoinDT { trace: Integral::Relation(9), .. }));
+    assert!(reads_9, "the large side's integral is its table's store");
+}
+
 /// A source is routed by the slots it states: a range join's sides state its
 /// key's equality prefix, and an equi join's the whole key.
 #[test]
@@ -292,7 +374,7 @@ fn a_source_routes_by_the_prefix_of_its_key_it_states() {
     for (kind, key, routed) in [
         (RANGE, &[3, 4][..], &[3][..]),
         (RANGE, &[2, 3, 4], &[2, 3]),
-        (JoinKind::Equi, &[3, 4], &[3, 4]),
+        (JoinKind::EQUI, &[3, 4], &[3, 4]),
     ] {
         let ext = of_four([(7, wide_schema()), (9, wide_schema())]);
         let meta = join_meta_in(kind, key, [false; 2], &ext);
@@ -333,7 +415,7 @@ fn a_source_routes_by_the_one_key_it_states() {
     let source = scattered(&mut c, 10, &[2]);
     let delta = rekeyed(&mut c, source, &[2]);
     let again = rekeyed(&mut c, source, &[2]);
-    let joined = c.join([delta, again], [delta, again], JoinKind::Equi);
+    let joined = c.join([delta, again], [delta, again], JoinKind::EQUI);
     let other = scan(&mut c, 20);
     c.union(joined, other);
     let ext = of_four([(10, wide_schema()), (20, wide_schema())]);
@@ -353,7 +435,7 @@ fn a_circuit_routing_cannot_stand_behind_is_rejected() {
             |c: &mut Circuit| {
                 let source = scan(c, 7);
                 let delta = rekeyed(c, source, &[1]);
-                join_with_own_trace(c, delta, JoinKind::Equi);
+                join_with_own_trace(c, delta, JoinKind::EQUI);
             },
             "source 7 feeds a join and states no scatter key",
         ),
@@ -361,7 +443,7 @@ fn a_circuit_routing_cannot_stand_behind_is_rejected() {
         (
             |c: &mut Circuit| {
                 let delta = scan_keyed(c, 7, &[(9, TypeCode::I64)]);
-                join_with_own_trace(c, delta, JoinKind::Equi);
+                join_with_own_trace(c, delta, JoinKind::EQUI);
             },
             "source 7 scatter key",
         ),
@@ -436,7 +518,7 @@ fn a_view_is_placed_by_where_its_circuit_leaves_its_rows() {
             "a join carries no shard and still re-keys",
             |c| {
                 let deltas = [7, 9].map(|s| scan_keyed(c, s, &[(3, I64)]));
-                c.join(deltas, deltas, JoinKind::Equi);
+                c.join(deltas, deltas, JoinKind::EQUI);
             },
             [clustered; 2],
             Placement::Keyed { dist_stride: 8 },
@@ -456,7 +538,7 @@ fn a_view_is_placed_by_where_its_circuit_leaves_its_rows() {
                 let a = c.input_scattered(7, ReadBound::None, Some(vec![(3, I64)])).unwrap();
                 let da = reindex(c, a, &[(3, I64)]);
                 let db = scan_keyed(c, 9, &[(3, I64)]);
-                c.join([da, db], [da, db], JoinKind::Equi);
+                c.join([da, db], [da, db], JoinKind::EQUI);
                 c.filter(a, predicate(3));
             },
             [clustered; 2],
@@ -500,7 +582,7 @@ fn a_view_is_placed_by_where_its_circuit_leaves_its_rows() {
             "a join beside a replicated partner leaves each match on the other side's worker",
             |c| {
                 let deltas = [7, 9].map(|s| scan_keyed(c, s, &[(3, I64)]));
-                c.join(deltas, deltas, JoinKind::Equi);
+                c.join(deltas, deltas, JoinKind::EQUI);
             },
             [replicated, clustered],
             Placement::Local,
@@ -509,7 +591,7 @@ fn a_view_is_placed_by_where_its_circuit_leaves_its_rows() {
             "a shard behind that join moves its rows to the view's own key",
             |c| {
                 let deltas = [7, 9].map(|s| scan_keyed(c, s, &[(3, I64)]));
-                let j = c.join(deltas, deltas, JoinKind::Equi);
+                let j = c.join(deltas, deltas, JoinKind::EQUI);
                 c.shard(j);
             },
             [replicated, clustered],
@@ -564,7 +646,7 @@ fn u64_slots(cols: &[u32]) -> Vec<gnitz_wire::ReindexSlot> {
 /// `[key, 7.0, 9.0]`, each row on its key's owner.
 fn equi_on_3(c: &mut Circuit) -> NodeId {
     let deltas = [7, 9].map(|s| scan_keyed(c, s, &u64_slots(&[3])));
-    c.join(deltas, deltas, JoinKind::Equi)
+    c.join(deltas, deltas, JoinKind::EQUI)
 }
 
 /// A client circuit that leaves its rows off their key's owner registers a
@@ -670,7 +752,7 @@ fn an_operator_over_rows_its_key_does_not_co_locate_is_refused() {
                 let a = c.input_scattered(7, ReadBound::None, Some(u64_slots(&[2]))).unwrap();
                 let a = c.map_reindex(a, &u64_slots(&[3]), &[0], NullKeys::Keep);
                 let b = scan_keyed(c, 9, &u64_slots(&[3]));
-                c.join([a, b], [a, b], JoinKind::Equi);
+                c.join([a, b], [a, b], JoinKind::EQUI);
             },
             "join: a term's operands are not co-located by its key",
         ),

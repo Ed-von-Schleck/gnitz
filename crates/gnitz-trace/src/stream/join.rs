@@ -99,7 +99,7 @@ impl JoinPlan {
             .rekeys_onto_pk_prefix()
             .ok_or("join: the trace is not its source re-keyed onto leading primary-key columns")?;
         Self::new(
-            JoinKind::Equi,
+            JoinKind::EQUI,
             delta_is_right,
             delta,
             rekey.output_schema(),
@@ -140,7 +140,7 @@ impl JoinPlan {
             false => delta.num_payload_cols(),
         };
         let walk = match kind {
-            JoinKind::Equi => {
+            JoinKind::Equi { .. } => {
                 same_pk_types(delta, trace)?;
                 Walk::Equi { trace_ordered }
             }

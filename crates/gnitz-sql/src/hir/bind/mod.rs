@@ -510,7 +510,7 @@ pub(super) fn bind_select(
                         std::mem::take(&mut on),
                         Vec::new(),
                     )?;
-                    leaves.push(RelExpr::join(cx.ids, prefix, right, kind, step_on)?);
+                    leaves.push(RelExpr::join(cx.ids, prefix, right, kind, step_on, None)?);
                 }
             }
         }
@@ -573,7 +573,7 @@ pub(super) fn bind_select(
     let (reading, plain) = (preds.into_iter()).partition(|p| p.any_ref(|id| subs.iter().any(|s| s.produces(*id))));
     let mut left = reorder::build(cx.cat, cx.ids, leaves, on, plain)?;
     if let Some((clock, conj)) = clock {
-        left = RelExpr::join(cx.ids, left, clock, JoinType::Inner, Vec::new())?;
+        left = RelExpr::join(cx.ids, left, clock, JoinType::Inner, Vec::new(), None)?;
         left = RelExpr::filter(cx.ids, left, vec![conj])?;
         require_keyed_clock(&left, stmt)?;
     }

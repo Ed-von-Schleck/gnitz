@@ -11,7 +11,7 @@ fn sample(op: Opcode) -> OpNode {
         Opcode::Filter => OpNode::Filter(vec![1, 2, 3, 4]),
         Opcode::Negate => OpNode::Negate,
         Opcode::Union => OpNode::Union,
-        Opcode::JoinEqui => OpNode::Join(JoinKind::Equi),
+        Opcode::JoinEqui => OpNode::Join(JoinKind::Equi { small: SmallSide::estimated([3.0, 0.5]) }),
         Opcode::JoinRange => OpNode::Join(JoinKind::range(RangeRel::Le)),
         Opcode::JoinCross => OpNode::Join(JoinKind::Cross),
         // Every aggregate, at a distinct source column.
@@ -215,7 +215,7 @@ fn each_opcode_cell_refuses_every_perturbation() {
 #[test]
 fn the_cell_layout_is_pinned_to_its_version() {
     let cells: Vec<u8> = Opcode::ALL.iter().flat_map(|&op| wired(sample(op)).encode()).collect();
-    assert_eq!((CIRCUIT_VERSION, crate::checksum(&cells)), (24, 0xdb33_d4bc_0c0b_3180));
+    assert_eq!((CIRCUIT_VERSION, crate::checksum(&cells)), (25, 0xe130_1473_dc78_4b55));
 }
 
 /// Every framing guard, against the forgery that trips it.

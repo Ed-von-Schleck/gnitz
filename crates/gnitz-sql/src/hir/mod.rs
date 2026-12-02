@@ -24,7 +24,7 @@ use crate::error::GnitzSqlError;
 use crate::ir::{BExpr, BinOp, F64Bits, LeafTyping};
 use gnitz_core::{PlannedView, RelDescriptor, Schema};
 use gnitz_wire::AggFunc as WireAggFunc;
-use gnitz_wire::{ColType, ColumnDef, RangeRel, ReduceKind, TypeCode, WeightSlots};
+use gnitz_wire::{ColType, ColumnDef, RangeRel, ReduceKind, SmallSide, TypeCode, WeightSlots};
 use std::borrow::Cow;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -700,6 +700,9 @@ pub(crate) struct JoinClass {
     pub eq: Vec<KeyPair>,
     /// The range pair and its relation, canonicalized left-to-right.
     pub range: Option<(KeyPair, RangeRel)>,
+    /// The side the join order estimated the smaller: an INNER step it built's,
+    /// and none other's.
+    pub small: Option<SmallSide>,
 }
 
 /// Which physical join a step's keys call for. A pure range join has an empty

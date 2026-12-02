@@ -2,9 +2,9 @@
 //! and the engine compiles, the graph they make up, and the codec that lays a
 //! whole circuit out as one catalog cell.
 
-use crate::codec::{Reader, Writer, decode_all};
+use crate::codec::{Reader, Wire, Writer, decode_all};
 use crate::operator::{ComputeMap, GroupAggs, OrderKey, WeightSlots, col_list, order_keys};
-use crate::{MAX_COLUMNS, TypeCode};
+use crate::{MAX_COLUMNS, MAX_WORKERS, TypeCode};
 
 // ---------------------------------------------------------------------------
 // Circuit opcodes
@@ -48,7 +48,7 @@ wire_enum! {
 
 /// The layout of a `CIRCUIT_TAB` cell ([`Circuit::encode`]), folded into
 /// [`crate::SYS_SCHEMA_DIGEST`].
-pub(crate) const CIRCUIT_VERSION: u8 = 24;
+pub(crate) const CIRCUIT_VERSION: u8 = 25;
 
 // ---------------------------------------------------------------------------
 // Typed circuit-node representation
@@ -108,7 +108,9 @@ impl RangeRel {
 /// opcode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JoinKind {
-    Equi,
+    /// Equal-key join. Its small side, where a planner states one, decides
+    /// how its rows meet, never which.
+    Equi { small: Option<SmallSide> },
     /// Non-equi (range) join: the probe is an ordered half-open range walk over
     /// the trace instead of an equal-key seek. Every key column but the last is
     /// matched for equality; `rel` relates the last.
@@ -126,6 +128,9 @@ pub enum JoinKind {
 }
 
 impl JoinKind {
+    /// The equal-key join stating no small side.
+    pub const EQUI: JoinKind = JoinKind::Equi { small: None };
+
     /// The range join relating the last key column by `rel`, no side a clock.
     pub const fn range(rel: RangeRel) -> JoinKind {
         JoinKind::Range { rel, clock: None }
@@ -137,6 +142,51 @@ wire_enum! {
     pub enum JoinSide: u8 {
         Left = 0,
         Right = 1,
+    }
+}
+
+/// The SQL side of a join a planner estimated the smaller, and the most
+/// workers at which each keeping that side's whole integral keeps less than
+/// meeting both sides on the join key's owner: `workers - 1` copies of the
+/// small side under the large one's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SmallSide {
+    pub side: JoinSide,
+    /// In `2..=MAX_WORKERS`: a bound at or past the most workers a server runs
+    /// is that most, so a plan states one bound however much smaller the side is.
+    pub workers: u8,
+}
+
+impl SmallSide {
+    /// The smaller of sides estimated at `[left, right]`, in any unit the two
+    /// share; `None` where neither is small enough to pay at two workers, or
+    /// either estimate is no positive, finite size.
+    pub fn estimated(sizes: [f64; 2]) -> Option<SmallSide> {
+        let [l, r] = sizes;
+        if !sizes.iter().all(|s| s.is_finite() && *s > 0.0) {
+            return None;
+        }
+        let (side, ratio) = match l <= r {
+            true => (JoinSide::Left, r / l),
+            false => (JoinSide::Right, l / r),
+        };
+        // `workers - 1 < ratio`, for a whole number of workers.
+        let workers = ratio.ceil().min(MAX_WORKERS as f64) as u8;
+        (workers >= 2).then_some(SmallSide { side, workers })
+    }
+}
+
+impl Wire for SmallSide {
+    fn write(&self, w: &mut Writer) {
+        w.put(&self.side).u8(self.workers);
+    }
+    fn read(r: &mut Reader) -> Result<Self, String> {
+        let side = r.get()?;
+        let workers = r.u8()?;
+        match (2..=MAX_WORKERS).contains(&usize::from(workers)) {
+            true => Ok(SmallSide { side, workers }),
+            false => Err(format!("a join's small side pays at {workers} workers")),
+        }
     }
 }
 
@@ -328,7 +378,7 @@ impl OpNode {
             OpNode::WeightClamp(ClampKind::PositivePart) => w.put(&Opcode::PositivePart),
             OpNode::Reduce { group, kind } => w.put(&Opcode::Reduce).put(kind).put(group),
             OpNode::Join(kind) => match kind {
-                JoinKind::Equi => w.put(&Opcode::JoinEqui),
+                JoinKind::Equi { small } => w.put(&Opcode::JoinEqui).put(small),
                 JoinKind::Range { rel, clock } => w.put(&Opcode::JoinRange).put(rel).put(clock),
                 JoinKind::Cross => w.put(&Opcode::JoinCross),
             },
@@ -377,7 +427,7 @@ impl OpNode {
                 let kind = r.get()?;
                 OpNode::Reduce { group: r.get()?, kind }
             }
-            Opcode::JoinEqui => OpNode::Join(JoinKind::Equi),
+            Opcode::JoinEqui => OpNode::Join(JoinKind::Equi { small: r.get()? }),
             Opcode::JoinRange => OpNode::Join(JoinKind::Range { rel: r.get()?, clock: r.get()? }),
             Opcode::JoinCross => OpNode::Join(JoinKind::Cross),
             Opcode::ExchangeShard => OpNode::ExchangeShard,
