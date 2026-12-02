@@ -12,7 +12,7 @@ use crate::access::candidates;
 use crate::error::GnitzSqlError;
 use crate::ir::{BExpr, BoundExpr};
 use gnitz_core::RelDescriptor;
-use gnitz_wire::{Circuit, NodeId, ReadBound, ReindexSlot};
+use gnitz_wire::{Circuit, ColSlot, NodeId, ReadBound};
 use std::borrow::Cow;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -145,7 +145,7 @@ pub(super) enum Head {
     Source {
         tid: u64,
         catalog: Option<Arc<RelDescriptor>>,
-        scatter: Option<Vec<ReindexSlot>>,
+        scatter: Option<Vec<ColSlot>>,
     },
     /// A node the circuit already holds.
     Node(NodeId),
@@ -169,7 +169,7 @@ impl Spine<'_> {
         self,
         cb: &mut Circuit,
         top: Relabel,
-        scatter: Option<Vec<ReindexSlot>>,
+        scatter: Option<Vec<ColSlot>>,
     ) -> Result<(NodeId, Frame), GnitzSqlError> {
         let Spine { seg, levels } = self;
         let SegInput { tid, catalog, frame, .. } = seg;
@@ -238,7 +238,6 @@ fn settle(cb: &mut Circuit, head: Head, frame: &Frame, conjuncts: Vec<BoundExpr>
                     })
             });
             cb.input_scattered(tid, bound.unwrap_or(ReadBound::None), scatter)
-                .map_err(GnitzSqlError::rejected)?
         }
     };
     Ok(

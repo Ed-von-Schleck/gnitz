@@ -328,7 +328,7 @@ fn top_n_view(engine: &mut CatalogEngine, t: u64, group: &[u32], limit: u64) -> 
     let mut circuit = Circuit::default();
     let scan = circuit.input_delta(t, ReadBound::None);
     let slots = WeightSlots { skip: 0, keep: limit };
-    circuit.top_n(scan, group, &order, slots);
+    circuit.top_n(scan, group.to_vec(), order.to_vec(), slots);
     let schema = engine.registry.relation(t).map(Relation::schema).unwrap();
     let out = *gnitz_trace::stream::OrderedPlan::top_n(&schema, group, &order, slots)
         .unwrap()
@@ -395,7 +395,7 @@ fn window_bulk_view_tick_bench() {
         circuit.window(
             scan,
             GroupAggs { group_cols: vec![1], aggs: aggs.to_vec() },
-            &order,
+            order.to_vec(),
             (true, false),
         );
         let schema = engine.registry.relation(t).map(Relation::schema).unwrap();

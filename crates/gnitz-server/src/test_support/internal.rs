@@ -190,11 +190,7 @@ pub fn negate_chain(source: u64, n: usize) -> Circuit {
 
 /// A copy of `cols`, each a source column and its type, into non-null payload
 /// slots under `input`'s PK.
-pub fn map_copy(
-    circuit: &mut Circuit,
-    input: gnitz_wire::NodeId,
-    cols: &[gnitz_wire::ReindexSlot],
-) -> gnitz_wire::NodeId {
+pub fn map_copy(circuit: &mut Circuit, input: gnitz_wire::NodeId, cols: &[gnitz_wire::ColSlot]) -> gnitz_wire::NodeId {
     let sources: Vec<u32> = cols.iter().map(|&(c, _)| c).collect();
     let slots = cols.iter().map(|&(_, tc)| (tc, false)).collect();
     circuit.map_expr(input, gnitz_expr::LogicalProgram::copy_cols(&sources).to_map(slots))
@@ -206,17 +202,15 @@ pub fn map_copy(
 pub fn scan_routed(
     circuit: &mut Circuit,
     source: u64,
-    key: &[gnitz_wire::ReindexSlot],
+    key: &[gnitz_wire::ColSlot],
     routed: usize,
 ) -> gnitz_wire::NodeId {
-    let scan = circuit
-        .input_scattered(source, gnitz_wire::ReadBound::None, Some(key[..routed].to_vec()))
-        .unwrap();
-    circuit.map_reindex(scan, key, &[0], gnitz_wire::NullKeys::Keep)
+    let scan = circuit.input_scattered(source, gnitz_wire::ReadBound::None, Some(key[..routed].to_vec()));
+    circuit.map_reindex(scan, key.to_vec(), vec![0], gnitz_wire::NullKeys::Keep)
 }
 
 /// [`scan_routed`] by the whole of `key`.
-pub fn scan_keyed(circuit: &mut Circuit, source: u64, key: &[gnitz_wire::ReindexSlot]) -> gnitz_wire::NodeId {
+pub fn scan_keyed(circuit: &mut Circuit, source: u64, key: &[gnitz_wire::ColSlot]) -> gnitz_wire::NodeId {
     scan_routed(circuit, source, key, key.len())
 }
 
@@ -258,12 +252,12 @@ pub fn left_join_circuit(a: u64, b: u64, key: u32) -> (Circuit, gnitz_wire::Node
     let b_key = [(1, TypeCode::U64)];
     // `b` first: a backfill feeds the sources in scan order, and `a`'s rows are
     // then null-filled against a `b` that is already there.
-    let sb = c.input_scattered(b, ReadBound::None, Some(b_key.to_vec())).unwrap();
-    let sa = c.input_scattered(a, ReadBound::None, Some(a_key.to_vec())).unwrap();
-    let rb = c.map_reindex(sb, &b_key, &[2], NullKeys::Drop);
-    let ra = c.map_reindex(sa, &a_key, &[0, 1, 2], NullKeys::Drop);
+    let sb = c.input_scattered(b, ReadBound::None, Some(b_key.to_vec()));
+    let sa = c.input_scattered(a, ReadBound::None, Some(a_key.to_vec()));
+    let rb = c.map_reindex(sb, b_key.to_vec(), vec![2], NullKeys::Drop);
+    let ra = c.map_reindex(sa, a_key.to_vec(), vec![0, 1, 2], NullKeys::Drop);
     let all = match key == 2 {
-        true => c.map_reindex(sa, &a_key, &[0, 1, 2], NullKeys::Keep),
+        true => c.map_reindex(sa, a_key.to_vec(), vec![0, 1, 2], NullKeys::Keep),
         false => ra,
     };
     let inner = c.join([ra, rb], [ra, rb], JoinKind::EQUI);
@@ -271,7 +265,7 @@ pub fn left_join_circuit(a: u64, b: u64, key: u32) -> (Circuit, gnitz_wire::Node
     let set = c.distinct(keys);
     let matched = c.join([ra, set], [ra, set], JoinKind::EQUI);
     let nu = c.difference(all, matched);
-    let filled = c.null_extend(nu, &[TypeCode::U64], false);
+    let filled = c.null_extend(nu, vec![TypeCode::U64], false);
     c.union(filled, inner);
     (c, ra)
 }

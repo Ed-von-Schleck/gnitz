@@ -28,7 +28,7 @@ impl ScatterPlan {
     }
 
     /// An equi-join key, keyed by the `_join_pk` a reindex `Map` packs from `slots`.
-    pub fn join(schema: &SchemaDescriptor, slots: &[gnitz_wire::ReindexSlot]) -> Result<Self, String> {
+    pub fn join(schema: &SchemaDescriptor, slots: &[gnitz_wire::ColSlot]) -> Result<Self, String> {
         let route = match GroupKey::packed(KeyPacker::new(schema, slots)?) {
             Ok(key) => Route::Key(key),
             Err(wide) => Route::WidePacked(wide),

@@ -13,7 +13,7 @@ use crate::rules::reject_arity;
 use gnitz_core::Schema;
 use gnitz_expr::LogicalProgram;
 use gnitz_wire::{AggDescriptor, AggFunc as WireAggFunc, GroupAggs, JoinKind, ReduceKind};
-use gnitz_wire::{Circuit, ColumnDef, NodeId, NullKeys, RangeRel, ReindexSlot, SmallSide, TypeCode};
+use gnitz_wire::{Circuit, ColSlot, ColumnDef, NodeId, NullKeys, RangeRel, SmallSide, TypeCode};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -44,7 +44,7 @@ fn out_key(plan: JoinPlan, kind: JoinType) -> OutKey {
 }
 
 /// `schema`'s PK as a reindex key: each column at its key slot's type.
-fn pk_slots(schema: &Schema) -> Vec<ReindexSlot> {
+fn pk_slots(schema: &Schema) -> Vec<ColSlot> {
     (schema.pk_cols().iter())
         .map(|&c| (c, schema.columns()[c as usize].ty.tc.reindex_output_type()))
         .collect()
@@ -144,7 +144,7 @@ pub(super) fn lower_join_view(
                 let o_tcs: Vec<TypeCode> = sides[1 - p].kept_defs().map(|c| c.ty.tc).collect();
                 let mut fill = match o_tcs.is_empty() {
                     true => nu,
-                    false => cb.null_extend(nu, &o_tcs, p == 1),
+                    false => cb.null_extend(nu, o_tcs, p == 1),
                 };
                 if matches!(out_key, OutKey::PairPk) {
                     fill = rekey_pinned(&mut cb, fill, sides[p].pk.len(), &sides);
@@ -241,7 +241,7 @@ fn emit_join_inputs(
     // reads two distinct sources, one delta per epoch: a right side over the left's
     // source is re-read as a second relation. A side cut here reads a fresh segment,
     // so it collides with nothing.
-    let mut keys: [Vec<ReindexSlot>; 2] = Default::default();
+    let mut keys: [Vec<ColSlot>; 2] = Default::default();
     for i in 0..2 {
         let collides = i == 1 && spines[0].seg.tid == spines[1].seg.tid;
         keys[i] = match scatter(&spines[i], i).filter(|_| !collides) {
@@ -299,10 +299,10 @@ struct JoinSide {
     keep: Vec<u32>,
     /// The join key, [`JoinClass::key_cols`] order: each column as a `frame` slot,
     /// typed at its pair's common type.
-    key: Vec<ReindexSlot>,
+    key: Vec<ColSlot>,
     /// The source PK as a reindex key, each column at its key slot's type. A side
     /// the output key packs a PK out of keeps it at the front of `keep`.
-    pk: Vec<ReindexSlot>,
+    pk: Vec<ColSlot>,
     /// Rows unique on this join's equality columns, so a row of the other side
     /// matches at most one.
     unique: bool,
@@ -324,12 +324,12 @@ impl JoinSide {
 
     /// This side's input re-keyed onto its join key, carrying the kept payload.
     fn on_key(&self, cb: &mut Circuit, nulls: NullKeys) -> NodeId {
-        cb.map_reindex(self.input, &self.key, &self.keep, nulls)
+        cb.map_reindex(self.input, self.key.clone(), self.keep.clone(), nulls)
     }
 
     /// This side's input re-keyed onto its source's PK, carrying the kept payload.
     fn on_pk(&self, cb: &mut Circuit) -> NodeId {
-        cb.map_reindex(self.input, &self.pk, &self.keep, NullKeys::Keep)
+        cb.map_reindex(self.input, self.pk.clone(), self.keep.clone(), NullKeys::Keep)
     }
 }
 
@@ -437,7 +437,7 @@ fn rekey_pinned(cb: &mut Circuit, node: NodeId, lead: usize, sides: &[JoinSide])
         at += s.keep.len();
     }
     let keep: Vec<u32> = (lead as u32..at as u32).collect();
-    cb.map_reindex(node, &key, &keep, NullKeys::Keep)
+    cb.map_reindex(node, key, keep, NullKeys::Keep)
 }
 
 // ── Equi emission ───────────────────────────────────────────────────────────────
@@ -571,7 +571,7 @@ fn emit_pure_range(cb: &mut Circuit, op: RangeRel, kind: JoinType, sides: &[Join
     let at = a.keep.iter().position(|&c| c == range_slot);
     let at = npk + at.expect("the keep rule keeps a pure range's range column");
     let keep: Vec<u32> = (npk as u32..(npk + a.keep.len()) as u32).collect();
-    let int_a = cb.map_reindex(owned, &[(at as u32, range_tc)], &keep, NullKeys::Drop);
+    let int_a = cb.map_reindex(owned, vec![(at as u32, range_tc)], keep, NullKeys::Drop);
     let reindex_b = b.on_key(cb, NullKeys::Drop);
     // A LEFT join's pair terms integrate A's owned slice, which its ν subtracts
     // from; each pair lands on `[pair-PK, kept-A, kept-B]`.
@@ -630,7 +630,7 @@ fn threshold(cb: &mut Circuit, side_a: &JoinSide, reindex_b: NodeId, int_a: Node
     let red = cb.reduce(keys, agg, ReduceKind::Local);
     // `m` is a MIN/MAX of B's non-NULL range keys, so never NULL, and is typed as
     // the range pair's common type, which A's range key also carries.
-    let reindex_m = cb.map_reindex(red, &[(1, side_a.key[0].1)], &[], NullKeys::Keep);
+    let reindex_m = cb.map_reindex(red, vec![(1, side_a.key[0].1)], vec![], NullKeys::Keep);
     // `m` carries no payload, so both terms are `[_join_pk, A]`.
     let deltas = [int_a, reindex_m];
     let matched = cb.join(deltas, deltas, JoinKind::range(op));

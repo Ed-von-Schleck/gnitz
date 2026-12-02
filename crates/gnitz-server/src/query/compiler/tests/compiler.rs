@@ -61,12 +61,12 @@ fn global(op: AggFunc) -> GroupAggs {
 
 const SUM: Stage = |c, a| c.reduce(a, global(AggFunc::Sum), ReduceKind::Aggregate);
 const MIN: Stage = |c, a| c.reduce(a, global(AggFunc::Min), ReduceKind::Aggregate);
-const TOP_N: Stage = |c, a| c.top_n(a, &[], &BY_COL1, WeightSlots { skip: 5, keep: 10 });
+const TOP_N: Stage = |c, a| c.top_n(a, vec![], BY_COL1.to_vec(), WeightSlots { skip: 5, keep: 10 });
 const WINDOW: Stage = |c, a| {
     c.window(
         a,
         GroupAggs { group_cols: vec![], aggs: vec![] },
-        &BY_COL1,
+        BY_COL1.to_vec(),
         (true, false),
     )
 };

@@ -241,7 +241,7 @@ pub(super) fn check_batch_shape(family: SysFamily, batch: &Batch) -> Result<Vec<
 
 /// The relations the live rows of `circuits`, rows of `_system.circuits`, scan,
 /// a relation once per circuit scanning it. A row that does not decode is
-/// skipped: the precheck refuses a client's write over it.
+/// skipped: its view's register hook refuses it, and the write is undone.
 pub(crate) fn circuit_sources(circuits: &Batch) -> Vec<u64> {
     let mut sources = Vec::new();
     for i in circuits.live_rows() {

@@ -1,7 +1,7 @@
 //! The tick schedule: the steps a run takes over the view-dependency graph.
 
 use super::*;
-use gnitz_wire::ReindexSlot;
+use gnitz_wire::ColSlot;
 
 /// One edge of a tick's schedule: `producer`'s output feeds `view`.
 #[derive(Clone, Copy)]
@@ -33,7 +33,7 @@ pub(super) struct RelaySlot {
 /// `(scatter key, folds)` of the round view `view` relays producer `producer`'s
 /// delta by: the key the round's plan is built from, and whether the view folds
 /// what it gathers. `None` where no round relays it.
-pub(super) type RelayKey<'k> = Option<(&'k [ReindexSlot], bool)>;
+pub(super) type RelayKey<'k> = Option<(&'k [ColSlot], bool)>;
 
 /// `edges`, each `(view, producer)`, as one schedule. Sorting puts a view after every
 /// view it reads, because ids ascend along scan edges. `relay_key`: each edge's
@@ -41,7 +41,7 @@ pub(super) type RelayKey<'k> = Option<(&'k [ReindexSlot], bool)>;
 fn schedule<'k>(mut edges: Vec<(u64, u64)>, relay_key: impl Fn(u64, u64) -> RelayKey<'k>) -> Rc<[Step]> {
     edges.sort_unstable();
     // `(producer, key, folds)` of each round.
-    let mut rounds: Vec<(u64, &[ReindexSlot], bool)> = Vec::new();
+    let mut rounds: Vec<(u64, &[ColSlot], bool)> = Vec::new();
     let mut steps: Vec<Step> = edges
         .into_iter()
         .map(|(view, producer)| {

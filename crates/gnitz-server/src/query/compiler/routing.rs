@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use super::*;
-use gnitz_wire::{JoinSide, ReindexSlot, TypeCode};
+use gnitz_wire::{ColSlot, JoinSide, TypeCode};
 
 /// Per-view circuit metadata, derived from one circuit load: every worker routes
 /// its own partitions by it, so no two workers can route one round differently.
@@ -37,7 +37,7 @@ pub(super) struct SourceMeta<'a> {
 struct SourceUse<'c> {
     /// The scatter key its scan states: `(source column, slot type)` slots in
     /// the source relation's own column indices; empty for a broadcast.
-    key: Option<&'c [ReindexSlot]>,
+    key: Option<&'c [ColSlot]>,
     /// The scan's rows reach something other than a join operand.
     outside_join: bool,
     /// They cross a `Distinct`.
@@ -226,9 +226,7 @@ fn broadcast_join(
     if joins.next().is_some() {
         return None;
     }
-    let &[da, db, ia, ib] = circuit.inputs(nid) else {
-        return None;
-    };
+    let [da, db, ia, ib] = circuit.join_inputs(nid);
     let sides = [owner[da]?, owner[db]?];
     // Each side a source this join alone reads, by a stated key, and no
     // worker holds whole.
@@ -320,7 +318,7 @@ impl Dist {
     }
 
     /// Rows sitting by the key `slots` pack.
-    fn on(slots: &[ReindexSlot]) -> Dist {
+    fn on(slots: &[ColSlot]) -> Dist {
         Dist::On(slots.iter().map(|&(col, ty)| KeySlot { cols: vec![col], ty }).collect())
     }
 
@@ -358,7 +356,7 @@ impl Dist {
             return Some(slots.len());
         }
         // At another type, it packs them where the packed key is read in place.
-        let key: Vec<ReindexSlot> = slots.iter().zip(pk).map(|(slot, &c)| (c, slot.ty)).collect();
+        let key: Vec<ColSlot> = slots.iter().zip(pk).map(|(slot, &c)| (c, slot.ty)).collect();
         let plan = ScatterPlan::join(schema, &key).ok()?;
         plan.routes_to_native_owner(Placement::keyed(schema, slots.len()))
             .then_some(slots.len())

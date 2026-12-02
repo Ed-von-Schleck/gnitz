@@ -43,9 +43,7 @@ impl EmitCtx<'_> {
                 (self.regs[origin], Integral::Relation(*source), None)
             }
             OpNode::Join(JoinKind::Equi { .. }) => {
-                let &[da, db, ia, ib] = circuit.inputs(origin) else {
-                    unreachable!("a join is wired on four inputs")
-                };
+                let [da, db, ia, ib] = circuit.join_inputs(origin);
                 // Seeding `da` alone replays `I(da) ⋈ I(db)`, which is the maintained view
                 // only where each delta joins the other's whole integral.
                 if (ia, ib) != (da, db) {

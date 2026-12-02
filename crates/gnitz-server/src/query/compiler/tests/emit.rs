@@ -3,7 +3,7 @@ use crate::query::compiler::fixtures::*;
 use crate::query::vm::Vm;
 use crate::test_support::{make_schema_u64_i64, map_copy, reindexed_on_col1, scan_keyed, self_typed_slots};
 use gnitz_store::relation::RelationKind::{self, BaseTable, Stream};
-use gnitz_wire::{Circuit, JoinKind, ReduceKind, ReindexSlot, TypeCode, WeightSlots};
+use gnitz_wire::{Circuit, ColSlot, JoinKind, ReduceKind, TypeCode, WeightSlots};
 use gnitz_zset::algebra::{Placement, Slot};
 use gnitz_zset::schema::SchemaColumn;
 
@@ -86,26 +86,22 @@ fn ab(a: TypeCode) -> SchemaDescriptor {
 /// `10 ⋈ 11` on `10.a = 11.k`, 11 being `(k | w)`: 10 re-keyed onto `key`, a
 /// `distinct` in between where `distinct`, each side stating as its route the
 /// slots of its key a join of `kind` meets on.
-fn rekeyed_join(c: &mut Circuit, key: &[ReindexSlot], distinct: bool, kind: JoinKind) {
+fn rekeyed_join(c: &mut Circuit, key: &[ColSlot], distinct: bool, kind: JoinKind) {
     use gnitz_wire::{NullKeys, ReadBound};
     // Both sides pack at the one type the pair shares.
     let b_key = [(0, key[0].1)];
-    // A range join's sides meet on all but its last key slot.
-    let routed = |key: &[ReindexSlot]| match kind {
-        JoinKind::Range { .. } => key[..key.len() - 1].to_vec(),
-        _ => key.to_vec(),
-    };
-    let mut a = c.input_scattered(10, ReadBound::None, Some(routed(key))).unwrap();
-    let b = c.input_scattered(11, ReadBound::None, Some(routed(&b_key))).unwrap();
+    let routed = |key: &[ColSlot]| key[..kind.equal_slots(key.len())].to_vec();
+    let mut a = c.input_scattered(10, ReadBound::None, Some(routed(key)));
+    let b = c.input_scattered(11, ReadBound::None, Some(routed(&b_key)));
     if distinct {
         a = c.distinct(a);
     }
-    let ra = c.map_reindex(a, key, &[1, 2], NullKeys::Drop);
-    let rb = c.map_reindex(b, &b_key, &[1], NullKeys::Drop);
+    let ra = c.map_reindex(a, key.to_vec(), vec![1, 2], NullKeys::Drop);
+    let rb = c.map_reindex(b, b_key.to_vec(), vec![1], NullKeys::Drop);
     c.join([ra, rb], [ra, rb], kind);
 }
 
-const A: [ReindexSlot; 1] = [(0, TypeCode::U64)];
+const A: [ColSlot; 1] = [(0, TypeCode::U64)];
 const ON_A: Build = |c| rekeyed_join(c, &A, false, JoinKind::EQUI);
 
 /// An integral is read off its source table exactly where the table's store
@@ -383,7 +379,8 @@ fn a_delta_is_relayed_only_where_it_is_not_already_in_place() {
             |c| {
                 scan(c, 9);
                 let a = scan(c, 7);
-                c.map_hash_row(a, &self_typed_slots(&make_schema_u64_i64(), &[1]));
+                let hashed = c.map_hash_row(a, self_typed_slots(&make_schema_u64_i64(), &[1]));
+                c.shard(hashed);
             },
             (0, 1),
         ),
@@ -485,10 +482,7 @@ fn the_output_exchange_is_skipped_only_where_its_input_sits_by_its_key() {
         (
             "a reindex re-keys the PK",
             pk_last,
-            |c, n| {
-                let key = [(0, TypeCode::I64)];
-                c.map_reindex(n, &key, &[0], gnitz_wire::NullKeys::Keep)
-            },
+            |c, n| c.map_reindex(n, vec![(0, TypeCode::I64)], vec![0], gnitz_wire::NullKeys::Keep),
             &[0],
             false,
         ),
@@ -590,7 +584,8 @@ fn a_clamp_reads_its_sources_where_they_hold_its_history() {
             |c| {
                 let [a, b] = [10, 11].map(|s| {
                     let leaf = scan(c, s);
-                    c.map_hash_row(leaf, &[(0, TypeCode::U64), (2, TypeCode::U64)])
+                    let hashed = c.map_hash_row(leaf, vec![(0, TypeCode::U64), (2, TypeCode::U64)]);
+                    c.shard(hashed)
                 });
                 c.positive_diff(a, b);
             },
@@ -677,7 +672,7 @@ fn a_scan_reads_the_columns_its_readers_name() {
             |c| {
                 let a = scan(c, 10);
                 let by = gnitz_wire::OrderKey { col: 1, desc: false, nulls_first: false };
-                c.top_n(a, &[4], &[by], WeightSlots { skip: 0, keep: 3 });
+                c.top_n(a, vec![4], vec![by], WeightSlots { skip: 0, keep: 3 });
             },
             0b11111,
         ),

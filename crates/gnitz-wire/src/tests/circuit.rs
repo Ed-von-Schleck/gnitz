@@ -306,8 +306,6 @@ fn decode_accepts_a_circuit_at_the_node_cap() {
 
 /// What holds of an operator under every schema, and an input naming a node not
 /// yet pushed, is `push`'s, so a built node and a decoded one are refused alike.
-/// An input count off the operator's arity is refused when built; a cell cannot
-/// spell one, its operator fixing how many inputs it reads.
 #[test]
 fn push_refuses_a_malformed_operator_built_or_decoded() {
     let keyless = OpNode::Map(MapKind::Reindex {
@@ -316,14 +314,6 @@ fn push_refuses_a_malformed_operator_built_or_decoded() {
         nulls: NullKeys::Keep,
     });
     let forward = "a node's input is not an earlier node";
-    let arity = "node's inputs do not match its operator's arity";
-    let reduce = OpNode::Reduce {
-        group: GroupAggs {
-            group_cols: vec![0],
-            aggs: vec![AggDescriptor::COUNT_STAR],
-        },
-        kind: ReduceKind::Aggregate,
-    };
     let countless = OpNode::Reduce {
         group: GroupAggs {
             group_cols: vec![0],
@@ -336,7 +326,10 @@ fn push_refuses_a_malformed_operator_built_or_decoded() {
         order: vec![crate::OrderKey { col: 0, desc: false, nulls_first: false }],
         slots: crate::WeightSlots { skip: 3, keep: 0 },
     };
-    let cases: [(OpNode, &[NodeId], &str); 8] = [
+    let one_worker = OpNode::Join(JoinKind::Equi {
+        small: Some(SmallSide { side: JoinSide::Left, workers: 1 }),
+    });
+    let cases: [(OpNode, &[NodeId], &str); 7] = [
         (keyless, &[0], "a reindex names no key columns"),
         (keepless, &[0], "a top-N keeps no slot"),
         (
@@ -345,11 +338,9 @@ fn push_refuses_a_malformed_operator_built_or_decoded() {
             "a hash-row map names no columns",
         ),
         (countless, &[0], "a reduce carries no COUNT(*)"),
+        (one_worker, &[0, 0, 0, 0], "a join's small side pays at 1 workers"),
         (OpNode::Negate, &[1], forward),
         (OpNode::Negate, &[7], forward),
-        (OpNode::Union, &[0], arity),
-        // Slot 1 is filled solely by a binary operator.
-        (reduce, &[0, 0], arity),
     ];
     for (op, inputs, want) in cases {
         let mut c = Circuit::default();
@@ -357,10 +348,8 @@ fn push_refuses_a_malformed_operator_built_or_decoded() {
         assert_eq!(c.push(op.clone(), inputs).unwrap_err(), want);
         assert_eq!(c.nodes.len(), 1, "a refused push appends nothing");
         assert_eq!(c.inputs(0), [] as [NodeId; 0]);
-        if want != arity {
-            let decoded = Circuit::decode(&cell(&[(scan(7), &[]), (op, inputs)])).unwrap_err();
-            assert_eq!(decoded, format!("circuit: {want}"));
-        }
+        let decoded = Circuit::decode(&cell(&[(scan(7), &[]), (op, inputs)])).unwrap_err();
+        assert_eq!(decoded, format!("circuit: {want}"));
     }
     let mut c = Circuit::default();
     let input = c.push(scan(7), &[]).unwrap();
@@ -395,15 +384,13 @@ fn range_rel_predicates_and_converse() {
     }
 }
 
-/// A circuit's sources are its scans', each once: a source scanned again
-/// answers its first node, and the client's id substitution moves each.
+/// A circuit's sources are its scans', each once, and the client's id
+/// substitution moves each.
 #[test]
 fn sources_are_the_scans_sources() {
     let mut c = Circuit::default();
     let a = c.input_delta(7, crate::ReadBound::None);
     let b = c.input_delta(9, crate::ReadBound::None);
-    let again = c.input_delta(7, crate::ReadBound::None);
-    assert_eq!(again, a);
     c.union(a, b);
     assert_eq!(c.sources().collect::<Vec<_>>(), [7, 9]);
     for source in c.sources_mut() {
@@ -436,29 +423,25 @@ fn a_source_scanned_again_keeps_an_equal_bound_and_widens_others() {
     }
 }
 
-/// A source's scatter key is one: a scan stating none enters under one stated
-/// before or after it, one stating the same key shares the node, and one stating
-/// another key is refused and changes nothing.
+/// A source scanned again under the scatter key it stated shares its node.
 #[test]
-fn a_source_states_one_scatter_key() {
-    let key = |col| Some(vec![(col, TypeCode::I64)]);
-    let scatter_of = |c: &Circuit, nid| match c.op(nid) {
-        OpNode::ScanDelta { scatter, .. } => scatter.clone(),
-        op => panic!("{op:?} is not a scan"),
-    };
-    for first in [None, key(3)] {
+fn a_source_scanned_again_under_its_key_shares_its_node() {
+    for key in [None, Some(vec![(3, TypeCode::I64)])] {
         let mut c = Circuit::default();
-        let a = c.input_scattered(7, crate::ReadBound::None, first).unwrap();
-        assert_eq!(c.input_scattered(7, crate::ReadBound::None, key(3)), Ok(a));
-        assert_eq!(c.input_scattered(7, crate::ReadBound::None, None), Ok(a));
-        assert_eq!(scatter_of(&c, a), key(3));
-        assert_eq!(
-            c.input_scattered(7, crate::ReadBound::None, key(4)),
-            Err("source 7 is scanned under several distinct scatter keys".into())
-        );
-        assert_eq!(scatter_of(&c, a), key(3));
+        let a = c.input_scattered(7, crate::ReadBound::None, key.clone());
+        assert_eq!(c.input_scattered(7, crate::ReadBound::None, key.clone()), a);
+        assert!(matches!(c.op(a), OpNode::ScanDelta { scatter, .. } if *scatter == key));
         assert_eq!(c.nodes.len(), 1);
     }
+}
+
+/// A source scanned under two scatter keys is a planner bug.
+#[test]
+#[should_panic(expected = "source 7 is scanned under two scatter keys")]
+fn a_source_scanned_under_two_scatter_keys_panics() {
+    let mut c = Circuit::default();
+    c.input_delta(7, crate::ReadBound::None);
+    c.input_scattered(7, crate::ReadBound::None, Some(vec![(3, TypeCode::I64)]));
 }
 
 /// A cell scanning one source in two nodes is refused, never merged: a builder
@@ -494,5 +477,4 @@ fn the_reduce_kinds_differ_in_the_exchange_and_the_ground_row() {
         [global, grouped, groups, local].map(|id| c.op(id).exchanges()),
         [true, true, true, false]
     );
-    assert_eq!(c.inputs(grouped), [input]);
 }

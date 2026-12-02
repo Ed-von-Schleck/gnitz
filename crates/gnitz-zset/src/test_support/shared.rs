@@ -43,7 +43,7 @@ pub fn u64_pk_schema(payload: &[SchemaColumn]) -> SchemaDescriptor {
 }
 
 /// `cols` of `schema` as join-key slots, each at the column's own slot type.
-pub fn self_typed_slots(schema: &SchemaDescriptor, cols: &[u32]) -> Vec<gnitz_wire::ReindexSlot> {
+pub fn self_typed_slots(schema: &SchemaDescriptor, cols: &[u32]) -> Vec<gnitz_wire::ColSlot> {
     cols.iter()
         .map(|&c| (c, schema.columns()[c as usize].type_code.reindex_output_type()))
         .collect()

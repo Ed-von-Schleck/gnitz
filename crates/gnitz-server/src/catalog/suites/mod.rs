@@ -194,8 +194,7 @@ fn traced_circuit(source: u64, cols: &[CatalogColumn]) -> Circuit {
     let mut circuit = Circuit::default();
     let scan = circuit.input_delta(source, gnitz_wire::ReadBound::None);
     let keep: Vec<u32> = (1..cols.len() as u32).collect();
-    let key = [(0, cols[0].def.ty.tc)];
-    let rekeyed = circuit.map_reindex(scan, &key, &keep, NullKeys::Keep);
+    let rekeyed = circuit.map_reindex(scan, vec![(0, cols[0].def.ty.tc)], keep, NullKeys::Keep);
     circuit.distinct(rekeyed);
     circuit
 }

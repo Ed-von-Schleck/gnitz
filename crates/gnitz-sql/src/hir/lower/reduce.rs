@@ -124,7 +124,7 @@ fn emit_sets(
         let npk = mapped.schema.pk_cols().len();
         let keep: Vec<u32> = (npk + 1..mapped.layout.len()).map(|s| s as u32).collect();
         let node = cb.map_expr(node, map);
-        branches.push(cb.map_reindex(node, &[(npk as u32, TypeCode::U64)], &keep, NullKeys::Keep));
+        branches.push(cb.map_reindex(node, vec![(npk as u32, TypeCode::U64)], keep, NullKeys::Keep));
     }
     let node = (branches.into_iter())
         .reduce(|a, b| cb.union(a, b))
@@ -196,11 +196,11 @@ pub(super) fn lower_ordered(
     // The operator, and whether a partition — the key — holds more than one row.
     let pk_repeats = match op {
         OrderedOp::TopN(slots) => {
-            cb.top_n(node, &group.group_cols, &keys, *slots);
+            cb.top_n(node, group.group_cols, keys, *slots);
             slots.keep > 1
         }
         OrderedOp::Window { rank, dense_rank, .. } => {
-            cb.window(node, group, &keys, (rank.is_some(), dense_rank.is_some()));
+            cb.window(node, group, keys, (rank.is_some(), dense_rank.is_some()));
             true
         }
     };

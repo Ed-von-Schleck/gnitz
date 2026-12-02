@@ -53,7 +53,6 @@ fn join_with_own_trace(c: &mut Circuit, d: NodeId, kind: JoinKind) -> NodeId {
 /// A scan of `source` stating `cols` of [`wide_schema`] as its scatter key.
 fn scattered(c: &mut Circuit, source: u64, cols: &[u32]) -> NodeId {
     c.input_scattered(source, ReadBound::None, Some(self_typed_slots(&wide_schema(), cols)))
-        .unwrap()
 }
 
 /// `input` re-keyed onto `cols` of [`wide_schema`].
@@ -61,25 +60,14 @@ fn rekeyed(c: &mut Circuit, input: NodeId, cols: &[u32]) -> NodeId {
     reindex(c, input, &self_typed_slots(&wide_schema(), cols))
 }
 
-/// How many leading slots of a `key_len`-slot key a join of `kind` co-locates
-/// its sides by: an equi join's whole key, a range join's equality prefix, none
-/// of a cross join's.
-fn routed(kind: JoinKind, key_len: usize) -> usize {
-    match kind {
-        JoinKind::Equi { .. } => key_len,
-        JoinKind::Range { .. } => key_len - 1,
-        JoinKind::Cross => 0,
-    }
-}
-
 /// [`scan_routed`] by the slots a join of `kind` routes `key` by.
-fn scan_joined(c: &mut Circuit, source: u64, key: &[gnitz_wire::ReindexSlot], kind: JoinKind) -> NodeId {
-    scan_routed(c, source, key, routed(kind, key.len()))
+fn scan_joined(c: &mut Circuit, source: u64, key: &[gnitz_wire::ColSlot], kind: JoinKind) -> NodeId {
+    scan_routed(c, source, key, kind.equal_slots(key.len()))
 }
 
 /// `input` re-keyed onto `key`.
-fn reindex(c: &mut Circuit, input: NodeId, key: &[gnitz_wire::ReindexSlot]) -> NodeId {
-    c.map_reindex(input, key, &[0], NullKeys::Keep)
+fn reindex(c: &mut Circuit, input: NodeId, key: &[gnitz_wire::ColSlot]) -> NodeId {
+    c.map_reindex(input, key.to_vec(), vec![0], NullKeys::Keep)
 }
 
 /// `relay` is keyed and splits rows by the join key over `cols` of `schema`: it
@@ -262,7 +250,7 @@ fn a_joins_sources_relay_only_where_their_matches_are_not_already_local() {
 /// by is validated all the same: a restart may launch more workers.
 #[test]
 fn a_self_contained_view_keeps_no_route_and_still_validates_its_keys() {
-    let joined = |key: &[gnitz_wire::ReindexSlot]| {
+    let joined = |key: &[gnitz_wire::ColSlot]| {
         let mut c = Circuit::default();
         let deltas = [7, 9].map(|source| scan_keyed(&mut c, source, key));
         c.join(deltas, deltas, JoinKind::EQUI);
@@ -302,11 +290,11 @@ fn a_join_broadcasts_its_small_side_where_the_large_ones_store_is_its_integral()
         let mut c = Circuit::default();
         let small_key = self_typed_slots(&small.schema, &[1]);
         let large_key = self_typed_slots(&large.schema, &[0]);
-        let s = c.input_scattered(7, ReadBound::None, Some(small_key.clone())).unwrap();
-        let l = c.input_scattered(9, ReadBound::None, Some(large_key.clone())).unwrap();
+        let s = c.input_scattered(7, ReadBound::None, Some(small_key.clone()));
+        let l = c.input_scattered(9, ReadBound::None, Some(large_key.clone()));
         let keyed = [
-            c.map_reindex(s, &small_key, &[0], NullKeys::Keep),
-            c.map_reindex(l, &large_key, &[2], NullKeys::Keep),
+            c.map_reindex(s, small_key, vec![0], NullKeys::Keep),
+            c.map_reindex(l, large_key, vec![2], NullKeys::Keep),
         ];
         c.join(
             keyed,
@@ -535,7 +523,7 @@ fn a_view_is_placed_by_where_its_circuit_leaves_its_rows() {
         (
             "a source's rows walked back to its scan, while a join relays its delta",
             |c| {
-                let a = c.input_scattered(7, ReadBound::None, Some(vec![(3, I64)])).unwrap();
+                let a = c.input_scattered(7, ReadBound::None, Some(vec![(3, I64)]));
                 let da = reindex(c, a, &[(3, I64)]);
                 let db = scan_keyed(c, 9, &[(3, I64)]);
                 c.join([da, db], [da, db], JoinKind::EQUI);
@@ -638,7 +626,7 @@ fn wide_u64() -> SchemaDescriptor {
 }
 
 /// `cols` of [`wide_u64`], each at its own type.
-fn u64_slots(cols: &[u32]) -> Vec<gnitz_wire::ReindexSlot> {
+fn u64_slots(cols: &[u32]) -> Vec<gnitz_wire::ColSlot> {
     self_typed_slots(&wide_u64(), cols)
 }
 
@@ -659,7 +647,7 @@ fn rows_left_off_their_keys_owner_place_the_view_by_no_key() {
             "a join beside a scan relayed by a payload column",
             |c| {
                 let joined = equi_on_3(c);
-                let other = c.input_scattered(11, ReadBound::None, Some(u64_slots(&[2]))).unwrap();
+                let other = c.input_scattered(11, ReadBound::None, Some(u64_slots(&[2])));
                 let copied = map_copy(c, other, &u64_slots(&[0, 1]));
                 c.union(joined, copied);
             },
@@ -670,7 +658,7 @@ fn rows_left_off_their_keys_owner_place_the_view_by_no_key() {
             |c| {
                 let joined = equi_on_3(c);
                 let other = scan(c, 11);
-                c.map_reindex(other, &u64_slots(&[3]), &[0, 1], NullKeys::Keep);
+                c.map_reindex(other, u64_slots(&[3]), vec![0, 1], NullKeys::Keep);
                 let rekeyed = c.ops().len() - 1;
                 c.union(joined, rekeyed);
             },
@@ -680,7 +668,7 @@ fn rows_left_off_their_keys_owner_place_the_view_by_no_key() {
             "a join re-keyed onto a payload column",
             |c| {
                 let joined = equi_on_3(c);
-                c.map_reindex(joined, &u64_slots(&[1]), &[2], NullKeys::Keep);
+                c.map_reindex(joined, u64_slots(&[1]), vec![2], NullKeys::Keep);
             },
             Placement::Local,
         ),
@@ -716,7 +704,7 @@ fn rows_every_worker_computes_are_a_full_copy_never_counted_beside_a_slice() {
     assert_eq!(placed(&c, &registry).unwrap(), Placement::Replicated);
 
     let cases: [(&str, Build); 1] = [("a cross join whose one term meets two whole operands", |c| {
-        let [a, b] = [7, 9].map(|s| c.input_scattered(s, ReadBound::None, Some(vec![])).unwrap());
+        let [a, b] = [7, 9].map(|s| c.input_scattered(s, ReadBound::None, Some(vec![])));
         let ib = c.shard(b);
         c.join([a, b], [a, ib], JoinKind::Cross);
     })];
@@ -751,8 +739,8 @@ fn an_operator_over_rows_its_key_does_not_co_locate_is_refused() {
         (
             "a join side relayed by another column than it joins on",
             |c| {
-                let a = c.input_scattered(7, ReadBound::None, Some(u64_slots(&[2]))).unwrap();
-                let a = c.map_reindex(a, &u64_slots(&[3]), &[0], NullKeys::Keep);
+                let a = c.input_scattered(7, ReadBound::None, Some(u64_slots(&[2])));
+                let a = c.map_reindex(a, u64_slots(&[3]), vec![0], NullKeys::Keep);
                 let b = scan_keyed(c, 9, &u64_slots(&[3]));
                 c.join([a, b], [a, b], JoinKind::EQUI);
             },
@@ -770,7 +758,7 @@ fn an_operator_over_rows_its_key_does_not_co_locate_is_refused() {
             "a distinct over rows re-keyed in place",
             |c| {
                 let a = scan(c, 7);
-                let a = c.map_reindex(a, &u64_slots(&[3]), &[], NullKeys::Keep);
+                let a = c.map_reindex(a, u64_slots(&[3]), vec![], NullKeys::Keep);
                 c.distinct(a);
             },
             "a distinct over rows no key co-locates",

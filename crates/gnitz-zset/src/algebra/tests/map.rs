@@ -466,8 +466,7 @@ fn hash_row_keys_a_row_by_its_content_across_nulls_strings_and_blobs() {
 #[test]
 fn a_malformed_map_is_refused_by_name() {
     let s = make_schema_u64_i64();
-    let reindex =
-        |keep: Vec<u32>, key: Vec<gnitz_wire::ReindexSlot>| MapKind::Reindex { keep, key, nulls: NullKeys::Keep };
+    let reindex = |keep: Vec<u32>, key: Vec<gnitz_wire::ColSlot>| MapKind::Reindex { keep, key, nulls: NullKeys::Keep };
     let compute = |program: Vec<u8>, n: usize| {
         MapKind::Compute(gnitz_wire::ComputeMap {
             program,
@@ -667,7 +666,7 @@ fn a_holder_holds_the_value_its_column_packs() {
     }
     let b = b.finish();
     let mb = b.as_mem_batch();
-    let reindex = |key: Vec<gnitz_wire::ReindexSlot>, keep: Vec<u32>| {
+    let reindex = |key: Vec<gnitz_wire::ColSlot>, keep: Vec<u32>| {
         MapPlan::from_wire(&s, &MapKind::Reindex { keep, key, nulls: NullKeys::Keep }).unwrap()
     };
     let hash_row = MapKind::HashRow { cols: vec![(2, I16), (3, U16)] };

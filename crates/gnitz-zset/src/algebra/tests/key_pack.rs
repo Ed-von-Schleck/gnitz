@@ -103,7 +103,7 @@ fn packer_output_schema_is_the_key_slots_then_the_kept_columns() {
     /// `(input payload types after a U64 PK, key slots, kept columns, output types)`.
     type Case = (
         &'static [TypeCode],
-        &'static [gnitz_wire::ReindexSlot],
+        &'static [gnitz_wire::ColSlot],
         &'static [u32],
         &'static [TypeCode],
     );
@@ -359,7 +359,7 @@ mod pack_proptest {
                 (0..types.len()).flat_map(|i| slot_bytes(types[i], native(r, i), slots[i])).collect()
             };
             for (schema, batch, first) in [(&pay_schema, &pb, 1u32), (&pk_schema, &kb, 0)] {
-                let key: Vec<gnitz_wire::ReindexSlot> = (first..).zip(slots.iter().copied()).collect();
+                let key: Vec<gnitz_wire::ColSlot> = (first..).zip(slots.iter().copied()).collect();
                 let packer = KeyPacker::new(schema, &key).unwrap();
                 let mb = batch.as_mem_batch();
                 for runs in &windows {

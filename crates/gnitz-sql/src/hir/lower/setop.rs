@@ -6,7 +6,7 @@ use super::super::{HirCol, ProjEntry, RelExpr, SetOpKind};
 use super::spine::peel;
 use super::{EmitPieces, ViewChain};
 use crate::error::GnitzSqlError;
-use gnitz_wire::{Circuit, ColumnDef, NARROW_PK_MAX_BYTES, NodeId, NullKeys, ReadBound, ReindexSlot, TypeCode};
+use gnitz_wire::{Circuit, ColSlot, ColumnDef, NARROW_PK_MAX_BYTES, NodeId, NullKeys, ReadBound, TypeCode};
 use std::rc::Rc;
 
 /// A leaf emitted into the circuit: its columns, its node, and the frame that
@@ -112,7 +112,7 @@ pub(super) fn emit_keyed(cb: &mut Circuit, rel: &Rc<RelExpr>, leaves: &[Leaf]) -
     let mut next = leaves.iter();
     combine(cb, rel, false, &mut |cb, _| {
         let leaf = next.next().expect("one leaf per `combine` read, in the same order");
-        let slots = || -> Result<Vec<ReindexSlot>, GnitzSqlError> {
+        let slots = || -> Result<Vec<ColSlot>, GnitzSqlError> {
             Ok((leaf
                 .frame
                 .slots(leaf.cols.iter().map(|c| c.id))?
@@ -121,20 +121,19 @@ pub(super) fn emit_keyed(cb: &mut Circuit, rel: &Rc<RelExpr>, leaves: &[Leaf]) -
             .map(|(s, o)| (s as u32, o.def.ty.tc))
             .collect())
         };
-        Ok(match &key {
+        let node = match &key {
             ElementKey::Carried(order) => {
                 let items = ProjEntry::passthroughs(order.iter().map(|&p| leaf.cols[p].clone()));
                 let (map, _) = physical::projection_map(&items, &leaf.frame)?;
-                let node = map.map_or(leaf.node, |map| cb.map_expr(leaf.node, map));
-                cb.shard(node)
+                map.map_or(leaf.node, |map| cb.map_expr(leaf.node, map))
             }
             // A leaf row NULL where `out` is NOT NULL is of no element of the result.
-            ElementKey::Natural => {
-                let node = cb.map_reindex(leaf.node, &slots()?, &[], NullKeys::Drop);
-                cb.shard(node)
-            }
-            ElementKey::Hash => cb.map_hash_row(leaf.node, &slots()?),
-        })
+            ElementKey::Natural => cb.map_reindex(leaf.node, slots()?, vec![], NullKeys::Drop),
+            ElementKey::Hash => cb.map_hash_row(leaf.node, slots()?),
+        };
+        // Each element on its key's owner: the clamps over the leaves read an
+        // element's whole weight.
+        Ok(cb.shard(node))
     })?;
     Ok(frame)
 }

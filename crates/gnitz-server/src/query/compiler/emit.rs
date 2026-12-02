@@ -62,7 +62,7 @@ pub(in crate::query) struct Scan {
 #[derive(Clone)]
 pub(in crate::query) struct Relay {
     pub(in crate::query) plan: Rc<ScatterPlan>,
-    pub(in crate::query) key: Box<[gnitz_wire::ReindexSlot]>,
+    pub(in crate::query) key: Box<[gnitz_wire::ColSlot]>,
 }
 
 impl<'a> EmitCtx<'a> {
@@ -157,9 +157,6 @@ impl<'a> EmitCtx<'a> {
         group.is_empty() && !self.meta.self_contained && *in_dist != Dist::Whole
     }
 
-    /// `reg`, written by an operator that exchanges, beside where it leaves its
-    /// rows: on the owner of the key it scatters by, the PK its operator emits,
-    /// wherever its input sat.
     /// `reg`, distributed as `dist`, sharded by its full PK.
     fn sharded(&mut self, dist: &Dist, reg: DeltaReg) -> Result<(DeltaReg, Dist), String> {
         let schema = self.prog.schema_of(reg);
@@ -167,6 +164,9 @@ impl<'a> EmitCtx<'a> {
         Ok(self.exchanged(reg))
     }
 
+    /// `reg`, written by an operator that exchanges, beside where it leaves its
+    /// rows: on the owner of the key it scatters by, the PK its operator emits,
+    /// wherever its input sat.
     fn exchanged(&self, reg: DeltaReg) -> (DeltaReg, Dist) {
         let out = self.prog.schema_of(reg);
         (reg, Dist::pk(&out, out.pk_cols().len()))
@@ -193,8 +193,10 @@ impl<'a> EmitCtx<'a> {
         // The table's rows then sort by the integral's key first.
         rekey.rekeys_onto_pk_prefix()?;
         // An equal-key probe alone walks rows keyed wider than its delta.
-        let probes_are_equi = self.circuit.readers(of).all(|n| match self.circuit.op(n) {
-            OpNode::Join(kind) if self.circuit.inputs(n)[2..].contains(&of) => matches!(kind, JoinKind::Equi { .. }),
+        let probes_are_equi = self.circuit.ops().skip(of + 1).all(|(n, op)| match op {
+            OpNode::Join(kind) if self.circuit.join_inputs(n)[2..].contains(&of) => {
+                matches!(kind, JoinKind::Equi { .. })
+            }
             _ => true,
         });
         probes_are_equi.then_some((relation, entry, &**rekey))
@@ -265,33 +267,35 @@ fn payload_read(circuit: &Circuit, at: NodeId, schema: &SchemaDescriptor) -> u64
     let all = schema.payload_slots();
     let mut read = 0;
     // `at`, and every node handing its rows on unchanged.
-    let mut carriers = vec![at];
-    while let Some(at) = carriers.pop() {
-        if at == circuit.out() {
-            return all;
+    let mut carries = vec![false; circuit.ops().len()];
+    carries[at] = true;
+    for (nid, op) in circuit.ops().skip(at + 1) {
+        if !circuit.inputs(nid).iter().any(|&p| carries[p]) {
+            continue;
         }
-        for nid in circuit.readers(at) {
-            read |= match circuit.op(nid) {
-                OpNode::Filter(blob) => {
-                    carriers.push(nid);
-                    LogicalProgram::payload_read(blob, schema)
-                }
-                // Routes by the PK.
-                OpNode::ExchangeShard => {
-                    carriers.push(nid);
-                    0
-                }
-                OpNode::Map(MapKind::Compute(cm)) => LogicalProgram::payload_read(&cm.program, schema),
-                OpNode::Map(MapKind::Reindex { keep, key, .. }) => {
-                    schema.payload_bits(keep.iter().copied().chain(key.iter().map(|&(c, _)| c)))
-                }
-                OpNode::Map(MapKind::HashRow { cols }) => schema.payload_bits(cols.iter().map(|&(c, _)| c)),
-                OpNode::Reduce { group, .. } => schema.payload_bits(group.cols()),
-                _ => all,
-            };
-        }
+        read |= match op {
+            OpNode::Filter(blob) => {
+                carries[nid] = true;
+                LogicalProgram::payload_read(blob, schema)
+            }
+            // Routes by the PK.
+            OpNode::ExchangeShard => {
+                carries[nid] = true;
+                0
+            }
+            OpNode::Map(MapKind::Compute(cm)) => LogicalProgram::payload_read(&cm.program, schema),
+            OpNode::Map(MapKind::Reindex { keep, key, .. }) => {
+                schema.payload_bits(keep.iter().copied().chain(key.iter().map(|&(c, _)| c)))
+            }
+            OpNode::Map(MapKind::HashRow { cols }) => schema.payload_bits(cols.iter().map(|&(c, _)| c)),
+            OpNode::Reduce { group, .. } => schema.payload_bits(group.cols()),
+            _ => all,
+        };
     }
-    read
+    match carries[circuit.out()] {
+        true => all,
+        false => read,
+    }
 }
 
 /// Emit `nid`'s instructions and return the register its output lands in — its
@@ -437,9 +441,7 @@ fn emit_node(ctx: &mut EmitCtx, nid: NodeId, op: &OpNode) -> Result<(DeltaReg, D
 
         // Where each term leaves its rows, where both agree.
         OpNode::Join(kind) => {
-            let &[da, db, ia, ib] = inputs else {
-                unreachable!("a join is wired on four inputs")
-            };
+            let [da, db, ia, ib] = ctx.circuit.join_inputs(nid);
             // Each term joins a delta to an integral as it stood before the
             // epoch, so an epoch moving both would miss their product.
             let shared = |d: NodeId, i: NodeId| ctx.prog.share_a_seed(ctx.regs[d], ctx.regs[i]);
@@ -545,12 +547,7 @@ fn emit_join_term(
         (Dist::Whole, _) => i_out,
         (_, Dist::Whole) => d_out,
         _ => {
-            let key_cols = delta_schema.pk_cols().len();
-            let matched = match kind {
-                JoinKind::Equi { .. } => key_cols,
-                JoinKind::Range { .. } => key_cols - 1,
-                JoinKind::Cross => 0,
-            };
+            let matched = kind.equal_slots(delta_schema.pk_cols().len());
             match (d.pk_prefix(&delta_schema), i.pk_prefix(&int_schema)) {
                 // Matched rows share the key bytes the output leads with.
                 (Some(a), Some(b)) if a == b && a <= matched => Dist::pk(&out, a).merged(&d_out).merged(&i_out),

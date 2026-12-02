@@ -16,32 +16,20 @@ wire_enum! {
     enum Opcode: u8 {
         ScanDelta = 1,
         Filter = 2,
-        /// MAP sub-variant: expression program (compute), inheriting the input PK.
         MapExpr = 4,
-        /// MAP sub-variant: keep the listed columns as payload, set PK = hash of
-        /// those columns' bytes.
         MapHashRow = 5,
-        /// MAP sub-variant: re-key onto a synthetic PK built from the named source
-        /// columns, keeping the named columns as payload.
         MapReindex = 6,
         Negate = 7,
         Union = 8,
         Distinct = 9,
         PositivePart = 10,
         Reduce = 11,
-        /// Symmetric delta-trace join, equal-key seek probe.
         JoinEqui = 12,
-        /// Symmetric delta-trace join, ordered half-open range walk over the trace.
         JoinRange = 13,
-        /// Symmetric delta-trace join, full cross product.
         JoinCross = 14,
         ExchangeShard = 16,
         NullExtend = 17,
-        /// Per-group top-N: the rows filling the first `slots.keep` weight slots
-        /// past `slots.skip` of each group in ORDER BY order.
         TopN = 19,
-        /// Per-group running values: every row of a group, widened by its
-        /// values over the rows at or before it in ORDER BY order.
         Window = 20,
     }
 }
@@ -135,6 +123,17 @@ impl JoinKind {
     pub const fn range(rel: RangeRel) -> JoinKind {
         JoinKind::Range { rel, clock: None }
     }
+
+    /// How many leading slots of a `key_len`-slot key the join matches for
+    /// equality: an equi join's whole key, a range join's all but its last, none
+    /// of a cross join's.
+    pub const fn equal_slots(self, key_len: usize) -> usize {
+        match self {
+            JoinKind::Equi { .. } => key_len,
+            JoinKind::Range { .. } => key_len - 1,
+            JoinKind::Cross => 0,
+        }
+    }
 }
 
 wire_enum! {
@@ -181,12 +180,7 @@ impl Wire for SmallSide {
         w.put(&self.side).u8(self.workers);
     }
     fn read(r: &mut Reader) -> Result<Self, String> {
-        let side = r.get()?;
-        let workers = r.u8()?;
-        match (2..=MAX_WORKERS).contains(&usize::from(workers)) {
-            true => Ok(SmallSide { side, workers }),
-            false => Err(format!("a join's small side pays at {workers} workers")),
-        }
+        Ok(SmallSide { side: r.get()?, workers: r.u8()? })
     }
 }
 
@@ -209,9 +203,9 @@ wire_enum! {
     }
 }
 
-/// One slot of a reindex or hash-row list: a source column, and the type the
-/// map gives it.
-pub type ReindexSlot = (u32, TypeCode);
+/// One slot of a key or column list: a source column, and the type it is
+/// packed at.
+pub type ColSlot = (u32, TypeCode);
 
 /// MAP sub-variant discriminant.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -224,12 +218,12 @@ pub enum MapKind {
     /// payload behind them, in output order.
     Reindex {
         keep: Vec<u32>,
-        key: Vec<ReindexSlot>,
+        key: Vec<ColSlot>,
         nulls: NullKeys,
     },
     /// A projection of `cols`, each at its output column's type, keyed by a hash
     /// of the row's content instead of the source PK.
-    HashRow { cols: Vec<ReindexSlot> },
+    HashRow { cols: Vec<ColSlot> },
 }
 
 /// Typed operator-node payload. Expression blobs are stored as raw `Vec<u8>` and decoded
@@ -245,7 +239,7 @@ pub enum OpNode {
     ScanDelta {
         source: u64,
         bound: crate::ReadBound,
-        scatter: Option<Vec<ReindexSlot>>,
+        scatter: Option<Vec<ColSlot>>,
     },
     /// Expression predicate blob. "No `WHERE`" is spelled by emitting no node at
     /// all, so no absent cell can decode to a silent `WHERE TRUE`.
@@ -300,7 +294,8 @@ pub enum OpNode {
 }
 
 impl OpNode {
-    /// The operator moves its input's rows between workers before it reads them.
+    /// The operator itself moves its input's rows between workers before it
+    /// reads them — a round or a share — unless they already sit by its key.
     pub fn exchanges(&self) -> bool {
         match self {
             OpNode::ExchangeShard | OpNode::TopN { .. } | OpNode::Window { .. } => true,
@@ -350,6 +345,9 @@ impl OpNode {
             }
             OpNode::TopN { slots, .. } if slots.keep == 0 => {
                 return Err("a top-N keeps no slot".into());
+            }
+            OpNode::Join(JoinKind::Equi { small: Some(s) }) if !(2..=MAX_WORKERS).contains(&usize::from(s.workers)) => {
+                return Err(format!("a join's small side pays at {} workers", s.workers));
             }
             _ => {}
         }
@@ -481,13 +479,12 @@ pub struct Circuit {
 
 impl Circuit {
     /// Append `op` wired on `inputs`, refusing an operator that holds under no
-    /// schema, an input count other than its [`OpNode::arity`], and an input that
-    /// is not an earlier node.
+    /// schema and an input that is not an earlier node. Every caller passes
+    /// [`OpNode::arity`] inputs: a builder by its signature, a cell by reading
+    /// that many.
     fn push(&mut self, op: OpNode, inputs: &[NodeId]) -> Result<NodeId, String> {
         op.check()?;
-        if op.arity() != inputs.len() {
-            return Err("node's inputs do not match its operator's arity".into());
-        }
+        debug_assert_eq!(op.arity(), inputs.len(), "an operator wired off its arity");
         if inputs.iter().any(|&p| p >= self.nodes.len()) {
             return Err("a node's input is not an earlier node".into());
         }
@@ -554,14 +551,16 @@ impl Circuit {
         self.nodes[nid].inputs()
     }
 
+    /// The inputs of the [`OpNode::Join`] `nid`: its deltas, then its integrals,
+    /// in the order of [`Self::join`].
+    pub fn join_inputs(&self, nid: NodeId) -> [NodeId; 4] {
+        debug_assert!(matches!(self.op(nid), OpNode::Join(_)), "node {nid} is not a join");
+        self.nodes[nid].inputs
+    }
+
     /// Every operator, in topological order.
     pub fn ops(&self) -> impl ExactSizeIterator<Item = (NodeId, &OpNode)> {
         self.nodes.iter().map(|n| &n.op).enumerate()
-    }
-
-    /// Every node reading `nid`, in topological order.
-    pub fn readers(&self, nid: NodeId) -> impl Iterator<Item = NodeId> {
-        (nid + 1..self.nodes.len()).filter(move |&n| self.inputs(n).contains(&nid))
     }
 
     /// Each relation the circuit scans, once, in node order.
@@ -590,40 +589,29 @@ impl Circuit {
     /// never the rows the view holds, so the caller still emits the full `Filter`.
     pub fn input_delta(&mut self, source: u64, bound: crate::ReadBound) -> NodeId {
         self.input_scattered(source, bound, None)
-            .expect("a scan stating no scatter key conflicts with none")
     }
 
     /// [`Self::input_delta`], the delta co-located by `scatter` — see
-    /// [`OpNode::ScanDelta`]. A source already scanned answers its existing node:
-    /// an equal bound is kept, since each caller's own `Filter` still applies and
-    /// the union of the rows they read stays inside it; differing bounds widen to
-    /// [`crate::ReadBound::None`]. A stated key is taken over a scan stating none,
-    /// and a key other than one already stated is refused.
-    pub fn input_scattered(
-        &mut self,
-        source: u64,
-        bound: crate::ReadBound,
-        scatter: Option<Vec<ReindexSlot>>,
-    ) -> Result<NodeId, String> {
+    /// [`OpNode::ScanDelta`]. A source already scanned answers its existing node,
+    /// and must state the scatter key it stated there: an equal bound is kept,
+    /// since each caller's own `Filter` still applies and the union of the rows
+    /// they read stays inside it; differing bounds widen to
+    /// [`crate::ReadBound::None`].
+    pub fn input_scattered(&mut self, source: u64, bound: crate::ReadBound, scatter: Option<Vec<ColSlot>>) -> NodeId {
         let scan = self.nodes.iter_mut().enumerate().find_map(|(nid, n)| match &mut n.op {
-            OpNode::ScanDelta { source: s, bound: held, scatter: stated } if *s == source => Some((nid, held, stated)),
+            OpNode::ScanDelta { source: s, bound: held, scatter: stated } if *s == source => {
+                Some((nid, held, &*stated))
+            }
             _ => None,
         });
         let Some((nid, held, stated)) = scan else {
-            return Ok(self.add(OpNode::ScanDelta { source, bound, scatter }, &[]));
+            return self.add(OpNode::ScanDelta { source, bound, scatter }, &[]);
         };
-        if let Some(key) = scatter {
-            if stated.as_ref().is_some_and(|s| *s != key) {
-                return Err(format!(
-                    "source {source} is scanned under several distinct scatter keys"
-                ));
-            }
-            *stated = Some(key);
-        }
+        assert!(*stated == scatter, "source {source} is scanned under two scatter keys");
         if *held != bound {
             *held = crate::ReadBound::None;
         }
-        Ok(nid)
+        nid
     }
 
     /// [`OpNode::Filter`] over an encoded predicate program.
@@ -637,21 +625,13 @@ impl Circuit {
     }
 
     /// [`MapKind::Reindex`].
-    pub fn map_reindex(&mut self, input: NodeId, key: &[ReindexSlot], keep: &[u32], nulls: NullKeys) -> NodeId {
-        let op = OpNode::Map(MapKind::Reindex {
-            keep: keep.to_vec(),
-            key: key.to_vec(),
-            nulls,
-        });
-        self.add(op, &[input])
+    pub fn map_reindex(&mut self, input: NodeId, key: Vec<ColSlot>, keep: Vec<u32>, nulls: NullKeys) -> NodeId {
+        self.add(OpNode::Map(MapKind::Reindex { keep, key, nulls }), &[input])
     }
 
-    /// [`MapKind::HashRow`] behind an [`OpNode::ExchangeShard`] on the hash. The key
-    /// is computed in-circuit, so nothing upstream can have partitioned by it; the
-    /// exchange puts equal rows on one worker.
-    pub fn map_hash_row(&mut self, input: NodeId, cols: &[ReindexSlot]) -> NodeId {
-        let map = self.add(OpNode::Map(MapKind::HashRow { cols: cols.to_vec() }), &[input]);
-        self.shard(map)
+    /// [`MapKind::HashRow`].
+    pub fn map_hash_row(&mut self, input: NodeId, cols: Vec<ColSlot>) -> NodeId {
+        self.add(OpNode::Map(MapKind::HashRow { cols }), &[input])
     }
 
     pub fn negate(&mut self, input: NodeId) -> NodeId {
@@ -692,13 +672,8 @@ impl Circuit {
     }
 
     /// [`OpNode::TopN`].
-    pub fn top_n(&mut self, input: NodeId, group_cols: &[u32], order: &[OrderKey], slots: WeightSlots) -> NodeId {
-        let op = OpNode::TopN {
-            group_cols: group_cols.to_vec(),
-            order: order.to_vec(),
-            slots,
-        };
-        self.add(op, &[input])
+    pub fn top_n(&mut self, input: NodeId, group_cols: Vec<u32>, order: Vec<OrderKey>, slots: WeightSlots) -> NodeId {
+        self.add(OpNode::TopN { group_cols, order, slots }, &[input])
     }
 
     /// [`OpNode::Window`].
@@ -706,16 +681,10 @@ impl Circuit {
         &mut self,
         input: NodeId,
         group: GroupAggs,
-        order: &[OrderKey],
+        order: Vec<OrderKey>,
         (rank, dense_rank): (bool, bool),
     ) -> NodeId {
-        let op = OpNode::Window {
-            group,
-            order: order.to_vec(),
-            rank,
-            dense_rank,
-        };
-        self.add(op, &[input])
+        self.add(OpNode::Window { group, order, rank, dense_rank }, &[input])
     }
 
     /// [`OpNode::ExchangeShard`].
@@ -725,12 +694,8 @@ impl Circuit {
 
     /// [`OpNode::NullExtend`]. `nulls_first` places the NULL columns ahead of the
     /// input's payload.
-    pub fn null_extend(&mut self, input: NodeId, type_codes: &[TypeCode], nulls_first: bool) -> NodeId {
-        let op = OpNode::NullExtend {
-            type_codes: type_codes.to_vec(),
-            nulls_first,
-        };
-        self.add(op, &[input])
+    pub fn null_extend(&mut self, input: NodeId, type_codes: Vec<TypeCode>, nulls_first: bool) -> NodeId {
+        self.add(OpNode::NullExtend { type_codes, nulls_first }, &[input])
     }
 }
 

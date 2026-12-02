@@ -92,7 +92,8 @@ fn drive_tick_bench() {
     let (counted, _) = register_count(&mut engine, base, &[], "counted");
     let mut circuit = Circuit::default();
     let scan = circuit.input_delta(base, ReadBound::None);
-    let hashed = circuit.map_hash_row(scan, &[(1, TypeCode::I64)]);
+    let hashed = circuit.map_hash_row(scan, vec![(1, TypeCode::I64)]);
+    let hashed = circuit.shard(hashed);
     circuit.distinct(hashed);
     let hashed_cols = [col_def("h", TypeCode::U128), col_def("v", TypeCode::I64)];
     let distinct = try_register_view(&mut engine, circuit, "distinct", &hashed_cols, 0, 0).unwrap();

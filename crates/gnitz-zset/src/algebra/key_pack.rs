@@ -287,7 +287,7 @@ pub(crate) struct KeyPacker {
 impl KeyPacker {
     /// The packer for a join key: each slot's source column at its slot type,
     /// tightly packed. A key list off the wire is refused, never panicked on.
-    pub(crate) fn new(schema: &SchemaDescriptor, key: &[gnitz_wire::ReindexSlot]) -> Result<Self, String> {
+    pub(crate) fn new(schema: &SchemaDescriptor, key: &[gnitz_wire::ColSlot]) -> Result<Self, String> {
         if key.len() > MAX_PK_COLUMNS {
             return Err(format!(
                 "reindex key: {} columns exceeds the {MAX_PK_COLUMNS}-column PK limit",
