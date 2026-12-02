@@ -807,12 +807,10 @@ fn an_inner_join_of_many_relations_is_ordered_by_its_filters_and_keys() {
 }
 
 /// Planned by an `ANALYZE`, a join is ordered by what its relations hold: two
-/// filters of one shape by the share of values each keeps, and two bounds on one
-/// column by the one range they leave.
+/// filters of one shape, or two bounds on one column, by the rows each keeps.
 #[test]
 fn an_inner_join_an_analyze_plans_is_ordered_by_what_its_relations_hold() {
-    use crate::analyze::{Analyzed, Measures, Measuring};
-    use crate::catalog::ColMeasures;
+    use crate::analyze::{Analyzed, Measuring};
     let i = TypeCode::I64;
     let cat = catalog(vec![
         (
@@ -832,27 +830,22 @@ fn an_inner_join_an_analyze_plans_is_ordered_by_what_its_relations_hold() {
                     AND i.price >= 9000 AND i.price < 9100";
     // By shape the two filters tie, and the written order stands.
     assert_eq!(first_segment(&cat, by_cat), vec![50, 51]);
-    // Each column's distinct values, by schema position; `price` is also bounded.
-    let measured = |rows: f64, cols: &[(usize, f64)]| Measures {
-        rows: Some(rows),
-        cols: (cols.iter())
-            .map(|&(at, distinct)| (at, ColMeasures { distinct: Some(distinct), bounds: None }))
-            .collect(),
-    };
-    let mut items = measured(400.0, &[(0, 400.0), (1, 100.0), (2, 400.0)]);
-    items.cols.get_mut(&2).unwrap().bounds = Some((0.0, 10_000.0));
-    let rels = [
-        (50, measured(20_000.0, &[(0, 20_000.0), (1, 1_000.0)])),
-        (51, measured(1_000.0, &[(0, 1_000.0), (1, 50.0)])),
-        (52, items),
-    ]
-    .into_iter()
-    .collect();
-    let read = Analyzed { rels, joins: Default::default() };
+    // Each relation's rows a filter keeps.
+    let rows = [
+        (50, "", 20_000.0),
+        (51, "", 1_000.0),
+        (51, "plan = 1", 20.0),
+        (52, "", 400.0),
+        (52, "cat = 7", 4.0),
+        (52, "price < 9100 AND price >= 9000", 4.0),
+    ];
+    let rows = (rows.into_iter())
+        .map(|(tid, filter, n)| ((tid, filter.to_string()), Some(n)))
+        .collect();
+    let read = Analyzed { rows, joins: Default::default() };
     let analyzed = Measuring::new(&cat, &read);
-    // Four items in a hundred categories against twenty users on one plan of fifty.
+    // Four items against twenty users.
     assert_eq!(first_segment(&analyzed, by_cat), vec![50, 52]);
-    // The two bounds leave one range, a hundredth of the prices: four items.
     assert_eq!(first_segment(&analyzed, by_price), vec![50, 52]);
 }
 
@@ -862,8 +855,8 @@ fn an_inner_join_an_analyze_plans_is_ordered_by_what_its_relations_hold() {
 /// turn out to make most of the events.
 #[test]
 fn an_inner_join_an_analyze_plans_is_ordered_by_what_its_joins_hold() {
-    use crate::analyze::{Analyzed, Measures, Measuring};
-    use crate::catalog::{ColMeasures, JoinMeasures, JoinOperand};
+    use crate::analyze::{Analyzed, Measuring};
+    use crate::catalog::JoinOperand;
     let i = TypeCode::I64;
     let cat = catalog(vec![
         (
@@ -875,21 +868,18 @@ fn an_inner_join_an_analyze_plans_is_ordered_by_what_its_joins_hold() {
     ]);
     let sql = "SELECT e.id FROM events e, users u, items i \
                WHERE e.user_id = u.id AND e.item_id = i.id AND u.plan = 1 AND i.cat = 7";
-    let measured = |rows: f64, cols: &[(usize, f64)]| Measures {
-        rows: Some(rows),
-        cols: (cols.iter())
-            .map(|&(at, distinct)| (at, ColMeasures { distinct: Some(distinct), bounds: None }))
-            .collect(),
-    };
-    let rels = [
-        (50, measured(20_000.0, &[(0, 20_000.0)])),
-        (51, measured(1_000.0, &[(0, 1_000.0), (1, 500.0)])),
-        (52, measured(400.0, &[(0, 400.0), (1, 100.0)])),
-    ]
-    .into_iter()
-    .collect();
+    let rows = [
+        (50, "", 20_000.0),
+        (51, "", 1_000.0),
+        (51, "plan = 1", 2.0),
+        (52, "", 400.0),
+        (52, "cat = 7", 4.0),
+    ];
+    let rows = (rows.into_iter())
+        .map(|(tid, filter, n)| ((tid, filter.to_string()), Some(n)))
+        .collect();
     // Two users against four items.
-    let mut read = Analyzed { rels, joins: Default::default() };
+    let mut read = Analyzed { rows, joins: Default::default() };
     assert_eq!(first_segment(&Measuring::new(&cat, &read), sql), vec![50, 51]);
 
     // The two plan-1 users make three events in four, and the four cat-7
@@ -899,16 +889,9 @@ fn an_inner_join_an_analyze_plans_is_ordered_by_what_its_joins_hold() {
         cols: vec![col.into()],
         filter: filter.into(),
     };
-    let joined = |rows, joined| Some(JoinMeasures { rows, joined });
     read.joins = [
-        (
-            [side(50, "user_id", ""), side(51, "id", "plan = 1")],
-            joined([20_000.0, 2.0], 15_000.0),
-        ),
-        (
-            [side(50, "item_id", ""), side(52, "id", "cat = 7")],
-            joined([20_000.0, 4.0], 200.0),
-        ),
+        ([side(50, "user_id", ""), side(51, "id", "plan = 1")], Some(15_000.0)),
+        ([side(50, "item_id", ""), side(52, "id", "cat = 7")], Some(200.0)),
     ]
     .into_iter()
     .collect();

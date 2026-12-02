@@ -45,13 +45,13 @@ stands.
 When a view is created its sources usually hold no rows yet, so the order is
 chosen from the shape of the query alone: a relation filtered by a constant, or
 one whose key another relation references, is joined first. `ANALYZE` plans
-views again against what their sources hold now. It reads, for each relation a
-view joins, its row count, and for each column the view compares to a constant,
-its distinct values and least and greatest value. For each pair of relations a
-view equates columns of, it also reads how many of the rows each one's constant
-comparisons keep hold each value of the equated columns, which gives the rows
-the pair's join holds: a filter keeping few users who make most of the events
-keeps most of the events. It orders each view's joins by those rows:
+views again against what their sources hold now. It counts, for each relation a
+view joins, its rows, and the rows the view's comparisons of its columns with
+constants keep. For each pair of relations a view equates columns of, it also
+reads how many of the rows each one's constant comparisons keep hold each value
+of the equated columns, which gives the rows the pair's join holds: a filter
+keeping few users who make most of the events keeps most of the events. It
+orders each view's joins by those rows:
 
 ```sql
 CREATE TABLE users (id BIGINT PRIMARY KEY, plan BIGINT NOT NULL);
@@ -72,9 +72,9 @@ another view reads, or that has an index, keeps the order it has, since
 replacing it is refused. What `ANALYZE` reads informs only that planning and is
 not kept: a view created or replaced later is planned from its query's shape
 again. `ANALYZE` is refused
-inside a transaction, and reads each relation it measures once, once more per
-column it measures that is not the relation's key, and once more per distinct
-side of a join it measures.
+inside a transaction, and reads each relation it measures once per distinct
+side of a join it measures, and once each for its rows and the rows its
+constant comparisons keep where no such read counted them.
 
 ## Workers
 

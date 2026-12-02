@@ -4,27 +4,26 @@
 //! A view's join order is chosen when it is planned, which is usually before its
 //! sources hold rows; then only the shape of its body informs it. `ANALYZE`
 //! plans each view once to learn what its join order asks of its relations —
-//! their rows, and the distinct values and least and greatest value of each
-//! column compared to a constant — measures that by ordinary reads, and plans
-//! the view again with the measures. Each equi-join its order weighs is measured
-//! too: both relations' rows the order filters by constants, grouped by their
-//! join key, whose matching groups give the join's own rows — what a filter
-//! correlated with how many rows a key joins makes of it, which the relations'
-//! measures alone do not tell. They inform that planning alone and are kept
-//! nowhere. A view whose order asks nothing, or whose plan comes out the
+//! their rows, and the rows their comparisons with constants keep — counts that
+//! by ordinary reads, and plans the view again with the counts. Each equi-join
+//! its order weighs is measured too: both relations' filtered rows grouped by
+//! their join key, whose matching groups give the join's own rows — what a
+//! filter correlated with how many rows a key joins makes of it, which the
+//! relations' counts alone do not tell. They inform that planning alone and are
+//! kept nowhere. A view whose order asks nothing, or whose plan comes out the
 //! same, is left as it stands.
 
-use crate::catalog::{Catalog, ColMeasures, JoinMeasures, JoinOperand};
+use crate::catalog::{Catalog, JoinOperand};
 use crate::ddl::render::view_body;
 use crate::ddl::view_def::ViewDefinition;
 use crate::dispatch::{Descriptors, planned, read_rows};
 use crate::error::{GnitzSqlError, missing_relation, reject_if};
 use crate::hir::{LoweredView, ViewBody, bind_and_lower};
-use crate::names::{column_text, extract_object_name};
+use crate::names::extract_object_name;
 use crate::{GnitzDialect, SqlResult, qualified_name};
 use gnitz_core::{CatalogRelation, GnitzClient, RelDescriptor, RelName, RelProps, ViewBundle};
 use gnitz_core::{Decimal, Value};
-use gnitz_wire::{RelClass, TypeCode};
+use gnitz_wire::RelClass;
 use rustc_hash::FxHashMap;
 use sqlparser::ast::{Analyze, Ident, Query};
 use sqlparser::parser::Parser;
@@ -33,26 +32,16 @@ use std::sync::Arc;
 
 const CTX: &str = "ANALYZE";
 
-/// What `ANALYZE` read of one relation, by what a plan asked of it.
-#[derive(Debug, Default)]
-pub(crate) struct Measures {
-    /// Its rows, at least one: a relation with no rows still has its rows'
-    /// share of a join. `None` until read.
-    pub(crate) rows: Option<f64>,
-    /// The columns a plan asked about, by schema position.
-    pub(crate) cols: FxHashMap<usize, ColMeasures>,
-}
-
-/// What `ANALYZE` read, by what a plan asked: each relation's measures, and
-/// each equi-join's, `None` until read.
+/// What `ANALYZE` read, by what a plan asked: each relation's rows a filter
+/// keeps, and each equi-join's rows, `None` until read.
 #[derive(Debug, Default)]
 pub(crate) struct Analyzed {
-    pub(crate) rels: FxHashMap<u64, Measures>,
-    pub(crate) joins: FxHashMap<[JoinOperand; 2], Option<JoinMeasures>>,
+    pub(crate) rows: FxHashMap<(u64, String), Option<f64>>,
+    pub(crate) joins: FxHashMap<[JoinOperand; 2], Option<f64>>,
 }
 
 /// A catalog answering, over `cat`, what `read` holds, and noting in `asked`
-/// each relation, column of it and join a plan asks about.
+/// each count and join a plan asks about.
 pub(crate) struct Measuring<'a> {
     cat: &'a dyn Catalog,
     read: &'a Analyzed,
@@ -74,19 +63,14 @@ impl Catalog for Measuring<'_> {
         self.cat.probe(name)
     }
 
-    fn measured_rows(&self, tid: u64) -> Option<f64> {
-        self.asked.borrow_mut().rels.entry(tid).or_default();
-        self.read.rels.get(&tid)?.rows
+    fn measured_rows(&self, tid: u64, filter: &str) -> Option<f64> {
+        let key = (tid, filter.to_string());
+        let measured = self.read.rows.get(&key).copied().flatten();
+        self.asked.borrow_mut().rows.entry(key).or_default();
+        measured
     }
 
-    fn measured_column(&self, tid: u64, col: usize) -> ColMeasures {
-        let mut asked = self.asked.borrow_mut();
-        asked.rels.entry(tid).or_default().cols.entry(col).or_default();
-        let measured = self.read.rels.get(&tid).and_then(|m| m.cols.get(&col));
-        measured.copied().unwrap_or_default()
-    }
-
-    fn measured_join(&self, sides: &[JoinOperand; 2]) -> Option<JoinMeasures> {
+    fn measured_join(&self, sides: &[JoinOperand; 2]) -> Option<f64> {
         self.asked.borrow_mut().joins.entry(sides.clone()).or_default();
         *self.read.joins.get(sides)?
     }
@@ -147,37 +131,46 @@ pub(crate) async fn execute(
         .await
         .0?;
         // A join is asked about beside the relations it joins.
-        if !asked.rels.is_empty() {
-            for (tid, m) in asked.rels {
-                read.rels.entry(tid).or_default().cols.extend(m.cols);
-            }
+        if !asked.rows.is_empty() {
+            read.rows.extend(asked.rows);
             read.joins.extend(asked.joins);
             replans.push((view, body));
         }
     }
 
-    // A stream holds no rows, and a system family is no table of a client's.
-    let readable = |tid: u64| (cat.relation(tid)).filter(|rel| matches!(rel.class(), RelClass::Table | RelClass::View));
-    for (tid, m) in &mut read.rels {
-        if let Some(rel) = readable(*tid) {
-            measure(client, schema_name, rel, m).await?;
-        }
-    }
-    // Each operand's keys read once, however many joins it is a side of, and
-    // only where both sides of one of them are read.
+    // Each operand's keys read once, however many joins it is a side of; their
+    // groups' rows are the operand's filtered rows too.
     let mut keys = FxHashMap::<JoinOperand, KeyCounts>::default();
     for (sides, measured) in &mut read.joins {
-        let [Some(a), Some(b)] = sides.each_ref().map(|s| readable(s.tid)) else {
+        let [Some(a), Some(b)] = sides.each_ref().map(|s| cat.relation(s.tid)) else {
             continue;
         };
         for (side, rel) in sides.iter().zip([a, b]) {
             if !keys.contains_key(side) {
-                keys.insert(side.clone(), key_counts(client, schema_name, rel, side).await?);
+                let counts = key_counts(client, schema_name, rel, side).await?;
+                read.rows.insert((side.tid, side.filter.clone()), Some(counts.rows));
+                keys.insert(side.clone(), counts);
             }
         }
-        *measured = Some(keys[&sides[0]].joined(&keys[&sides[1]]));
+        // The pairs agreeing on a key, counted over the side holding fewer keys.
+        let [a, b] = sides.each_ref().map(|s| &keys[s].groups);
+        let (small, large) = match a.len() <= b.len() {
+            true => (a, b),
+            false => (b, a),
+        };
+        *measured = Some(
+            small
+                .iter()
+                .map(|(k, n)| n * large.get(k).copied().unwrap_or(0.0))
+                .sum(),
+        );
     }
     drop(keys);
+    for ((tid, filter), measured) in read.rows.iter_mut().filter(|(_, m)| m.is_none()) {
+        if let Some(rel) = cat.relation(*tid) {
+            *measured = Some(count(client, schema_name, rel, filter).await?);
+        }
+    }
 
     for (view, body) in replans {
         let chain = planned(client, schema_name, Descriptors::SERVER, |cat| {
@@ -211,59 +204,31 @@ fn plan(cat: &dyn Catalog, rel: &CatalogRelation, body: &Query) -> Result<ViewBu
     })
 }
 
-/// Whether a column's least and greatest value are read: a number's.
-fn numeric(tc: TypeCode) -> bool {
-    use TypeCode::*;
-    matches!(tc, U8 | I8 | U16 | I16 | U32 | I32 | U64 | I64 | F32 | F64 | Decimal)
-}
-
-/// Read what `rel` holds of what `m` asks, its columns by schema position: one
-/// read for its rows and their numeric columns' bounds, and one per other
-/// non-float column grouped by it, whose groups are its distinct values. A
-/// hidden column no read names is left unmeasured.
-async fn measure(
+/// `rel`'s rows `filter`, an SQL condition or empty, keeps, at least one: a
+/// relation with no rows still has its rows' share of a join.
+async fn count(
     client: &mut GnitzClient,
     schema_name: &str,
     rel: &CatalogRelation,
-    m: &mut Measures,
-) -> Result<(), GnitzSqlError> {
-    let name = qualified_name(rel);
-    let cols: Vec<_> = (m.cols.iter_mut())
-        .filter_map(|(&i, measured)| Some((i, &rel.columns.get(i)?.def, measured)))
-        .filter(|(_, c, _)| !c.is_hidden)
-        .collect();
-    let mut items = vec!["COUNT(*)".to_string()];
-    for (_, c, _) in cols.iter().filter(|(_, c, _)| numeric(c.ty.tc)) {
-        let col = column_text(&c.name);
-        items.push(format!("MIN(CAST({col} AS DOUBLE)), MAX(CAST({col} AS DOUBLE))"));
-    }
-    let head = read_rows(client, schema_name, &format!("SELECT {} FROM {name}", items.join(", "))).await?;
-    let unreadable = |e: gnitz_core::ValueError| GnitzSqlError::rejected(format!("{CTX} {}: {e}", rel.qualified()));
-    let row = head.batch.rows().next().expect("a global aggregate answers one row");
-    let rows = (row.get::<i64>(0).map_err(unreadable)? as f64).max(1.0);
-    m.rows = Some(rows);
+    filter: &str,
+) -> Result<f64, GnitzSqlError> {
+    let sql = format!("SELECT COUNT(*) FROM {}{}", qualified_name(rel), where_clause(filter));
+    let reply = read_rows(client, schema_name, &sql).await?;
+    let row = reply.batch.rows().next().expect("a global aggregate answers one row");
+    let rows = row.get::<i64>(0).map_err(|e| unreadable(rel, e))?;
+    Ok((rows as f64).max(1.0))
+}
 
-    let mut at = 1;
-    for (i, c, measured) in cols {
-        if numeric(c.ty.tc) {
-            let least = row.get::<Option<f64>>(at).map_err(unreadable)?;
-            let most = row.get::<Option<f64>>(at + 1).map_err(unreadable)?;
-            measured.bounds = least.zip(most);
-            at += 2;
-        }
-        measured.distinct = match c.ty.tc.is_float() {
-            true => None,
-            // A key of one column holds as many values as rows.
-            false if rel.pk.as_slice() == [i as u32] => Some(rows),
-            false => {
-                let col = column_text(&c.name);
-                let groups =
-                    read_rows(client, schema_name, &format!("SELECT {col} FROM {name} GROUP BY {col}")).await?;
-                Some((groups.batch.rows().len() as f64).max(1.0))
-            }
-        };
+/// `filter`, an SQL condition or empty, as a read's WHERE clause.
+fn where_clause(filter: &str) -> String {
+    match filter.is_empty() {
+        true => String::new(),
+        false => format!(" WHERE {filter}"),
     }
-    Ok(())
+}
+
+fn unreadable(rel: &CatalogRelation, e: gnitz_core::ValueError) -> GnitzSqlError {
+    GnitzSqlError::rejected(format!("{CTX} {}: {e}", rel.qualified()))
 }
 
 /// One value of a join key column, as an equi-join compares it to the other
@@ -311,24 +276,11 @@ impl KeyAtom {
     }
 }
 
-/// An operand's rows, and how many of them hold each key with no NULL in it.
+/// An operand's rows, at least one, and how many of them hold each key with no
+/// NULL in it.
 struct KeyCounts {
     rows: f64,
     groups: FxHashMap<Vec<KeyAtom>, f64>,
-}
-
-impl KeyCounts {
-    /// The equi-join of this operand and `other`.
-    fn joined(&self, other: &KeyCounts) -> JoinMeasures {
-        let (small, large) = match self.groups.len() <= other.groups.len() {
-            true => (self, other),
-            false => (other, self),
-        };
-        let joined = (small.groups.iter())
-            .map(|(k, n)| n * large.groups.get(k).copied().unwrap_or(0.0))
-            .sum();
-        JoinMeasures { rows: [self.rows, other.rows], joined }
-    }
 }
 
 /// Read `side` of relation `rel` grouped by its key.
@@ -340,16 +292,13 @@ async fn key_counts(
 ) -> Result<KeyCounts, GnitzSqlError> {
     let cols = &side.cols;
     let list = cols.join(", ");
-    let filter = match side.filter.is_empty() {
-        true => String::new(),
-        false => format!(" WHERE {}", side.filter),
-    };
     let sql = format!(
-        "SELECT {list}, COUNT(*) FROM {}{filter} GROUP BY {list}",
-        qualified_name(rel)
+        "SELECT {list}, COUNT(*) FROM {}{} GROUP BY {list}",
+        qualified_name(rel),
+        where_clause(&side.filter)
     );
     let reply = read_rows(client, schema_name, &sql).await?;
-    let unreadable = |e: gnitz_core::ValueError| GnitzSqlError::rejected(format!("{CTX} {}: {e}", rel.qualified()));
+    let unreadable = |e| unreadable(rel, e);
     let mut counts = KeyCounts { rows: 0.0, groups: FxHashMap::default() };
     for row in reply.batch.rows() {
         let n = row.get::<i64>(cols.len()).map_err(unreadable)? as f64;

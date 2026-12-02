@@ -12,21 +12,17 @@ pub(crate) trait Catalog {
     /// The relation `name` resolves to, `None` for a free name.
     fn probe(&self, name: &RelName) -> Option<Arc<RelDescriptor>>;
 
-    /// The rows of relation `tid` as an `ANALYZE` planning this statement
-    /// counted them; `None` where none did.
-    fn measured_rows(&self, _tid: u64) -> Option<f64> {
+    /// The rows of relation `tid` that `filter`, an SQL condition over its
+    /// columns or empty for all of them, keeps, at least one, as an `ANALYZE`
+    /// planning this statement counted them; `None` where none did.
+    fn measured_rows(&self, _tid: u64, _filter: &str) -> Option<f64> {
         None
     }
 
-    /// Column `col`, by schema position, of relation `tid` as an `ANALYZE`
-    /// planning this statement read it.
-    fn measured_column(&self, _tid: u64, _col: usize) -> ColMeasures {
-        ColMeasures::default()
-    }
-
-    /// The equi-join of two relations' filtered rows as an `ANALYZE` planning
-    /// this statement read it, `None` where none did.
-    fn measured_join(&self, _sides: &[JoinOperand; 2]) -> Option<JoinMeasures> {
+    /// The rows the equi-join of two relations' filtered rows holds — the pairs
+    /// agreeing on every key column, none of them NULL — as an `ANALYZE`
+    /// planning this statement read it, `None` where none did.
+    fn measured_join(&self, _sides: &[JoinOperand; 2]) -> Option<f64> {
         None
     }
 
@@ -44,25 +40,4 @@ pub(crate) struct JoinOperand {
     pub(crate) tid: u64,
     pub(crate) cols: Vec<String>,
     pub(crate) filter: String,
-}
-
-/// What an `ANALYZE` read of an equi-join of two [`JoinOperand`]s.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct JoinMeasures {
-    /// Each side's rows, at least one.
-    pub(crate) rows: [f64; 2],
-    /// The rows their join holds: the pairs that agree on every key column,
-    /// none of them NULL.
-    pub(crate) joined: f64,
-}
-
-/// What an `ANALYZE` read of one column.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct ColMeasures {
-    /// Its distinct values, at least one; `None` where no read grouped by it,
-    /// as none does a float column.
-    pub(crate) distinct: Option<f64>,
-    /// Its least and greatest value, where a read found a numeric column
-    /// holding one.
-    pub(crate) bounds: Option<(f64, f64)>,
 }
