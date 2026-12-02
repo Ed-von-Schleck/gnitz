@@ -21,6 +21,7 @@ fn agg_ops_picks_the_value_op_and_the_count_its_nullness_needs() {
         col("s", TypeCode::String),
     );
     let (truth, maybe) = (col("t", TypeCode::Bool), ncol("m", TypeCode::Bool));
+    let huge = col("h", TypeCode::I128);
     for (func, arg, ungrouped, want) in [
         (Count, None, false, (W::Count, None)),
         (Count, Some(&nullable), false, (W::CountNonNull, None)),
@@ -57,6 +58,8 @@ fn agg_ops_picks_the_value_op_and_the_count_its_nullness_needs() {
         (Sum, &string, "SUM: not supported on TEXT column 's'"),
         (Sum, &truth, "SUM: not supported on BOOLEAN column 't'"),
         (Avg, &maybe, "AVG: not supported on BOOLEAN column 'm'"),
+        (Sum, &huge, "SUM: not supported on HUGEINT column 'h'"),
+        (Avg, &huge, "AVG: not supported on HUGEINT column 'h'"),
         (BoolAnd, &not_null, "BOOL_AND: not supported on BIGINT column 'y'"),
         (BoolOr, &float, "BOOL_OR: not supported on FLOAT column 'f'"),
     ] {

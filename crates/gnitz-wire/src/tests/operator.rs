@@ -43,6 +43,25 @@ fn output_type_is_count_i64_min_max_identity_and_sum_widening() {
     }
 }
 
+/// An exact sum is over every column SUM adds as a 64-bit integer, which it
+/// carries as an I128; narrowed, it is SUM's type.
+#[test]
+fn wide_sum_covers_every_64_bit_integer_sum() {
+    for &tc in TypeCode::ALL {
+        let sum = AggFunc::Sum
+            .output_type(tc)
+            .filter(|_| !tc.is_float() && tc.wire_stride() == 8);
+        assert_eq!(AggFunc::NarrowSum.output_type(tc), sum, "NarrowSum over {tc}");
+        if sum.is_some() {
+            assert_eq!(
+                AggFunc::WideSum.output_type(tc),
+                Some(TypeCode::I128),
+                "WideSum over {tc}"
+            );
+        }
+    }
+}
+
 /// A partial's merge aggregate keeps the partial's type.
 #[test]
 fn agg_merge_preserves_output_type() {

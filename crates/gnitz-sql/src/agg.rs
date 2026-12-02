@@ -133,8 +133,8 @@ pub(crate) fn agg_ops(
     // A float sum is of the finite values, its infinities counted beside it;
     // one over a 64-bit integer is carried as an I128, whose exact sum a 64-bit
     // one would wrap: a SUM reads it narrowed back, an AVG as it is
-    // ([`crate::hir::HirAgg`]).
-    let wide = arg.is_some_and(|c| WireAggFunc::WideSum.output_type(c.ty.tc).is_some());
+    // ([`crate::hir::HirAgg`]). A 128-bit argument sums as neither.
+    let wide = arg.is_some_and(|c| WireAggFunc::NarrowSum.output_type(c.ty.tc).is_some());
     let (sum, avg) = match arg.map(|c| c.ty.tc) {
         Some(tc) if tc.is_float() => (WireAggFunc::FiniteSum, WireAggFunc::FiniteSum),
         _ if wide => (WireAggFunc::NarrowSum, WireAggFunc::WideSum),

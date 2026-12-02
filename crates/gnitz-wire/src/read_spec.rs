@@ -6,7 +6,7 @@ use std::num::NonZeroU64;
 use std::ops::Range;
 
 use crate::codec::{Reader, Wire, Writer, decode_all};
-use crate::operator::{ComputeMap, GroupAggs, OrderKey, order_keys};
+use crate::operator::{ComputeMap, GroupAggs, MAX_ORDER_KEYS, OrderKey};
 use crate::pk::PkKeys;
 use crate::range::KeyRange;
 use crate::{MAX_COLUMNS, MAX_PK_BYTES};
@@ -191,7 +191,10 @@ impl ReadSpec {
                 SinkTag::Rows => {
                     let cut = match NonZeroU64::new(r.u64()?) {
                         None => None,
-                        Some(k) => Some(RowsCut { k, order: order_keys(r)? }),
+                        Some(k) => Some(RowsCut {
+                            k,
+                            order: r.list("order keys", MAX_ORDER_KEYS)?,
+                        }),
                     };
                     SinkKind::Rows { cut }
                 }

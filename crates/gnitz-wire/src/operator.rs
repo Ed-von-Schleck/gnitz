@@ -38,9 +38,25 @@ wire_enum! {
 }
 
 impl AggFunc {
-    /// True iff `Agg(A + B) == Agg(A) + Agg(B)`: a delta folds with no history
-    /// replay, and the value over no rows is `0`.
-    const fn is_linear(self) -> bool {
+    /// The op a reduce folds this aggregate's own output with: counts and 64-bit
+    /// sums add as a SUM, an I128 sum adds as itself, a narrowed one is derived
+    /// again, and extremes compete.
+    pub const fn merge_op(self) -> AggFunc {
+        match self {
+            AggFunc::Count
+            | AggFunc::CountNonNull
+            | AggFunc::CountPosInf
+            | AggFunc::CountNegInf
+            | AggFunc::Sum
+            | AggFunc::FiniteSum => AggFunc::Sum,
+            AggFunc::WideSum | AggFunc::NarrowSum | AggFunc::Min | AggFunc::Max => self,
+        }
+    }
+
+    /// True iff a reduce's raw output column for this aggregate can hold NULL:
+    /// a narrowed sum, and an extreme over a nullable source or no rows. A
+    /// count or a sum over no rows is `0`.
+    pub const fn raw_output_nullable(self, src_nullable: bool, ungrouped: bool) -> bool {
         match self {
             AggFunc::Count
             | AggFunc::CountNonNull
@@ -48,26 +64,10 @@ impl AggFunc {
             | AggFunc::CountNegInf
             | AggFunc::Sum
             | AggFunc::FiniteSum
-            | AggFunc::WideSum
-            | AggFunc::NarrowSum => true,
-            AggFunc::Min | AggFunc::Max => false,
+            | AggFunc::WideSum => false,
+            AggFunc::NarrowSum => true,
+            AggFunc::Min | AggFunc::Max => src_nullable || ungrouped,
         }
-    }
-
-    /// The op a reduce folds this aggregate's own output with: linear partials add,
-    /// extremes compete.
-    pub const fn merge_op(self) -> AggFunc {
-        match self {
-            // An I128 sum adds as one; a narrowed one is derived again.
-            AggFunc::WideSum | AggFunc::NarrowSum => self,
-            _ if self.is_linear() => AggFunc::Sum,
-            _ => self,
-        }
-    }
-
-    /// True iff a reduce's raw output column for this aggregate can hold NULL.
-    pub const fn raw_output_nullable(self, src_nullable: bool, ungrouped: bool) -> bool {
-        matches!(self, AggFunc::NarrowSum) || (!self.is_linear() && (src_nullable || ungrouped))
     }
 
     /// Output type code of this aggregate over a source column of type `src_tc`,
@@ -104,14 +104,15 @@ impl AggFunc {
                 | TypeCode::String
                 | TypeCode::Blob => None,
             },
-            // An exact sum over a column stored as a 64-bit integer, or over
-            // its own I128 output; narrowed, the column's own type.
-            AggFunc::WideSum if matches!(src_tc, TypeCode::I128) => Some(TypeCode::I128),
-            AggFunc::WideSum | AggFunc::NarrowSum => match AggFunc::Sum.output_type(src_tc) {
-                Some(tc) if !src_tc.is_float() && src_tc.wire_stride() == 8 => Some(match self {
-                    AggFunc::NarrowSum => tc,
-                    _ => TypeCode::I128,
-                }),
+            // Narrowed, an exact sum over a column stored as a 64-bit integer
+            // is the column's own type; wide, it is an I128 over such a column
+            // and over its own I128 output.
+            AggFunc::NarrowSum => match src_tc {
+                TypeCode::I64 | TypeCode::U64 | TypeCode::Decimal => Some(src_tc),
+                _ => None,
+            },
+            AggFunc::WideSum => match (src_tc, AggFunc::NarrowSum.output_type(src_tc)) {
+                (TypeCode::I128, _) | (_, Some(_)) => Some(TypeCode::I128),
                 _ => None,
             },
             AggFunc::Min | AggFunc::Max => Some(src_tc),
@@ -175,7 +176,7 @@ impl Wire for GroupAggs {
     }
     fn read(r: &mut Reader) -> Result<Self, String> {
         Ok(GroupAggs {
-            group_cols: col_list(r)?,
+            group_cols: r.list("column list", MAX_COLUMNS)?,
             aggs: r.list("aggregate list", MAX_COLUMNS)?,
         })
     }
@@ -284,16 +285,6 @@ impl Wire for WeightSlots {
         let skip = r.u64()?;
         Ok(WeightSlots { skip, keep })
     }
-}
-
-/// A column-index list, capped at [`MAX_COLUMNS`].
-pub(crate) fn col_list(r: &mut Reader) -> Result<Vec<u32>, String> {
-    r.list("column list", MAX_COLUMNS)
-}
-
-/// An ORDER BY key list, capped at [`MAX_ORDER_KEYS`].
-pub(crate) fn order_keys(r: &mut Reader) -> Result<Vec<OrderKey>, String> {
-    r.list("order keys", MAX_ORDER_KEYS)
 }
 
 #[cfg(test)]

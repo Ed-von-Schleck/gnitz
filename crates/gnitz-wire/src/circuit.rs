@@ -3,7 +3,7 @@
 //! whole circuit out as one catalog cell.
 
 use crate::codec::{Reader, Wire, Writer, decode_all};
-use crate::operator::{ComputeMap, GroupAggs, OrderKey, WeightSlots, col_list, order_keys};
+use crate::operator::{ComputeMap, GroupAggs, MAX_ORDER_KEYS, OrderKey, WeightSlots};
 use crate::{MAX_COLUMNS, MAX_WORKERS, TypeCode};
 
 // ---------------------------------------------------------------------------
@@ -398,27 +398,21 @@ impl OpNode {
 
     /// [`Self::write`]'s inverse. Framing only: [`Self::check`] is [`Circuit::push`]'s.
     fn read(r: &mut Reader) -> Result<OpNode, String> {
-        fn slots(r: &mut Reader) -> Result<Vec<ReindexSlot>, String> {
-            r.list("slot list", MAX_COLUMNS)
-        }
         Ok(match r.get::<Opcode>()? {
             Opcode::ScanDelta => {
                 let (source, bound) = (r.u64()?, r.get()?);
-                let scatter = match r.bool()? {
-                    false => None,
-                    true => Some(slots(r)?),
-                };
+                let scatter = r.bool()?.then(|| r.list("slot list", MAX_COLUMNS)).transpose()?;
                 OpNode::ScanDelta { source, bound, scatter }
             }
             Opcode::Filter => OpNode::Filter(r.bytes32()?.to_vec()),
             Opcode::MapExpr => OpNode::Map(MapKind::Compute(r.get()?)),
             Opcode::MapReindex => {
                 let nulls = r.get()?;
-                let key = slots(r)?;
-                let keep = col_list(r)?;
+                let key = r.list("slot list", MAX_COLUMNS)?;
+                let keep = r.list("column list", MAX_COLUMNS)?;
                 OpNode::Map(MapKind::Reindex { keep, key, nulls })
             }
-            Opcode::MapHashRow => OpNode::Map(MapKind::HashRow { cols: slots(r)? }),
+            Opcode::MapHashRow => OpNode::Map(MapKind::HashRow { cols: r.list("slot list", MAX_COLUMNS)? }),
             Opcode::Negate => OpNode::Negate,
             Opcode::Union => OpNode::Union,
             Opcode::Distinct => OpNode::WeightClamp(ClampKind::Distinct),
@@ -438,14 +432,14 @@ impl OpNode {
             }
             Opcode::TopN => {
                 let slots = r.get()?;
-                let group_cols = col_list(r)?;
-                let order = order_keys(r)?;
+                let group_cols = r.list("column list", MAX_COLUMNS)?;
+                let order = r.list("order keys", MAX_ORDER_KEYS)?;
                 OpNode::TopN { group_cols, order, slots }
             }
             Opcode::Window => {
                 let (rank, dense_rank) = (r.bool()?, r.bool()?);
                 let group = r.get()?;
-                let order = order_keys(r)?;
+                let order = r.list("order keys", MAX_ORDER_KEYS)?;
                 OpNode::Window { group, order, rank, dense_rank }
             }
         })
