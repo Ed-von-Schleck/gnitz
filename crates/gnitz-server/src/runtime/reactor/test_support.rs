@@ -59,13 +59,7 @@ impl Reactor {
 /// A reactor over `n` fresh W2M rings, with the writer of each.
 pub(crate) fn reactor_with_rings(n: usize) -> (Reactor, Vec<W2mWriter>) {
     let (writers, receiver) = test_rings(n, 64 * 1024);
-    let r = Reactor::new(Limits::TEST, receiver).expect("reactor");
-    if n == 0 {
-        // A drain raises the level only when a worker moves its position, which
-        // over no worker never happens: there every position is applied.
-        r.applied.raise(u64::MAX);
-    }
-    (r, writers)
+    (Reactor::new(Limits::TEST, receiver).expect("reactor"), writers)
 }
 
 /// A train lease of one read of `kind`, written to every one of `n` fresh

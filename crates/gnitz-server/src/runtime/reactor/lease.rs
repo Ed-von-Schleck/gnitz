@@ -62,12 +62,10 @@ struct TrainRoute {
 
 impl Reactor {
     /// Route every unread slot of every worker's ring, raise the applied level
-    /// when a worker has moved its position, and give back each ring whose
+    /// to the lowest position the workers have applied, and give back each ring whose
     /// worker named a shortage of room.
     pub(super) fn drain_all_w2m(self) {
-        if let Some(at) = self.w2m.lowest_applied_if_moved() {
-            self.applied.raise(at);
-        }
+        self.applied.raise(self.w2m.lowest_applied());
         for w in 0..self.w2m.num_workers() {
             // Answered ahead of the reads: a worker names a shortage behind its
             // last publish, so the reads route every slot the give-back must reach.
@@ -117,7 +115,7 @@ impl Reactor {
             return;
         };
         let reader = t.reader.take_if(|(r, _)| *r == w);
-        if slot.passed() && reader.is_none() {
+        if slot.passed && reader.is_none() {
             slot.detach();
         }
         t.queues[w].push_back(slot);

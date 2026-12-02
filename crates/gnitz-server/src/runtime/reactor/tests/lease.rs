@@ -20,7 +20,7 @@ fn read_now(train: Train<'_>) -> Vec<(u32, u64, i64)> {
     while let Some(f) = try_poll_once(train.next()).expect("routed").expect("no fault") {
         let rows = f.rows(&schema);
         let pk = u64::from_be_bytes(rows.get_pk_bytes(0).try_into().unwrap());
-        got.push((f.slot.worker, pk, rows.get_weight(0)));
+        got.push((f.slot.worker as u32, pk, rows.get_weight(0)));
     }
     got
 }

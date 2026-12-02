@@ -260,7 +260,7 @@ fn the_master_park_arms_only_while_every_ring_is_quiet() {
     let (mut writers, receiver) = test_rings(2, ring_capacity(64, 4, 8));
 
     for w in 0..2 {
-        receiver.arm().expect("quiet rings arm");
+        receiver.arm(0).expect("quiet rings arm");
         assert!(writers[w].master_parked());
         let wakes = receiver.wakes();
         assert!(writers[w].try_publish(id(1), false, 64, |s| s[0] = 1).is_ok());
@@ -269,10 +269,10 @@ fn the_master_park_arms_only_while_every_ring_is_quiet() {
         assert!(writers[1 - w].try_publish(id(1), false, 64, |s| s[0] = 2).is_ok());
         assert_eq!(receiver.wakes(), wakes + 1, "a publish behind the take wakes nobody");
 
-        assert!(receiver.arm().is_none(), "unread data refuses the arm");
+        assert!(receiver.arm(0).is_none(), "unread data refuses the arm");
         assert!(!writers[0].master_parked(), "and leaves the park disarmed");
         assert_eq!(receiver.try_read_slot(0).expect("ring 0's publish").worker, 0);
-        assert!(receiver.arm().is_none(), "ring 1's unread data refuses it too");
+        assert!(receiver.arm(0).is_none(), "ring 1's unread data refuses it too");
         assert_eq!(receiver.try_read_slot(1).expect("ring 1's publish").worker, 1);
     }
 }

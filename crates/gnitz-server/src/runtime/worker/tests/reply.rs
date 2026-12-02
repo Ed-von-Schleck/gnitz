@@ -74,7 +74,7 @@ pub(in crate::runtime::worker) fn frames(rx: &W2mReceiver) -> Vec<Frame> {
         let bytes = slot.bytes().to_vec();
         out.push(Frame {
             req: slot.request_id.get(),
-            passed: slot.passed(),
+            passed: slot.passed,
             ctrl: peek_control_block(&bytes).expect("a control block"),
             bytes,
         });

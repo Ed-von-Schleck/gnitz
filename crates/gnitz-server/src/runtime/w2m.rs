@@ -45,7 +45,8 @@
 //! hold, that takes that arm wakes the worker's park. So a waiting worker
 //! still sees the SAL. The master parks on one word of its own over all the
 //! rings, whose arm a publish, a moved applied position or a shortage on any
-//! ring takes.
+//! ring takes; it re-tests the lowest applied position against the level its
+//! caller last raised.
 
 use std::cell::{Cell, UnsafeCell};
 use std::collections::VecDeque;
@@ -305,12 +306,6 @@ impl RingCursor {
         }
     }
 
-    /// Back to the data head, the virtual offset unmoved.
-    #[inline]
-    fn rewind(&mut self) {
-        self.phys = W2M_HEADER_SIZE as u64;
-    }
-
     /// Where the ring's origin puts the virtual offset `virt`.
     fn phys_of(&self, virt: u64) -> u64 {
         let origin = self.header().origin.load(Ordering::Acquire);
@@ -378,7 +373,6 @@ fn rings(parks: WorkerParks, capacity: usize) -> std::io::Result<(Vec<W2mWriter>
             header: start.header(),
             writer_park: park,
             holds,
-            applied: Cell::new(0),
             answered: Cell::new(0),
             slots: UnsafeCell::new(InFlightState {
                 read: start,
@@ -441,33 +435,28 @@ impl W2mWriter {
         debug_assert!(vrel <= wc.virt, "cursor inversion: vrel={vrel} vwc={}", wc.virt);
         let used = wc.virt - vrel;
         debug_assert!(used <= wc.dcap(), "used {used} exceeds DCAP {}", wc.dcap());
-        let room_to_end = wc.room_to_end();
-        // SAFETY: this writer is its ring's one producer, and each branch
-        // finds the bytes it writes unborrowed: past `write_cursor`, or all of
-        // an empty ring.
+        // SAFETY: this writer is its ring's one producer, and finds the bytes
+        // it writes unborrowed: past `write_cursor`, or all of an empty ring.
         unsafe {
             if used == 0 {
                 // The ring is empty: the message starts at the data head, which
                 // becomes this offset.
-                wc.rewind();
+                wc.phys = W2M_HEADER_SIZE as u64;
                 wc.header().origin.store(wc.virt, Ordering::Release);
-            } else if total <= room_to_end {
-                if used + total > wc.dcap() {
-                    return Err(vrel);
-                }
             } else {
-                // The tail is too short: the message starts at the data head,
-                // past a SKIP marker over the tail.
-                debug_assert!(
-                    room_to_end >= RING_PREFIX_BYTES,
-                    "no room for a SKIP marker at phys={}",
-                    wc.phys
-                );
-                if used + room_to_end + total > wc.dcap() {
+                // A tail too short for the message is skipped: it starts at the
+                // data head, past a SKIP marker over the tail.
+                // The tail is a positive multiple of the 8-byte stride, so it
+                // always holds the marker.
+                let room = wc.room_to_end();
+                let skip = if total > room { room } else { 0 };
+                if used + skip + total > wc.dcap() {
                     return Err(vrel);
                 }
-                wc.store_prefix(wc.phys, SKIP_MARKER);
-                wc.advance(room_to_end);
+                if skip != 0 {
+                    wc.store_prefix(wc.phys, SKIP_MARKER);
+                    wc.advance(skip);
+                }
             }
             debug_assert!(wc.in_step());
             wc.store_prefix(wc.phys, pack_prefix(sz, request_id, passed));
@@ -525,12 +514,13 @@ impl W2mWriter {
         let at = wc.phys_of(release);
         // SAFETY: `release` is below the write cursor and no publish laps it,
         // so the prefix of a slot this writer published starts at `at`, or
-        // the SKIP marker in front of one.
-        let mut prefix = unsafe { wc.load_prefix(at) };
-        if prefix == SKIP_MARKER {
-            // SAFETY: the slot a marker stands for starts at the data head.
-            prefix = unsafe { wc.load_prefix(W2M_HEADER_SIZE as u64) };
-        }
+        // the SKIP marker in front of one, whose slot starts at the data head.
+        let prefix = unsafe {
+            match wc.load_prefix(at) {
+                SKIP_MARKER => wc.load_prefix(W2M_HEADER_SIZE as u64),
+                prefix => prefix,
+            }
+        };
         unpack_prefix(prefix).1
     }
 
@@ -592,7 +582,7 @@ struct InFlightState {
     /// on `release_cursor` alone, so nothing outside this process reads it.
     read: RingCursor,
     /// Absolute index of the slot at the front of the queue (oldest in-flight).
-    /// A slot's `push_idx` minus `front_idx` is its position in `queue`.
+    /// A slot's index minus `front_idx` is its position in `queue`.
     front_idx: u64,
     /// One entry per in-flight slot, front = oldest: the offset the slot ends
     /// at, and where it stands.
@@ -600,9 +590,9 @@ struct InFlightState {
 }
 
 impl InFlightState {
-    /// Where the in-flight slot `push_idx` stands.
-    fn state(&mut self, push_idx: u64) -> &mut SlotState {
-        &mut self.queue[(push_idx - self.front_idx) as usize].1
+    /// Where the in-flight slot `idx` stands.
+    fn state(&mut self, idx: u64) -> &mut SlotState {
+        &mut self.queue[(idx - self.front_idx) as usize].1
     }
 }
 
@@ -619,37 +609,29 @@ impl InFlightState {
 pub struct W2mSlot {
     /// Length prefix and payload: `frame_bytes` hands them to a client send
     /// unchanged, and [`Self::bytes`] is their tail. In the ring while `ring` is
-    /// set, else the copy this slot owns.
+    /// set, else the boxed copy this slot owns.
     frame: *const [u8],
-    /// In the ring, the slot's in-flight index; else the copy's capacity. Either
-    /// is below [`PASSED_BIT`], which says the worker sent it ahead of a reply it
-    /// still owed.
-    push_idx: u64,
-    /// The ring the bytes are in, whose in-flight queue a drop releases through.
-    ring: Option<&'static WorkerRing>,
+    /// The ring the bytes are in and the slot's in-flight index there, which a
+    /// drop releases.
+    ring: Option<(&'static WorkerRing, u64)>,
     /// The id the worker's publish tagged the slot with: what the master routes
     /// it by without decoding the frame.
     pub(crate) request_id: RequestId,
     /// The worker whose ring this slot was read from.
-    pub(crate) worker: u32,
+    pub(crate) worker: u8,
+    /// The worker sent it ahead of a reply it still owed.
+    pub(crate) passed: bool,
 }
 
-/// The bit of [`W2mSlot::push_idx`] that holds [`W2mSlot::passed`].
-const PASSED_BIT: u64 = 1 << 63;
+const _: () = assert!(
+    gnitz_wire::MAX_WORKERS <= u8::MAX as usize + 1,
+    "a worker index fits `W2mSlot::worker`"
+);
 
 impl W2mSlot {
     /// The wire message alone, without the length prefix in front of it.
     pub fn bytes(&self) -> &[u8] {
         &self.frame_bytes()[gnitz_wire::FRAME_LEN_PREFIX_BYTES..]
-    }
-    /// The worker sent it ahead of a reply it still owed.
-    pub(crate) fn passed(&self) -> bool {
-        self.push_idx & PASSED_BIT != 0
-    }
-
-    /// The slot's in-flight index, or its copy's capacity.
-    fn index(&self) -> u64 {
-        self.push_idx & !PASSED_BIT
     }
 
     /// The framed bytes ready for a client send: `[sz_as_u32_le | payload]`.
@@ -664,12 +646,9 @@ impl W2mSlot {
     #[cold]
     #[inline(never)]
     pub(crate) fn detach(&mut self) {
-        let Some(ring) = self.ring.take() else { return };
-        let mut copy = std::mem::ManuallyDrop::new(Vec::with_capacity(self.frame.len()));
-        copy.extend_from_slice(self.frame_bytes());
-        ring.release(self.index());
-        self.frame = std::ptr::slice_from_raw_parts(copy.as_ptr(), copy.len());
-        self.push_idx = copy.capacity() as u64 | self.push_idx & PASSED_BIT;
+        let Some((ring, idx)) = self.ring.take() else { return };
+        self.frame = Box::into_raw(Box::<[u8]>::from(self.frame_bytes()));
+        ring.release(idx);
     }
 
     /// The bytes still pin their ring space.
@@ -682,9 +661,11 @@ impl W2mSlot {
     /// ([`Self::detach`]). Until then each poll leaves the caller's
     /// waker for the give-back to wake. Never ready on a copy.
     pub(crate) fn poll_give_back(&self, cx: &mut Context<'_>) -> Poll<()> {
-        let Some(ring) = self.ring else { return Poll::Pending };
+        let Some((ring, idx)) = self.ring else {
+            return Poll::Pending;
+        };
         // SAFETY: a `WorkerRing` is `!Sync`, and this borrow ends with the call.
-        let state = unsafe { (*ring.slots.get()).state(self.index()) };
+        let state = unsafe { (*ring.slots.get()).state(idx) };
         match state {
             SlotState::GivenBack => Poll::Ready(()),
             _ => {
@@ -697,32 +678,18 @@ impl W2mSlot {
     /// The slot's control header, aborting on failure: the ring is a trusted
     /// mapping, so a malformed slot is corruption.
     pub(crate) fn control(&self) -> DecodedControl {
-        match peek_control_block(self.bytes()) {
-            Ok(ctrl) => ctrl,
-            Err(e) => gnitz_fatal_abort!(
-                "w2m: worker={} slot control decode failed: {} — ring corrupt",
-                self.worker,
-                e
-            ),
-        }
+        peek_control_block(self.bytes()).unwrap_or_else(|e| corrupt_control(self.worker as usize, e))
     }
 }
 
 impl Drop for W2mSlot {
     fn drop(&mut self) {
         match self.ring {
-            Some(ring) => ring.release(self.index()),
-            None => drop_copy(self.frame, self.index()),
+            Some((ring, idx)) => ring.release(idx),
+            // SAFETY: `detach` leaked this box.
+            None => drop(unsafe { Box::from_raw(self.frame.cast_mut()) }),
         }
     }
-}
-
-/// Free [`W2mSlot::detach`]'s copy at `frame`, of capacity `cap`.
-#[cold]
-#[inline(never)]
-fn drop_copy(frame: *const [u8], cap: u64) {
-    // SAFETY: `detach` took the copy's parts from the one buffer it leaked.
-    drop(unsafe { Vec::from_raw_parts(frame as *mut u8, frame.len(), cap as usize) });
 }
 
 // ---------------------------------------------------------------------------
@@ -737,8 +704,6 @@ struct WorkerRing {
     writer_park: &'static Park,
     /// The leases the worker sends nothing more for, which only the master writes.
     holds: &'static HoldTable,
-    /// The header's `applied` the master last read.
-    applied: Cell<u64>,
     /// The header's `want_room` the master last answered.
     answered: Cell<u64>,
     /// The read cursor and the in-flight slots, behind the cell its slots
@@ -747,46 +712,14 @@ struct WorkerRing {
 }
 
 impl WorkerRing {
-    /// The worker has published past the master's read cursor, moved its
-    /// applied position, or named a shortage the master has not answered.
-    #[inline]
-    fn has_unread(&self) -> bool {
-        // SAFETY: a `WorkerRing` is `!Sync`, and this borrow ends with the statement.
-        let read = unsafe { (*self.slots.get()).read.virt };
-        self.header.write.load(Ordering::SeqCst) != read
-            || self.applied_moved()
-            || self.header.want_room.load(Ordering::SeqCst) != self.answered.get()
-    }
-
-    /// The worker has moved its applied position since [`W2mReceiver::lowest_applied`] last
-    /// read it. SeqCst for the master's park.
-    #[inline]
-    fn applied_moved(&self) -> bool {
-        self.header.applied.load(Ordering::SeqCst) != self.applied.get()
-    }
-
-    /// Wake every task awaiting with a slot of this ring, to copy it out.
-    #[cold]
-    fn wake_holders(&self) {
-        // SAFETY: a `WorkerRing` is `!Sync`, and this borrow ends with the call;
-        // a wake only queues its task.
-        let st = unsafe { &mut *self.slots.get() };
-        for (_, state) in st.queue.iter_mut() {
-            if let SlotState::Waiting(w) = state {
-                w.wake_by_ref();
-                *state = SlotState::GivenBack;
-            }
-        }
-    }
-
-    /// Mark the slot identified by `push_idx` as released. Advances
-    /// `release_cursor` through the front-consecutive released prefix and, if it
-    /// advanced and the writer asked, wakes the writer's park. `push_idx` is the
-    /// caller's own in-flight slot, released once: `W2mSlot`'s drop and `detach`.
-    fn release(&self, push_idx: u64) {
+    /// Mark the in-flight slot `idx` as released. Advances `release_cursor`
+    /// through the front-consecutive released prefix and, if it advanced and
+    /// the writer asked, wakes the writer's park. `idx` is the caller's own
+    /// in-flight slot, released once: `W2mSlot`'s drop and `detach`.
+    fn release(&self, idx: u64) {
         // SAFETY: a `WorkerRing` is `!Sync`, and this borrow ends with the call.
         let st = unsafe { &mut *self.slots.get() };
-        *st.state(push_idx) = SlotState::Released;
+        *st.state(idx) = SlotState::Released;
 
         let mut last_vrc = None;
         while let Some(&(vrc, SlotState::Released)) = st.queue.front() {
@@ -801,12 +734,25 @@ impl WorkerRing {
     }
 }
 
-/// Abort on a worker's applied position `at`, below the `last` one read.
-/// Outlined so `at` is not spilled onto the stack on the path that never aborts.
+/// Abort on a slot of `worker`'s ring whose control block does not decode.
+/// Outlined so the decode error is not spilled onto the stack on the path of
+/// every frame.
 #[cold]
 #[inline(never)]
-fn applied_moved_back(at: u64, last: u64) -> ! {
-    gnitz_fatal_abort!("w2m: applied position {at:#x} moved back from {last:#x} — ring header corrupt");
+fn corrupt_control(worker: usize, e: String) -> ! {
+    gnitz_fatal_abort!("w2m: worker={worker} slot control decode failed: {e} — ring corrupt")
+}
+
+/// Abort on the slot prefix `prefix` at `phys`, which is empty, names no
+/// request, or spans past the write cursor `vwc` (as the data head's prefix
+/// does behind a SKIP marker with no slot past it). Outlined so its arguments are not
+/// spilled onto the stack on the path that never aborts.
+#[cold]
+#[inline(never)]
+fn corrupt_slot(worker: usize, prefix: u64, phys: u64, vwc: u64) -> ! {
+    gnitz_fatal_abort!(
+        "w2m: worker={worker} slot prefix {prefix:#x} at phys={phys} is empty, names no request or overruns the write cursor {vwc} — ring corrupt"
+    );
 }
 
 /// Master's read side of W2M.
@@ -840,7 +786,7 @@ impl W2mReceiver {
         // Loaded behind the `vwc` that shows the message at this offset.
         if hdr.origin.load(Ordering::Acquire) == st.read.virt {
             debug_assert!(st.queue.is_empty(), "a slot in flight across a rewind");
-            st.read.rewind();
+            st.read.phys = W2M_HEADER_SIZE as u64;
         }
         // SAFETY: `read < vwc`, and a publish puts a whole slot below `vwc`,
         // the marker in front of it included.
@@ -848,32 +794,17 @@ impl W2mReceiver {
         if prefix == SKIP_MARKER {
             let pad = st.read.room_to_end();
             st.read.advance(pad);
-            if st.read.virt == vwc {
-                gnitz_fatal_abort!(
-                    "w2m::try_read_slot: SKIP marker at phys={} with no message past it — ring corrupt",
-                    st.read.phys,
-                );
-            }
-            // SAFETY: as above.
+            // SAFETY: the data head lies within the ring; a marker with no
+            // slot past it leaves `read` at `vwc`, which the span test aborts on.
             prefix = unsafe { st.read.load_prefix(st.read.phys) };
         }
         debug_assert!(st.read.in_step());
         let (sz, request_id, passed) = unpack_prefix(prefix);
-        let Some(request_id) = request_id else {
-            gnitz_fatal_abort!(
-                "w2m::try_read_slot: request id 0 at phys={} — ring corrupt",
-                st.read.phys
-            )
-        };
         // `slot_stride(0)` is 8, so a zero-size slot would pass the span test.
-        if sz == 0 || st.read.virt + slot_stride(sz) > vwc {
-            gnitz_fatal_abort!(
-                "w2m::try_read_slot: size={} at phys={} overruns the write cursor {} — ring corrupt",
-                sz,
-                st.read.phys,
-                vwc,
-            );
-        }
+        let in_span = sz != 0 && st.read.virt + slot_stride(sz) <= vwc;
+        let Some(request_id) = request_id.filter(|_| in_span) else {
+            corrupt_slot(worker, prefix, st.read.phys, vwc)
+        };
         let payload_at = (st.read.phys + RING_PREFIX_BYTES) as usize;
         // SAFETY: the slot ends below `vwc`, and its bytes are the writer's
         // again only once this slot is released.
@@ -885,43 +816,24 @@ impl W2mReceiver {
         };
         st.read.advance(slot_stride(sz));
 
-        let push_idx = st.front_idx + st.queue.len() as u64;
+        let idx = st.front_idx + st.queue.len() as u64;
         st.queue.push_back((st.read.virt, SlotState::Held));
         Some(W2mSlot {
             frame,
-            push_idx: push_idx | if passed { PASSED_BIT } else { 0 },
-            ring: Some(ring),
+            ring: Some((ring, idx)),
             request_id,
-            worker: worker as u32,
+            worker: worker as u8,
+            passed,
         })
     }
 
-    /// [`Self::lowest_applied`], once any worker has moved its applied
-    /// position since it was last read. Every apply addresses every launched
-    /// worker, so the log is applied as far as the slowest of them has applied it.
-    #[inline]
-    pub(crate) fn lowest_applied_if_moved(&self) -> Option<u64> {
-        self.rings
-            .iter()
-            .any(WorkerRing::applied_moved)
-            .then(|| self.lowest_applied())
-    }
-
     /// The lowest position any worker has applied the log through, 0 while one
-    /// is short of its boot recovery. A worker's position only rises: one below
-    /// the position last read aborts.
-    #[cold]
+    /// is short of its boot recovery, and every position over no worker. Every
+    /// apply addresses every launched worker, so the log is applied as far as
+    /// the slowest of them has applied it. SeqCst for the master's park.
     pub(crate) fn lowest_applied(&self) -> u64 {
-        let applied = |ring: &WorkerRing| {
-            let (at, last) = (ring.header.applied.load(Ordering::Acquire), ring.applied.get());
-            if at < last {
-                applied_moved_back(at, last);
-            }
-            ring.applied.set(at);
-            at
-        };
-        let lowest = self.rings.iter().map(applied).min();
-        lowest.expect("a receiver over no worker has no applied position")
+        let applied = self.rings.iter().map(|r| r.header.applied.load(Ordering::SeqCst));
+        applied.min().unwrap_or(u64::MAX)
     }
 
     /// Answer a shortage of room `worker` has named since the last call, by
@@ -931,11 +843,17 @@ impl W2mReceiver {
     pub(crate) fn answer_shortage(&self, worker: usize) -> bool {
         let ring = &self.rings[worker];
         let want = ring.header.want_room.load(Ordering::SeqCst);
-        if want == ring.answered.get() {
+        if want == ring.answered.replace(want) {
             return false;
         }
-        ring.answered.set(want);
-        ring.wake_holders();
+        // SAFETY: a `WorkerRing` is `!Sync`, and this borrow ends with the
+        // loop; a wake only queues its task.
+        for (_, state) in unsafe { &mut *ring.slots.get() }.queue.iter_mut() {
+            if let SlotState::Waiting(w) = state {
+                w.wake_by_ref();
+                *state = SlotState::GivenBack;
+            }
+        }
         true
     }
 
@@ -959,14 +877,23 @@ impl W2mReceiver {
             .publish_waking(ring.header.release.value(), ring.writer_park);
     }
 
-    /// Arm the master's park unless a ring has unread data, a moved applied
-    /// position or a shortage: the futex word and the value a wait on it
-    /// compares. `None` leaves it disarmed, and the caller drains and retries,
-    /// never parks. The arm and the cursor loads behind it are SeqCst, the
-    /// master's half of the pair [`Park`] describes. The arm stays set until a
-    /// publish takes it, which moves the value; nothing else does.
-    pub fn arm(&self) -> Option<(*const AtomicU32, u32)> {
-        self.master.arm_for(|| !self.rings.iter().any(WorkerRing::has_unread))
+    /// Arm the master's park unless a ring has unread data or a shortage, or
+    /// the lowest applied position is past `applied`, the level the caller last
+    /// raised: the futex word and the value a wait on it compares. `None` leaves it disarmed, and the
+    /// caller drains and retries, never parks. The arm and the loads behind it
+    /// are SeqCst, the master's half of the pair [`Park`] describes. The arm
+    /// stays set until a publish takes it, which moves the value; nothing else
+    /// does.
+    pub fn arm(&self, applied: u64) -> Option<(*const AtomicU32, u32)> {
+        self.master.arm_for(|| {
+            self.lowest_applied() <= applied
+                && self.rings.iter().all(|r| {
+                    // SAFETY: a `WorkerRing` is `!Sync`, and this borrow ends with the statement.
+                    let read = unsafe { (*r.slots.get()).read.virt };
+                    r.header.write.load(Ordering::SeqCst) == read
+                        && r.header.want_room.load(Ordering::SeqCst) == r.answered.get()
+                })
+        })
     }
 
     pub fn num_workers(&self) -> usize {

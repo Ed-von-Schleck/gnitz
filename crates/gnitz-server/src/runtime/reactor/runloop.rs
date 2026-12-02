@@ -96,7 +96,7 @@ impl Reactor {
             if !run_queue_is_empty() {
                 return false;
             }
-            if let Some((word, at)) = self.w2m.arm() {
+            if let Some((word, at)) = self.w2m.arm(self.applied.get()) {
                 // A 32-bit word with no `FUTEX2_PRIVATE`, since the park is
                 // `MAP_SHARED` across `fork()`; the mask matches any waker.
                 const FUTEX2_SIZE_U32: u32 = 2;
