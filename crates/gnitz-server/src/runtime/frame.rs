@@ -121,7 +121,7 @@ impl<'a> WireMsg<'a> {
     /// `out`, so a corked reply never passes through a buffer of its own.
     pub(crate) fn encode_framed(&self, out: &mut Vec<u8>) {
         let sz = self.size();
-        out.reserve(gnitz_wire::FRAME_LEN_PREFIX_BYTES + sz);
+        gnitz_wire::frame_buf::reserve(out, gnitz_wire::FRAME_LEN_PREFIX_BYTES + sz);
         out.extend_from_slice(&gnitz_wire::frame_len_prefix(sz));
         append_rows_frame(out, &self.hdr, self.blob, self.data);
     }

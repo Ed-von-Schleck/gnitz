@@ -302,7 +302,7 @@ impl ClientTransport {
         if let Err(len) = append_framed(out, encode) {
             // Refused into an empty buffer, it takes the allocation it grew.
             if at == 0 {
-                release(out);
+                gnitz_wire::frame_buf::release(out, OUT_RETAIN_BYTES);
             }
             return Err(len);
         }
@@ -523,25 +523,16 @@ impl OutBuf {
         &mut self.buf
     }
 
-    /// Advance the cursor by `n` written bytes, emptying the buffer with
-    /// [`release`] once everything is written.
+    /// Advance the cursor by `n` written bytes, emptying the buffer once
+    /// everything is written.
     fn advance(&mut self, n: usize) {
         // Total by construction: `n` is what the sink took of `pending`.
         debug_assert!(n <= self.buf.len() - self.off);
         self.off += n;
         if self.off == self.buf.len() {
-            release(&mut self.buf);
+            gnitz_wire::frame_buf::release(&mut self.buf, OUT_RETAIN_BYTES);
             self.off = 0;
         }
-    }
-}
-
-/// Empty an outbound buffer, giving an allocation past `OUT_RETAIN_BYTES`
-/// back to the frame-buffer pool.
-fn release(buf: &mut Vec<u8>) {
-    buf.clear();
-    if buf.capacity() > OUT_RETAIN_BYTES {
-        gnitz_wire::frame_buf::recycle(std::mem::take(buf));
     }
 }
 

@@ -3,7 +3,8 @@
 //! a one-CQE awaiter polls its op's slot, next-of-many awaiters park in
 //! a [`WakeQueue`](crate::runtime::sync::WakeQueue), an ACK round parks on the
 //! applied [`Level`] until every launched worker has applied the log through
-//! its group, and every deadline sits in one deadline map.
+//! its group, a sleep's deadline sits in one deadline map, and an op's in its
+//! slot.
 //!
 //! This file holds the reactor's state and the CQE `user_data` encoding. The
 //! rest is split by concept: `runloop` (scheduling, the pass and its sleep on

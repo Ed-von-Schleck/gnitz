@@ -81,3 +81,39 @@ fn read_fills_its_buffer_and_yields_the_cqe_res() {
     let (res, buf) = r.block_on(r.read(leaked(OwnedFd::from(rd)), vec![0; 16].into()));
     assert_eq!((res, &buf[..5]), (5, &b"bytes"[..]));
 }
+
+/// An op past its deadline is cancelled: awaited, it yields `-ECANCELED`;
+/// abandoned, its cancelled CQE frees its slot and its carry.
+#[test]
+fn an_op_past_its_deadline_is_cancelled() {
+    const TIMEOUT: Duration = Duration::from_millis(10);
+    let r = make_reactor();
+    // A read of an empty pipe whose writer stays open completes only when cancelled.
+    let (rd, _wr) = std::io::pipe().expect("pipe");
+    let rd = leaked(OwnedFd::from(rd));
+    let pending_read = |carry: Rc<()>| {
+        let mut buf: Box<[u8]> = vec![0; 8].into();
+        let sqe = opcode::Read::new(types::Fd(rd.as_raw_fd()), buf.as_mut_ptr(), 8)
+            .offset(u64::MAX)
+            .build();
+        // SAFETY: the SQE writes the boxed buffer, which the op carries.
+        let op = unsafe { r.push_op(sqe, (buf, carry)) };
+        op.cancel_at(r.now() + TIMEOUT);
+        op
+    };
+    let carry = Rc::new(());
+
+    let start = Instant::now();
+    r.tick(); // the deadline is taken from a clock read after `start`
+    let (res, _) = r.block_on(pending_read(Rc::clone(&carry)));
+    assert_eq!(res, -libc::ECANCELED);
+    assert!(start.elapsed() >= TIMEOUT, "cancelled before its deadline");
+
+    drop(pending_read(Rc::clone(&carry)));
+    assert_eq!(Rc::strong_count(&carry), 2, "the abandoned op keeps its carry");
+    assert!(
+        poll_until(r, || Rc::strong_count(&carry) == 1),
+        "until its deadline cancels it"
+    );
+    assert_eq!(r.ops.len(), 0);
+}

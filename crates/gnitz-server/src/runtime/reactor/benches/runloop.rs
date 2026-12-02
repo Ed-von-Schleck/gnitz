@@ -44,8 +44,8 @@ fn arm(label: &str, r: Reactor, park: impl AsyncFn() + 'static, mut publish: imp
 /// on. Each pass wakes the task from its park and runs it into the next one.
 ///
 /// `task` wakes itself, and is the floor under the others. `op` is a one-shot op
-/// through the ring, `op+deadline` the same raced against a timer as every client
-/// send is. `recv` is one client frame through the armed recv and the
+/// through the ring, `op+deadline` the same with a deadline, as every client
+/// send has. `recv` is one client frame through the armed recv and the
 /// connection's queue. `acks` is a wait on a position every worker publishes,
 /// and `train` one row frame of a scan's reply.
 #[test]
@@ -65,8 +65,9 @@ fn reactor_pass_bench() {
 
     let r = make_reactor();
     let send = async move || {
-        let op = select2(nop(r), r.sleep(Limits::TEST.client_send_timeout)).await;
-        assert!(matches!(op, Either::A(_)));
+        let op = nop(r);
+        op.cancel_at(r.now() + Limits::TEST.client_send_timeout);
+        assert_eq!(op.await.0, 0);
     };
     arm("op+deadline", r, send, || ());
 

@@ -1,6 +1,7 @@
 //! One-shot ops: an SQE that posts one CQE to one awaiter, the two meeting in a
-//! slot freed by the later of them. `fsync`, `child_exit` and `read` are
-//! three; `conn` pushes the rest.
+//! slot freed by the later of them, and the deadline past which an op is
+//! cancelled. `fsync`, `child_exit` and `read` are three; `conn` pushes the
+//! rest.
 
 use std::any::Any;
 
@@ -18,13 +19,23 @@ pub(super) struct Ops {
     /// Each op's slot, freed by the later of its CQE and its awaiter's end
     /// (taking the result, or being dropped), and then reused.
     slots: RefCell<Slab<OpSlot>>,
+    /// No op is past its deadline before this; `None` only when no op has one.
+    due: Cell<Option<Instant>>,
     /// Ops pushed. Each op's id holds this count, cut to the bits above its
     /// slot that `ID_MASK` keeps.
     pushed: Cell<u64>,
 }
 
-/// Where a one-shot op's CQE `res` meets its awaiter.
-enum OpSlot {
+/// Where a one-shot op's CQE `res` meets its awaiter, and the deadline past
+/// which the op is cancelled.
+struct OpSlot {
+    state: OpState,
+    /// The deadline, and the op's `user_data` its cancel names; `None` for an
+    /// op without one, and once it is cancelled or has completed.
+    deadline: Option<(Instant, u64)>,
+}
+
+enum OpState {
     /// No CQE yet; the waker of the awaiter's last poll.
     Waiting(Option<Waker>),
     /// The CQE's `res`, not yet taken by the awaiter.
@@ -52,20 +63,21 @@ impl Ops {
         let slot = (user_data & OP_SLOT_MASK) as usize;
         let mut slots = self.slots.borrow_mut();
         let entry = slots.get_mut(slot).expect("an op's slot lives until its CQE");
-        match std::mem::replace(entry, OpSlot::Done(res)) {
-            OpSlot::Waiting(waker) => {
+        entry.deadline = None;
+        match std::mem::replace(&mut entry.state, OpState::Done(res)) {
+            OpState::Waiting(waker) => {
                 if let Some(w) = waker {
                     w.wake();
                 }
             }
-            OpSlot::Abandoned(carry) => {
+            OpState::Abandoned(carry) => {
                 slots.remove(slot);
                 drop(slots);
                 // Outside the borrow: the carry may hold the last handle on a
                 // connection.
                 drop(carry);
             }
-            OpSlot::Done(_) => unreachable!("a second CQE for op {user_data:#x}"),
+            OpState::Done(_) => unreachable!("a second CQE for op {user_data:#x}"),
         }
     }
 }
@@ -91,13 +103,21 @@ impl<C: 'static> Op<C> {
     }
 
     /// Cancel this op, which has not completed: its CQE comes early,
-    /// `-ECANCELED` unless it was completing anyway. Queued like any SQE: its
-    /// `user_data` carries the op's count, so a cancel still queued when the op
-    /// completes and its slot is reused names no other op.
+    /// `-ECANCELED` (or `-EINTR`) unless it was completing anyway. Queued like
+    /// any SQE. Clears its deadline, which has nothing left to cancel.
     pub(super) fn cancel(&self) {
-        let sqe = opcode::AsyncCancel::new(self.user_data).build();
-        // SAFETY: the SQE names no memory.
-        unsafe { self.reactor.push(sqe, udata(KIND_CANCEL, 0)) };
+        self.reactor.ops.slots.borrow_mut()[self.slot()].deadline = None;
+        self.reactor.cancel_op(self.user_data);
+    }
+
+    /// Cancel this op, should it not have completed by `at`, by the first pass
+    /// that begins at or past `at`, whether the op is awaited or abandoned by
+    /// then. Replaces an earlier deadline. The deadline costs no entry in the
+    /// deadline map: it is kept in the op's slot, which that pass walks.
+    pub(super) fn cancel_at(&self, at: Instant) {
+        let ops = &self.reactor.ops;
+        ops.slots.borrow_mut()[self.slot()].deadline = Some((at, self.user_data));
+        ops.due.set(Some(ops.due.get().map_or(at, |due| due.min(at))));
     }
 }
 
@@ -108,16 +128,16 @@ impl<C: 'static + Unpin> Future for Op<C> {
         assert!(self.carry.is_some(), "an op polled after its result");
         let slot = self.slot();
         let mut slots = self.reactor.ops.slots.borrow_mut();
-        let res = match &mut slots[slot] {
-            OpSlot::Done(res) => *res,
-            OpSlot::Waiting(waker) => {
+        let res = match &mut slots[slot].state {
+            OpState::Done(res) => *res,
+            OpState::Waiting(waker) => {
                 match waker {
                     Some(w) if w.will_wake(cx.waker()) => {}
                     _ => *waker = Some(cx.waker().clone()),
                 }
                 return Poll::Pending;
             }
-            OpSlot::Abandoned(_) => unreachable!("a live op's slot marked abandoned"),
+            OpState::Abandoned(_) => unreachable!("a live op's slot marked abandoned"),
         };
         slots.remove(slot);
         drop(slots);
@@ -130,16 +150,50 @@ impl<C: 'static> Drop for Op<C> {
         let Some(carry) = self.carry.take() else { return };
         let slot = self.slot();
         let mut slots = self.reactor.ops.slots.borrow_mut();
-        if let OpSlot::Done(_) = slots[slot] {
+        if let OpState::Done(_) = slots[slot].state {
             // `carry` drops at the end, after the borrow.
             slots.remove(slot);
         } else {
-            slots[slot] = OpSlot::Abandoned(Box::new(carry));
+            slots[slot].state = OpState::Abandoned(Box::new(carry));
         }
     }
 }
 
 impl Reactor {
+    /// The earliest an op can be past its deadline.
+    pub(super) fn ops_due(self) -> Option<Instant> {
+        self.ops.due.get()
+    }
+
+    /// Cancel every op past its deadline, awaited or abandoned.
+    pub(super) fn cancel_overdue_ops(self) {
+        let now = self.now();
+        if self.ops.due.get().is_none_or(|due| due > now) {
+            return;
+        }
+        let mut due = None::<Instant>;
+        for (_, slot) in self.ops.slots.borrow_mut().iter_mut() {
+            match slot.deadline {
+                Some((at, _)) if at > now => due = Some(due.map_or(at, |d| d.min(at))),
+                Some((_, user_data)) => {
+                    slot.deadline = None;
+                    self.cancel_op(user_data);
+                }
+                None => {}
+            }
+        }
+        self.ops.due.set(due);
+    }
+
+    /// Queue a cancel of the op `user_data` names. Its `user_data` carries the
+    /// op's count, so a cancel still queued when the op completes and its slot
+    /// is reused names no other op.
+    fn cancel_op(self, user_data: u64) {
+        let sqe = opcode::AsyncCancel::new(user_data).build();
+        // SAFETY: the SQE names no memory.
+        unsafe { self.push(sqe, udata(KIND_CANCEL, 0)) };
+    }
+
     /// Queue `sqe` as a one-shot op holding `carry` until its CQE, and return
     /// its awaiter, which yields the CQE `res` and `carry`. Not submitted.
     ///
@@ -149,7 +203,10 @@ impl Reactor {
     /// low bits alone, so a second CQE would complete the slot's next op early
     /// and free that op's carry while its SQE still reads it.
     pub(super) unsafe fn push_op<C: 'static>(self, sqe: io_uring::squeue::Entry, carry: C) -> Op<C> {
-        let slot = self.ops.slots.borrow_mut().insert(OpSlot::Waiting(None)) as u64;
+        let slot = (self.ops.slots.borrow_mut()).insert(OpSlot {
+            state: OpState::Waiting(None),
+            deadline: None,
+        }) as u64;
         debug_assert!(slot <= OP_SLOT_MASK, "{slot} ops in flight");
         let pushed = self.ops.pushed.get() + 1;
         self.ops.pushed.set(pushed);

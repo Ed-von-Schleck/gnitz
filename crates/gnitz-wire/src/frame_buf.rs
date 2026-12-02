@@ -155,6 +155,15 @@ pub fn recycle(buf: Vec<u8>) {
     }
 }
 
+/// Empty `buf`, keeping an allocation of at most `retain` bytes and giving a
+/// larger one back.
+pub fn release(buf: &mut Vec<u8>, retain: usize) {
+    buf.clear();
+    if buf.capacity() > retain {
+        recycle(std::mem::take(buf));
+    }
+}
+
 /// One user of the pool, which holds buffers while any is alive.
 pub(crate) struct Use(());
 

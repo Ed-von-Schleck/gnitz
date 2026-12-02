@@ -433,7 +433,7 @@ fn retire_leaves_the_socket_open_and_fail_ends_the_recv() {
     peer.conn.fail();
     assert_eq!(read_nonblocking(&partner, 1), Some(vec![]), "fail shuts it down");
     assert_eq!(
-        r.block_on(peer.send_owned(SendBody::Owned(vec![1]))),
+        r.block_on(peer.send_owned(SendBody::Owned(vec![1]))).map(drop),
         Err(PeerGone),
         "a send on the shut socket fails at once"
     );
@@ -500,7 +500,7 @@ fn a_session_seals_what_is_sent_and_closes_behind_its_goodbye() {
     // Read concurrently: the body outgrows the socketpair's buffers.
     let body: Vec<u8> = (0..2 * SEAL_TURN_BYTES + 5).map(|i| (i % 251) as u8).collect();
     let (p, sent) = (Rc::clone(&peer), body.clone());
-    r.spawn(async move { p.send_raw(SendBody::Owned(sent)).await.expect("sent") });
+    r.spawn(async move { drop(p.send_raw(SendBody::Owned(sent)).await.expect("sent")) });
     let mut got = Vec::new();
     assert!(poll_until(r, || {
         while let Some(bytes) = read_nonblocking(&partner, 64 * 1024) {
@@ -527,7 +527,9 @@ fn send_owned_loops_until_full_payload_sent_over_socketpair() {
     let payload_len = 200 * 1024;
     let drain_t = spawn_drain(receiver, payload_len);
 
-    let sent = r.block_on(peer.send_owned(SendBody::Owned(vec![0x5Au8; payload_len])));
+    let sent = r
+        .block_on(peer.send_owned(SendBody::Owned(vec![0x5Au8; payload_len])))
+        .map(drop);
     // Shuts the socket down before the join: after a truncated send the
     // drain's blocking `read` would otherwise never return.
     peer.abort();
@@ -543,20 +545,19 @@ fn send_owned_skips_an_empty_body_and_fails_the_connection_on_a_refused_send() {
     let r = make_reactor();
     let (peer, partner) = admitted(r);
     let empty = peer.send_owned(SendBody::Owned(Vec::new()));
-    assert_eq!(try_poll_once(empty), Some(Ok(())));
+    assert_eq!(try_poll_once(empty).map(|sent| sent.map(drop)), Some(Ok(())));
     assert_eq!(r.ops.len(), 0, "no op was pushed");
     assert_eq!(read_nonblocking(&partner, 1), None, "nothing was sent");
 
     drop(partner);
-    let sent = r.block_on(peer.send_owned(SendBody::Owned(vec![1])));
+    let sent = r.block_on(peer.send_owned(SendBody::Owned(vec![1]))).map(drop);
     assert_eq!(sent, Err(PeerGone));
     assert!(peer.conn.is_gone());
 }
 
 /// A peer that never reads is evicted once a send makes no progress past the
-/// deadline. The abandoned send keeps its connection and body — here a ring slot,
-/// whose `release_cursor` shows when it drops — until its late CQE, since the
-/// kernel may still read the body.
+/// deadline: the send is cancelled, and its CQE hands back the connection and
+/// the body — here a ring slot, whose `release_cursor` shows when it drops.
 #[test]
 fn send_owned_evicts_a_client_that_never_drains() {
     const TIMEOUT: Duration = Duration::from_millis(10);
@@ -573,7 +574,7 @@ fn send_owned_evicts_a_client_that_never_drains() {
     let held = ring.release_cursor(0);
 
     let start = Instant::now();
-    let res = r.block_on(peer.send_owned(SendBody::Slot(slot)));
+    let res = r.block_on(peer.send_owned(SendBody::Slot(slot))).map(drop);
     let elapsed = start.elapsed();
     assert_eq!(res, Err(PeerGone), "a client that never drains must be evicted");
     assert!(peer.conn.is_gone(), "eviction finishes the connection");
@@ -581,19 +582,13 @@ fn send_owned_evicts_a_client_that_never_drains() {
         elapsed >= TIMEOUT,
         "evicted after {elapsed:?}, before the {TIMEOUT:?} deadline"
     );
-    // No pass has drained since the eviction's.
-    assert_eq!(
-        (r.ops.len(), Rc::strong_count(&peer.conn), ring.release_cursor(0)),
-        (1, 3, held),
-        "the abandoned send holds its connection and body, beside the recv"
-    );
-
-    // The eviction shut the socket down, so the abandoned send completes.
+    assert_eq!(r.ops.len(), 0, "the cancelled send is over");
+    assert!(ring.release_cursor(0) > held, "and has let go of its body");
+    // The eviction shut the socket down, which ends the recv too.
     assert!(
         poll_until(r, || Rc::strong_count(&peer.conn) == 1),
-        "the abandoned send must complete and let go of the connection"
+        "the reactor lets go of the connection"
     );
-    assert!(ring.release_cursor(0) > held, "and of its body");
 }
 
 /// A failed accept is retried once its backoff has passed: a socket that does
@@ -685,7 +680,7 @@ fn a_stalled_send_gives_its_slot_back_with_its_ring() {
 
     let done = Rc::new(Cell::new(None));
     let out = Rc::clone(&done);
-    r.spawn(async move { out.set(Some(peer.send_owned(SendBody::Slot(slot)).await)) });
+    r.spawn(async move { out.set(Some(peer.send_owned(SendBody::Slot(slot)).await.map(drop))) });
     for _ in 0..100 {
         r.tick();
     }
@@ -788,6 +783,30 @@ fn flush_if_full_ships_only_a_full_cork() {
             "corked={corked}"
         );
     }
+}
+
+/// A flush keeps the cork's allocation for the replies after it, but not one a
+/// large reply grew.
+#[test]
+fn a_flush_keeps_the_cork_within_bounds() {
+    let big = 4 * COALESCE_MAX_BYTES;
+    let r = make_reactor();
+    let (mut peer, receiver) = Peer::over_socketpair(r);
+    let drain = spawn_drain(receiver, 16 + big);
+    peer.cork(&[1; 16]);
+    let at = peer.egress.as_ptr();
+    r.block_on(peer.flush_egress()).expect("an open peer");
+    assert_eq!(
+        (peer.egress.len(), peer.egress.as_ptr()),
+        (0, at),
+        "the allocation is kept"
+    );
+
+    peer.cork(&vec![2; big]);
+    r.block_on(peer.flush_egress()).expect("an open peer");
+    assert_eq!(peer.egress.capacity(), 0, "the grown one is freed");
+    drop(peer);
+    assert_eq!(drain.join().expect("drain thread"), (16 + big) as u64);
 }
 
 /// A corked frame reports a gone peer at its flush; the failure finishes the

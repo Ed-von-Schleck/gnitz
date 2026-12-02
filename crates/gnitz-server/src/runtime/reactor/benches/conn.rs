@@ -141,3 +141,42 @@ fn pushed_train_band_bench() {
         }
     }
 }
+
+/// One request and its small reply, the shape of every point read and ACK: the
+/// request taken off the queue, the reply corked, and the cork flushed.
+#[test]
+#[ignore = "benchmark; run with --release --ignored --nocapture --test-threads=1"]
+fn reply_round_bench() {
+    use std::io::Write;
+    const ROUNDS: usize = 50_000;
+    for reply_len in [64usize, 4096] {
+        let r = make_reactor();
+        // A server's loop always has a deadline pending: its tick and step loops'.
+        r.spawn(r.sleep(Duration::from_secs(3600)));
+        let (mut peer, partner) = Peer::over_socketpair(r);
+        let drain = spawn_drain(partner.try_clone().expect("clone"), ROUNDS * reply_len);
+        let request = gnitz_wire::framed(&[0x11; 32]);
+        let reply = vec![0x22u8; reply_len];
+        let counters = Counters::open([Event::INSTRUCTIONS, Event::INSTRUCTIONS.with_kernel()]);
+        let mut total = [0u64; 2];
+        for _ in 0..ROUNDS {
+            (&partner).write_all(&request).expect("write");
+            let ((), counted) = counters.measure(|| {
+                r.block_on(async {
+                    drop(peer.next_request().await.expect("a request"));
+                    peer.cork(&reply);
+                    peer.flush_egress().await.expect("an open peer");
+                })
+            });
+            total = std::array::from_fn(|i| total[i] + counted[i]);
+        }
+        drop(peer);
+        drop(partner);
+        assert_eq!(drain.join().expect("drain"), (ROUNDS * reply_len) as u64);
+        println!(
+            "reply_round_bench reply={reply_len:>4}B {:>7.0} user, {:>7.0} user+kernel instr/round",
+            total[0] as f64 / ROUNDS as f64,
+            total[1] as f64 / ROUNDS as f64
+        );
+    }
+}

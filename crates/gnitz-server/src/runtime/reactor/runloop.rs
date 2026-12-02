@@ -44,7 +44,8 @@ impl Reactor {
         out
     }
 
-    /// Drain CQEs and every W2M ring, then fire every passed deadline — ahead of
+    /// Drain CQEs and every W2M ring, then fire every passed deadline, waking a
+    /// timer or cancelling an op — ahead of
     /// the poll, so what landed since the last pass is served in this one. Then
     /// poll each task queued on entry, once; a task woken by those polls runs next
     /// pass. A task spawned by them runs next pass too, unless a stale wake left
@@ -54,6 +55,7 @@ impl Reactor {
         self.dispatch_cqes();
         self.drain_all_w2m();
         self.timers.fire();
+        self.cancel_overdue_ops();
 
         let mut root = false;
         for _ in 0..RUN_QUEUE.with(|q| q.borrow().len()) {
@@ -73,7 +75,7 @@ impl Reactor {
     /// a cross-process `FUTEX_WAKE`.
     pub(super) fn submit_or_sleep(self, block: bool) {
         self.arm_recvs();
-        let until = self.timers.earliest();
+        let until = self.timers.earliest().into_iter().chain(self.ops_due()).min();
         let sleep = block
             && run_queue_is_empty()
             && until.is_none_or(|at| at > Instant::now())

@@ -39,9 +39,9 @@ fn a_task_spawns_during_its_own_poll() {
 
 /// A waker that outlived its task wakes whichever task took its key since, or
 /// none; either costs at most one spurious poll, however often it wakes, as
-/// the run queue dedups by task key. `send_owned`'s eviction leaves
-/// such a waker behind: the abandoned send's slot body keeps its task's waker
-/// until the op's CQE, and a give-back of its ring fires it.
+/// the run queue dedups by task key. A send dropped mid-flight leaves such a
+/// waker behind: the abandoned send's slot body keeps its task's waker until
+/// the op's CQE, and a give-back of its ring fires it.
 #[test]
 fn a_stale_wake_costs_at_most_a_spurious_poll() {
     let r = make_reactor();

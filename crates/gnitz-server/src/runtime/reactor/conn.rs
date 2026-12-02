@@ -592,7 +592,9 @@ pub(crate) struct Peer {
     reactor: Reactor,
     conn: Rc<ClientConn>,
     /// Replies written but not yet sent, concatenated so a run of pipelined
-    /// requests leaves as one send.
+    /// requests leaves as one send. Its allocation is kept from flush to flush
+    /// while it is at most twice [`COALESCE_MAX_BYTES`]; a larger one goes back
+    /// to [`gnitz_wire::frame_buf`]'s pool.
     egress: Vec<u8>,
     /// A level, and the value it must reach before this peer sends a byte;
     /// see [`Self::fence`]. Left up once reached, which holds nothing back.
@@ -675,14 +677,20 @@ impl Peer {
         self.flush_egress().await
     }
 
-    /// Write everything corked, as one send. No-op when nothing is pending.
+    /// Write everything corked, as one send, and take the cork's allocation
+    /// back once it is sent. No-op when nothing is pending. The bytes leave
+    /// the cork before the send: a flush dropped mid-send leaves them to it.
     pub(crate) async fn flush_egress(&mut self) -> Result<(), PeerGone> {
         self.live()?;
         if self.egress.is_empty() {
             return Ok(());
         }
-        let buf = std::mem::take(&mut self.egress);
-        self.send_raw(SendBody::Owned(buf)).await
+        let corked = SendBody::Owned(std::mem::take(&mut self.egress));
+        if let Some(SendBody::Owned(mut buf)) = self.send_raw(corked).await? {
+            gnitz_wire::frame_buf::release(&mut buf, 2 * COALESCE_MAX_BYTES);
+            self.egress = buf;
+        }
+        Ok(())
     }
 
     /// Send `body` behind whatever is corked: copied into the cork, or alone
@@ -695,7 +703,7 @@ impl Peer {
             body.holding(self.flush_egress()).await?;
         }
         if self.egress.is_empty() && len > COALESCE_MAX_BYTES / 2 {
-            return self.send_raw(body).await;
+            return self.send_raw(body).await.map(drop);
         }
         self.cork(body.bytes());
         Ok(())
@@ -739,18 +747,20 @@ impl Peer {
         }
     }
 
-    /// Send `body`'s whole byte range. Loops on short sends; each kernel
-    /// send has its own `Limits::client_send_timeout` deadline, past which the
-    /// client is evicted. A failed or evicted send finishes the connection
-    /// ([`ClientConn::fail`]).
+    /// Send `body`'s whole byte range, and hand it back. Loops on short sends;
+    /// a client that takes no byte for `Limits::client_send_timeout` has the
+    /// send waiting on it cancelled, and is evicted. A failed or evicted send
+    /// finishes the connection ([`ClientConn::fail`]).
     ///
     /// A W2M slot is sent from its ring until the ring is given back while a
     /// send waits on the client: that send is cancelled, the slot copied out,
     /// and the rest sent from the copy.
-    async fn send_owned(&self, body: SendBody) -> Result<(), PeerGone> {
+    async fn send_owned(&self, body: SendBody) -> Result<SendBody, PeerGone> {
         let (reactor, conn) = (self.reactor, &self.conn);
+        let timeout = reactor.conns.limits.client_send_timeout;
         let mut out = (body, Rc::clone(conn));
         let mut sent = 0usize;
+        let mut stalled_since = reactor.now();
         while sent < out.0.bytes().len() {
             let rest = &out.0.bytes()[sent..];
             // A send longer than an SQE carries goes out over several.
@@ -759,65 +769,56 @@ impl Peer {
             // SAFETY: the op holds `out` until the CQE: the body, whose bytes
             // stay in place as it moves, and the connection whose fd the SQE names.
             let mut op = unsafe { reactor.push_op(sqe, out) };
+            op.cancel_at(stalled_since + timeout);
             let mut given_back = false;
-            let waited = select2(
-                std::future::poll_fn(|cx| {
-                    let polled = Pin::new(&mut op).poll(cx);
-                    if polled.is_pending()
-                        && !given_back
-                        && let SendBody::Slot(s) = &op.carry().0
-                        && s.poll_give_back(cx).is_ready()
-                    {
-                        op.cancel();
-                        given_back = true;
-                    }
-                    polled
-                }),
-                reactor.sleep(reactor.conns.limits.client_send_timeout),
-            )
+            let (rc, carry) = std::future::poll_fn(|cx| {
+                let polled = Pin::new(&mut op).poll(cx);
+                if polled.is_pending()
+                    && !given_back
+                    && let SendBody::Slot(s) = &op.carry().0
+                    && s.poll_give_back(cx).is_ready()
+                {
+                    op.cancel();
+                    given_back = true;
+                }
+                polled
+            })
             .await;
-            let rc = match waited {
-                Either::A((rc, carry)) => {
-                    out = carry;
-                    if given_back && let SendBody::Slot(s) = &mut out.0 {
-                        // The CQE has come, so no SQE reads the body.
-                        s.detach();
-                        // Cut short for the copy: no progress, and no failure.
-                        if rc == -libc::ECANCELED || rc == -libc::EINTR {
-                            continue;
-                        }
-                    }
-                    rc
+            out = carry;
+            let cancelled = rc == -libc::ECANCELED || rc == -libc::EINTR;
+            let overdue = reactor.now() >= stalled_since + timeout;
+            if given_back && let SendBody::Slot(s) = &mut out.0 {
+                // The CQE has come, so no SQE reads the body.
+                s.detach();
+                // Cut short for the copy: no progress, and no failure.
+                if cancelled && !overdue {
+                    continue;
                 }
-                // Evicted; a completion that raced the timer still counts as failed.
-                // The abandoned send completes only once the socket errors; its
-                // op's slot holds the connection and body until then.
-                Either::B(()) => {
-                    gnitz_warn!(
-                        "client fd={} made no send progress for {:?}; evicting",
-                        conn.fd(),
-                        reactor.conns.limits.client_send_timeout
-                    );
-                    conn.fail();
-                    return Err(PeerGone);
-                }
-            };
+            }
             // A zero is the kernel accepting nothing, which is not progress either.
             if rc <= 0 {
+                if cancelled && overdue {
+                    gnitz_warn!(
+                        "client fd={} made no send progress for {timeout:?}; evicting",
+                        conn.fd()
+                    );
+                }
                 conn.fail();
                 return Err(PeerGone);
             }
             sent += rc as usize;
+            stalled_since = reactor.now();
         }
-        Ok(())
+        Ok(out.0)
     }
 
     /// Send `body`: as it is on a plain socket, sealed by the session
     /// [`SEAL_TURN_BYTES`] a turn otherwise. Every turn but the last is sent
     /// under [`SendBody::holding`], so no send waits on the client holding a
     /// W2M slot whose ring was given back; the last is sent with `body`
-    /// dropped. Waits out the [`fence`](Self::fence) first.
-    async fn send_raw(&self, mut body: SendBody) -> Result<(), PeerGone> {
+    /// dropped. Waits out the [`fence`](Self::fence) first. Hands `body` back
+    /// once sent, unless it is a slot sent under a session.
+    async fn send_raw(&self, mut body: SendBody) -> Result<Option<SendBody>, PeerGone> {
         if let Some((level, at)) = self.fence
             && level.get() < at
         {
@@ -826,7 +827,7 @@ impl Peer {
         }
         let conn = &self.conn;
         let Some(session) = &conn.session else {
-            return self.send_owned(body).await;
+            return self.send_owned(body).await.map(Some);
         };
         let len = body.bytes().len();
         let mut off = 0;
@@ -837,8 +838,16 @@ impl Peer {
             off += turn;
             let sending = self.send_owned(SendBody::Owned(records));
             if off == len {
-                drop(body);
-                return sending.await;
+                let kept = match body {
+                    // Let go of before the last turn waits on the client.
+                    SendBody::Slot(slot) => {
+                        drop(slot);
+                        None
+                    }
+                    kept => Some(kept),
+                };
+                sending.await?;
+                return Ok(kept);
             }
             body.holding(sending).await?;
         }
