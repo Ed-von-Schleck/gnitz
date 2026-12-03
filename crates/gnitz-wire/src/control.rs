@@ -530,7 +530,7 @@ pub const SCAN_MULTI_MAX_RELATIONS: usize = 16;
 // ---------------------------------------------------------------------------
 
 /// The control header's `flags` word, whose bit layout [`encode_frame_head`]
-/// and [`read_control`] alone know.
+/// and `read_control` alone know.
 ///
 /// A request sets `verb`, on a push `conflict_mode`, on a `PUSH_TXN` item
 /// `whole_read`, and on a write spanning several frames `continuation`; the

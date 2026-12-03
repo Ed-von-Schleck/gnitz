@@ -119,11 +119,10 @@ fn each_guard_rejects_its_own_forgery() {
     }
 }
 
-/// The exact bytes of a compound-PK schema whose last column carries every flag
-/// and a long name. `gnitz-mirror` relies on the format as a view's schema
-/// identity.
+/// A compound-PK schema whose last column carries every flag and a long name
+/// decodes to itself, its PK in declared order.
 #[test]
-fn the_record_layout_is_fixed() {
+fn a_compound_pk_record_round_trips_in_declared_pk_order() {
     let long = "a_rather_long_column_name";
     let cols = [
         col(TypeCode::U64, "b", false),
@@ -135,19 +134,9 @@ fn the_record_layout_is_fixed() {
             name: long,
         },
     ];
-    #[rustfmt::skip]
-    let mut want: Vec<u8> = vec![
-        2, 0,                        // pk_count
-        1, 0,                        // PK indices, in declared PK-tuple order
-        3, 0,                        // column_count
-        8, 0, 0, 1, 0, 0, 0, b'b',   // U64, no flags, scale 0, name "b"
-        6, 0, 0, 1, 0, 0, 0, b'a',   // I32, no flags, scale 0, name "a"
-        18, 0b11, 9, 25, 0, 0, 0,    // DECIMAL, nullable|hidden, scale 9
-    ];
-    want.extend_from_slice(long.as_bytes());
-    assert_eq!(encode(cols.iter().copied(), &[1, 0]), want);
     // PK order is the declared `(a, b)`, not column order `(b, a)`.
-    let (got, pk) = decode_cols(&want).unwrap();
+    let record = encode(cols.iter().copied(), &[1, 0]);
+    let (got, pk) = decode_cols(&record).unwrap();
     assert_eq!((got, pk.as_slice()), (cols.to_vec(), &[1u32, 0][..]));
 }
 

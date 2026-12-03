@@ -1,7 +1,7 @@
 //! What reaches a server from a peer it has not admitted: the bytes of a
 //! connection, deframed under the inbound budget — before the handshake under
-//! its frame ceiling, after it under the full one — and the first frame read
-//! as a HELLO. However the bytes split across reads,
+//! its frame ceiling, after it under the full one. However the bytes split
+//! across reads,
 //! they deframe to the same frames and end the same way — but for the budget,
 //! which charges a frame until it is taken, so a run whose reads hold more
 //! frames at once may stop short at its cap.
@@ -17,13 +17,9 @@ fn hello_fuzz() {
             return;
         };
         let step = cut as usize % 17 + 1;
-        let [(frames, _), _] = [false, true].map(|admitted| {
+        for admitted in [false, true] {
             let whole = deframe(stream, stream.len().max(1), admitted, BUDGET);
             agree(&whole, &deframe(stream, step, admitted, BUDGET), step);
-            whole
-        });
-        if let Some(f) = frames.first() {
-            let _ = gnitz_wire::read_client_hello(f);
         }
     });
 }

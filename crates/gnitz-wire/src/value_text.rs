@@ -80,7 +80,7 @@ fn pk_text(types: impl IntoIterator<Item = ColType>, pk: &[u8]) -> String {
 /// The PostgreSQL-style refusal of an insert of key `pk` into `schema.table`,
 /// an integrity violation:
 /// `cols` names its PK columns, `, `-joined, and `types` are their types
-/// ([`pk_text`]). The engine's COMMIT-time check and a client's check at the
+/// (`pk_text`). The engine's COMMIT-time check and a client's check at the
 /// statement both spell the refusal here.
 pub fn pk_violation(
     schema: &str,

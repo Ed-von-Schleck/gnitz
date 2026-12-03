@@ -114,11 +114,6 @@ fn server_hello(status: gnitz_wire::AuthStatus) -> Vec<u8> {
     framed(&gnitz_wire::server_hello(status))
 }
 
-/// The HELLO a server of another protocol version refuses ours with.
-fn other_version_hello() -> Vec<u8> {
-    other_release_hello("")
-}
-
 /// The HELLO a server of another protocol version refuses ours with, naming
 /// its release `release`.
 fn other_release_hello(release: &str) -> Vec<u8> {
@@ -159,7 +154,7 @@ fn hello_names_both_releases_of_a_version_mismatch() {
     );
     // A server that names no release is reported by its wire version.
     assert_refusal(
-        hello_against(b"", &other_version_hello()),
+        hello_against(b"", &other_release_hello("")),
         &format!("this build (gnitz {ours})"),
     );
 }
@@ -205,7 +200,7 @@ fn hello_refuses_anything_behind_the_server_hello() {
 #[test]
 fn hello_reports_a_refusal_from_a_peer_that_then_closes() {
     for (reply, names) in [
-        (other_version_hello(), "version mismatch"),
+        (other_release_hello(""), "version mismatch"),
         (server_hello(gnitz_wire::AuthStatus::Refused), "does not recognise"),
     ] {
         let (mut t, peer) = transport_pair();

@@ -40,26 +40,25 @@ pub const RELEASE: &str = env!("CARGO_PKG_VERSION");
 /// The longest release name a refusing server's HELLO carries.
 const MAX_RELEASE_BYTES: usize = 64;
 
-/// Why a peer's HELLO was refused.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Why a client refuses its server's HELLO.
+#[derive(Debug, PartialEq, Eq)]
 pub enum HelloError {
-    /// Not opening with "GNTZ", or not followed by what its sender's HELLO
-    /// carries: the peer is not a gnitz endpoint.
+    /// Not opening with "GNTZ", or not followed by a verdict: the server is
+    /// not a gnitz endpoint.
     Malformed,
-    /// A gnitz peer built at another wire version. `release` is the release a
-    /// refusing server names, `None` from a client or from a server that
-    /// names none.
-    Version { peer: u32, release: Option<String> },
+    /// A gnitz server built at another wire version. `release` is the release
+    /// its refusal names, `None` where it names none.
+    Version { server: u32, release: Option<String> },
 }
 
 impl fmt::Display for HelloError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            HelloError::Malformed => f.write_str("peer is not a gnitz endpoint (malformed HELLO)"),
-            HelloError::Version { peer, release: Some(theirs) } if theirs == RELEASE => write!(
+            HelloError::Malformed => f.write_str("server is not a gnitz endpoint (malformed HELLO)"),
+            HelloError::Version { server, release: Some(theirs) } if theirs == RELEASE => write!(
                 f,
                 "version mismatch: the server and this client are both gnitz {RELEASE}, but built from \
-                 different sources (wire versions {peer} and {WIRE_VERSION}); use a client built \
+                 different sources (wire versions {server} and {WIRE_VERSION}); use a client built \
                  from the server's source"
             ),
             HelloError::Version { release: Some(theirs), .. } => write!(
@@ -67,29 +66,26 @@ impl fmt::Display for HelloError {
                 "version mismatch: the server is gnitz {theirs} and this client gnitz {RELEASE}; use a \
                  client of release {theirs}"
             ),
-            HelloError::Version { peer, release: None } => write!(
+            HelloError::Version { server, release: None } => write!(
                 f,
-                "version mismatch: the peer speaks wire version {peer}, this build (gnitz {RELEASE}) wire \
+                "version mismatch: the server speaks wire version {server}, this build (gnitz {RELEASE}) wire \
                  version {WIRE_VERSION}"
             ),
         }
     }
 }
 
-/// A HELLO split at its prefix: the wire version the prefix names, and what
-/// follows it.
-fn split_hello(payload: &[u8]) -> Result<(u32, &[u8]), HelloError> {
-    match payload.split_at_checked(HELLO.len()) {
-        Some((prefix, rest)) if prefix[..4] == HELLO[..4] => Ok((crate::read_u32_le(prefix, 4), rest)),
-        _ => Err(HelloError::Malformed),
-    }
-}
-
 /// The longest access token a client's HELLO carries.
 pub const MAX_TOKEN_BYTES: usize = 256;
 
-/// The largest frame a server admits before the HELLO admits its client.
+/// The largest frame a server admits before the HELLO admits its client. A
+/// server of any version closes a longer first frame unread, with no refusal,
+/// so a client's HELLO may not grow past it in any version.
 pub const HANDSHAKE_FRAME_MAX: usize = HELLO.len() + MAX_TOKEN_BYTES;
+const _: () = assert!(
+    HANDSHAKE_FRAME_MAX == 8 + 256,
+    "every version's servers close a longer HELLO"
+);
 
 /// A client's HELLO payload: [`HELLO`], then its access token's bytes — none for
 /// a client that holds no token.
@@ -98,18 +94,20 @@ pub fn client_hello(token: &[u8]) -> Vec<u8> {
     [&HELLO[..], token].concat()
 }
 
-/// The access token a client's HELLO carries, empty when it holds none.
-pub fn read_client_hello(payload: &[u8]) -> Result<&[u8], HelloError> {
-    match split_hello(payload)? {
-        (WIRE_VERSION, token) if token.len() <= MAX_TOKEN_BYTES => Ok(token),
-        (WIRE_VERSION, _) => Err(HelloError::Malformed),
-        (peer, _) => Err(HelloError::Version { peer, release: None }),
-    }
+/// The access token a client's HELLO carries, empty when it holds none; `None`
+/// for anything but a HELLO of this wire version whose token is within
+/// [`MAX_TOKEN_BYTES`].
+pub fn read_client_hello(payload: &[u8]) -> Option<&[u8]> {
+    payload
+        .strip_prefix(&HELLO)
+        .filter(|token| token.len() <= MAX_TOKEN_BYTES)
 }
 
 /// The HELLO payload a server answers a HELLO it does not admit with, another
 /// version's or no gnitz endpoint's: [`HELLO`], then this build's [`RELEASE`],
-/// so that a client of another version can name the release it would need.
+/// so that a client of another version can name the release it would need. A
+/// client of any version reads this layout: changing it costs other versions'
+/// clients the release in their error.
 pub fn refusal_hello() -> Vec<u8> {
     [&HELLO[..], RELEASE.as_bytes()].concat()
 }
@@ -134,10 +132,16 @@ pub const fn server_hello(status: AuthStatus) -> [u8; HELLO.len() + 1] {
 
 /// The verdict a server's HELLO carries.
 pub fn read_server_hello(payload: &[u8]) -> Result<AuthStatus, HelloError> {
-    match split_hello(payload)? {
+    let Some((prefix, rest)) = payload.split_at_checked(HELLO.len()) else {
+        return Err(HelloError::Malformed);
+    };
+    if prefix[..4] != HELLO[..4] {
+        return Err(HelloError::Malformed);
+    }
+    match (crate::read_u32_le(prefix, 4), rest) {
         (WIRE_VERSION, &[v]) => AuthStatus::from_wire(v).ok_or(HelloError::Malformed),
         (WIRE_VERSION, _) => Err(HelloError::Malformed),
-        (peer, rest) => Err(HelloError::Version { peer, release: release_name(rest) }),
+        (server, rest) => Err(HelloError::Version { server, release: release_name(rest) }),
     }
 }
 

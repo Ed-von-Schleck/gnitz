@@ -1,24 +1,23 @@
 use super::*;
 
+/// A client's HELLO reads back its token, and anything but this version's
+/// HELLO with a token within bounds reads as none.
 #[test]
-fn a_hello_is_checked_at_its_prefix_and_classified() {
-    assert_eq!(read_client_hello(&HELLO), Ok(&[][..]));
-
-    let mut forged = client_hello(b"t");
-    forged[0] ^= 1;
-    assert_eq!(read_client_hello(&forged), Err(HelloError::Malformed));
-    assert_eq!(read_client_hello(&HELLO[..7]), Err(HelloError::Malformed));
-}
-
-#[test]
-fn a_client_hello_round_trips_its_token_and_refuses_a_longer_one() {
+fn a_client_hello_reads_back_only_this_versions_token() {
     for token in [&b""[..], b"gnitz_00", &[7u8; MAX_TOKEN_BYTES]] {
         let hello = client_hello(token);
         assert!(hello.len() <= HANDSHAKE_FRAME_MAX);
-        assert_eq!(read_client_hello(&hello), Ok(token));
+        assert_eq!(read_client_hello(&hello), Some(token));
     }
+    let [forged, other_version] = [0, 4].map(|at| {
+        let mut hello = client_hello(b"t");
+        hello[at] ^= 1;
+        hello
+    });
     let long = [&HELLO[..], &[0u8; MAX_TOKEN_BYTES + 1]].concat();
-    assert_eq!(read_client_hello(&long), Err(HelloError::Malformed));
+    for hello in [&forged[..], &other_version, &HELLO[..7], &long] {
+        assert_eq!(read_client_hello(hello), None, "{hello:?}");
+    }
 }
 
 #[test]
@@ -43,8 +42,11 @@ fn a_refusing_hello_names_its_release_to_a_client_of_another_version() {
     // The version is the little-endian word at offset 4, read before what follows it.
     let mut other = refusal.clone();
     other[4] ^= 1;
-    let peer = WIRE_VERSION ^ 1;
-    let want = HelloError::Version { peer, release: Some(RELEASE.to_string()) };
+    let server = WIRE_VERSION ^ 1;
+    let want = HelloError::Version {
+        server,
+        release: Some(RELEASE.to_string()),
+    };
     assert_eq!(read_server_hello(&other), Err(want));
 
     // What no release name is — a verdict byte from another version among
@@ -53,17 +55,10 @@ fn a_refusing_hello_names_its_release_to_a_client_of_another_version() {
         let hello = [&other[..HELLO.len()], rest].concat();
         assert_eq!(
             read_server_hello(&hello),
-            Err(HelloError::Version { peer, release: None }),
+            Err(HelloError::Version { server, release: None }),
             "{rest:?}"
         );
     }
-    // A client's HELLO carries its token where a refusal carries a release.
-    let mut client = client_hello(b"gnitz_0.1.8");
-    client[4] ^= 1;
-    assert_eq!(
-        read_client_hello(&client),
-        Err(HelloError::Version { peer, release: None })
-    );
 }
 
 /// One sample of every layout client and engine both decode, past the bytes
@@ -162,15 +157,44 @@ fn wire_layout_samples() -> Vec<u8> {
     let set = KeyRange::with_spans(cols, &[1], [(2, 2), (3, 3)]).unwrap();
     out.extend(ReadSpec::all_rows(ReadBound::Range(set)).encode());
 
-    // A data block: a compound (I16, U8) key, a weight, a null word, a STRING
-    // column's heap-backed cell and the heap, part of it dead.
+    // A data block of two rows, so each region's place shows: a compound
+    // (I16, U8) key, weights, null words, an I32 column, a STRING column's
+    // heap-backed and inline cells, and the heap, part of it dead.
     let mut heap = Vec::new();
-    let cell = encode_german_string(b"a value past the inline cell", &mut heap);
+    let cells = [
+        encode_german_string(b"a value past the inline cell", &mut heap),
+        encode_german_string(b"ab", &mut heap),
+    ];
     let mut pk = Vec::new();
-    push_opk(&mut pk, 2, key_image(TypeCode::I16, -2i16 as u128));
-    push_opk(&mut pk, 1, 3);
-    let regions: [&[u8]; 5] = [&pk, &(-1i64).to_le_bytes(), &1u64.to_le_bytes(), &cell, &heap];
+    for (k, u) in [(-2i16, 3u8), (258, 6)] {
+        push_opk(&mut pk, 2, key_image(TypeCode::I16, k as u128));
+        push_opk(&mut pk, 1, u as u128);
+    }
+    let regions: [&[u8]; 6] = [
+        &pk,
+        &[(-1i64).to_le_bytes(), 2i64.to_le_bytes()].concat(),
+        &[1u64.to_le_bytes(), 0u64.to_le_bytes()].concat(),
+        &[0i32.to_le_bytes(), 7i32.to_le_bytes()].concat(),
+        &cells.concat(),
+        &heap,
+    ];
     wal::append_block(&regions, 1, &mut out);
+    // The same block behind a write frame, once under a read basis and once
+    // blind.
+    let item = |basis| multi_frame::PushTxnItem {
+        target,
+        conflict_mode: WireConflictMode::Error,
+        basis,
+        blob: b"shape",
+        data: regions.iter().copied().collect(),
+    };
+    multi_frame::encode_push_txn(
+        &mut out,
+        &[
+            item(Some(multi_frame::ReadBasis { lsn: 3, whole_table: true })),
+            item(None),
+        ],
+    );
 
     let schema = [
         schema_record::RecordCol {
@@ -180,13 +204,19 @@ fn wire_layout_samples() -> Vec<u8> {
             name: "k",
         },
         schema_record::RecordCol {
+            ty: TypeCode::I32.into(),
+            nullable: false,
+            hidden: false,
+            name: "j",
+        },
+        schema_record::RecordCol {
             ty: ColType::decimal(9),
             nullable: true,
             hidden: true,
             name: "v",
         },
     ];
-    let record = schema_record::encode(schema.iter().copied(), &[0]);
+    let record = schema_record::encode(schema.iter().copied(), &[1, 0]);
     let desc = RelDescriptorBlob {
         class: RelClass::FedView,
         pk_repeats: true,
@@ -243,7 +273,7 @@ fn wire_layout_samples() -> Vec<u8> {
 fn the_wire_layouts_are_pinned_to_the_epoch() {
     assert_eq!(
         (WIRE_EPOCH, crate::checksum(&wire_layout_samples())),
-        (46, 0x5223_3ead_b35d_11e7),
+        (46, 0xf4cd_9b44_22b6_4ba1),
         "a client↔engine layout moved: bump WIRE_EPOCH and this digest together"
     );
 }

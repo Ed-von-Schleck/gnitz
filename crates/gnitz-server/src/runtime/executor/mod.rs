@@ -290,18 +290,19 @@ async fn handshake(peer: &mut Peer, served: Option<Rc<Served>>) -> bool {
     let Some(hello) = peer.next_request().await else {
         return false;
     };
-    let Ok(token) = gnitz_wire::read_client_hello(hello.as_slice()) else {
+    let Some(token) = gnitz_wire::read_client_hello(hello.as_slice()) else {
         // This build's HELLO, so a client of another version reports the
         // mismatch, and its release, which the client names.
         peer.cork(&gnitz_wire::framed(&gnitz_wire::refusal_hello()));
         return false;
     };
-    let admitted = match served.as_deref().and_then(|s| s.tokens.as_ref()) {
-        None => true,
+    use gnitz_wire::AuthStatus::{Accepted, Refused};
+    let status = match served.as_deref().and_then(|s| s.tokens.as_ref()) {
+        None => Accepted,
         Some(tokens) => match tokens.check(token) {
             Some(name) => {
                 gnitz_debug!("a connection authenticated with access token {name:?}");
-                true
+                Accepted
             }
             None => {
                 gnitz_info!(
@@ -309,17 +310,12 @@ async fn handshake(peer: &mut Peer, served: Option<Rc<Served>>) -> bool {
                     peer.peer_addr()
                         .map_or_else(|| "a client".to_string(), |a| a.to_string())
                 );
-                false
+                Refused
             }
         },
     };
-    let status = if admitted {
-        gnitz_wire::AuthStatus::Accepted
-    } else {
-        gnitz_wire::AuthStatus::Refused
-    };
     peer.cork(&gnitz_wire::framed(&gnitz_wire::server_hello(status)));
-    admitted
+    status == Accepted
 }
 
 // ---------------------------------------------------------------------------

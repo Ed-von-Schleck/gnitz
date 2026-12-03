@@ -115,68 +115,6 @@ fn roundtrips_every_bound_against_every_sink() {
     }
 }
 
-/// The request blob's bytes, one spec per sink kind. A change to them moves
-/// `WIRE_EPOCH`.
-#[test]
-fn the_encoded_bytes_are_pinned() {
-    let rows = ReadSpec {
-        bound: ReadBound::None,
-        exclude: None,
-        predicate: vec![1, 2],
-        sink: ReadSink {
-            map: None,
-            kind: SinkKind::Rows {
-                cut: cut(5, vec![OrderKey { col: 3, desc: true, nulls_first: true }]),
-            },
-        },
-    };
-    #[rustfmt::skip]
-    let want = [
-        0,                      // bound: none
-        0,                      // no exclusion
-        2, 0, 0, 0, 1, 2,       // predicate
-        0,                      // no map
-        0,                      // sink: rows
-        5, 0, 0, 0, 0, 0, 0, 0, // cut k
-        1, 0,                   // order keys
-        3, 0, 0, 0, 0b11,       // column, desc | nulls first
-    ];
-    assert_eq!(rows.encode(), want);
-
-    let fold = ReadSpec {
-        bound: ReadBound::PkSet(PkKeys::from_sorted(1, vec![4, 9])),
-        exclude: Some(PkKeys::from_sorted(1, vec![7])),
-        predicate: vec![],
-        sink: ReadSink {
-            map: Some(ComputeMap {
-                program: vec![7],
-                out_cols: vec![(TypeCode::I64, true)],
-            }),
-            kind: SinkKind::Fold {
-                agg: GroupAggs {
-                    group_cols: vec![2],
-                    aggs: vec![AggDescriptor::of(AggFunc::Min, 4)],
-                },
-                also: Vec::new(),
-            },
-        },
-    };
-    #[rustfmt::skip]
-    let want = [
-        2, 1, 2, 0, 0, 0, 4, 9, // bound: PK set, stride, count, keys
-        1, 1, 1, 0, 0, 0, 7,    // an exclusion: stride, count, keys
-        0, 0, 0, 0,             // predicate
-        1,                      // a map
-        1, 0, 9, 1,             // one output slot: I64, nullable
-        1, 0, 0, 0, 7,          // program
-        1,                      // sink: fold
-        1, 0, 2, 0, 0, 0,       // group columns
-        1, 0, 3, 4, 0, 0, 0,    // aggregates: MIN over column 4
-        0, 0,                   // no further map
-    ];
-    assert_eq!(fold.encode(), want);
-}
-
 /// A probe's keys decode to themselves and route as a `PkSet` bound; trailing
 /// bytes, an empty blob and any other bound are refused.
 #[test]
