@@ -171,6 +171,15 @@ fn primary_key_precedence() {
         ),
         // A second table-level clause resolves before its conflict is reported too.
         ("CREATE TABLE t (a BIGINT, PRIMARY KEY (a), PRIMARY KEY (typo))", "typo"),
+        // Every declaration is checked before a REFERENCES parent is looked up.
+        (
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, x BIGINT REFERENCES missing(id), PRIMARY KEY (x))",
+            "Multiple PRIMARY KEYs",
+        ),
+        (
+            "CREATE TABLE t (id SERIAL, x BIGINT REFERENCES missing(id), PRIMARY KEY (id, x))",
+            "SERIAL column 'id'",
+        ),
     ] {
         assert_rejects(sql, plan_table(&cat, sql), needle);
     }
@@ -222,17 +231,13 @@ fn a_repeated_unique_is_rejected_unless_both_are_named() {
 }
 
 /// An inline UNIQUE builds an index, so it takes only what an index takes: a
-/// key column, a user name, and an index record (the columns plus the source
-/// PK) within the key arity limit.
+/// key column, and an index record (the columns plus the source PK) within the
+/// key arity limit.
 #[test]
 fn an_inline_unique_must_be_an_admissible_index() {
     let cat = catalog(vec![]);
     for (sql, needle) in [
         ("CREATE TABLE t (id BIGINT PRIMARY KEY, name TEXT UNIQUE)", "'name'"),
-        (
-            "CREATE TABLE t (id BIGINT PRIMARY KEY, a BIGINT, CONSTRAINT _my_idx UNIQUE(a))",
-            "cannot start with '_'",
-        ),
         (
             "CREATE TABLE t (a BIGINT, b BIGINT, c BIGINT, d BIGINT, e BIGINT, f BIGINT, \
              UNIQUE(e, f), PRIMARY KEY (a, b, c, d))",
@@ -352,6 +357,11 @@ fn an_unhonoured_clause_or_fk_target_is_named() {
         ("CREATE TEMPORARY TABLE t (id BIGINT PRIMARY KEY)", "TEMPORARY"),
         // Inheriting would silently drop the parent's columns.
         ("CREATE TABLE t (id BIGINT PRIMARY KEY) INHERITS (p)", "INHERITS"),
+        // A partitioned parent refuses every row no partition takes.
+        (
+            "CREATE TABLE t (id BIGINT PRIMARY KEY) PARTITION BY HASH (id)",
+            "PARTITION BY",
+        ),
         (
             "CREATE TABLE t (id BIGINT PRIMARY KEY, x BIGINT CHECK (x > 0))",
             "CHECK",

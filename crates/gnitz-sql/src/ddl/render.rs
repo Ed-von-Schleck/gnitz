@@ -8,17 +8,17 @@ use gnitz_wire::{FkAction, TableDistribution};
 
 use super::options::with_clause;
 use super::view_def::ViewDefinition;
-use crate::names::{column_text, relation_text};
+use crate::names::declared_text;
 use crate::types::serial_type_name;
 
 /// `CREATE SCHEMA <name>`.
 pub fn create_schema_statement(name: &str) -> String {
-    format!("CREATE SCHEMA {}", relation_text(name))
+    format!("CREATE SCHEMA {}", declared_text(name))
 }
 
 /// `rel`'s name as a statement names it: schema-qualified.
 pub fn qualified_name(rel: &CatalogRelation) -> String {
-    format!("{}.{}", relation_text(&rel.schema), relation_text(&rel.name))
+    format!("{}.{}", declared_text(&rel.schema), declared_text(&rel.name))
 }
 
 /// The `CREATE TABLE` that declares base table or stream `rel`: its visible
@@ -36,7 +36,7 @@ pub fn create_table_statement(catalog: &Catalog, rel: &CatalogRelation) -> Resul
         if c.is_hidden {
             continue;
         }
-        let mut line = format!("{} ", column_text(&c.name));
+        let mut line = format!("{} ", declared_text(&c.name));
         if props.serial && pk == [ci as u32] {
             let serial = serial_type_name(c.ty.tc)
                 .ok_or_else(|| format!("{}: a SERIAL column of type {}", rel.qualified(), c.ty.tc))?;
@@ -54,7 +54,7 @@ pub fn create_table_statement(catalog: &Catalog, rel: &CatalogRelation) -> Resul
             line.push_str(&format!(
                 " REFERENCES {} ({})",
                 qualified_name(parent),
-                column_text(&parent_col.def.name)
+                declared_text(&parent_col.def.name)
             ));
             if fk.on_delete == FkAction::Cascade {
                 line.push_str(" ON DELETE CASCADE");
@@ -66,7 +66,7 @@ pub fn create_table_statement(catalog: &Catalog, rel: &CatalogRelation) -> Resul
     for index in rel.indexes.iter().filter(|i| i.is_unique) {
         lines.push(format!(
             "CONSTRAINT {} UNIQUE ({})",
-            column_text(&index.name),
+            declared_text(&index.name),
             column_list(rel.column_names(&index.source_col_idx))
         ));
     }
@@ -96,7 +96,7 @@ pub fn create_index_statements(rel: &CatalogRelation) -> impl Iterator<Item = St
             format!(
                 "CREATE {}INDEX {} ON {} ({})",
                 if index.is_unique { "UNIQUE " } else { "" },
-                column_text(&index.name),
+                declared_text(&index.name),
                 qualified_name(rel),
                 column_list(rel.column_names(&index.source_col_idx))
             )
@@ -147,7 +147,7 @@ pub(crate) fn view_body(catalog: &Catalog, def: &ViewDefinition) -> Result<Strin
             None => {
                 if renames.is_some() || !rel.name.eq_ignore_ascii_case(&r.alias) {
                     out.push_str(" AS ");
-                    out.push_str(&relation_text(&r.alias));
+                    out.push_str(&declared_text(&r.alias));
                     out.extend(renames);
                 }
                 at = end;
@@ -159,5 +159,5 @@ pub(crate) fn view_body(catalog: &Catalog, def: &ViewDefinition) -> Result<Strin
 }
 
 fn column_list<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
-    names.into_iter().map(column_text).collect::<Vec<_>>().join(", ")
+    names.into_iter().map(declared_text).collect::<Vec<_>>().join(", ")
 }

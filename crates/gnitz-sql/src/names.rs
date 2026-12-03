@@ -3,9 +3,12 @@
 
 use crate::GnitzDialect;
 use crate::error::{GnitzSqlError, reject_if};
-use crate::rules::canonical_user_name;
 use gnitz_core::RelName;
-use sqlparser::ast::{Expr, Ident, ObjectName, SelectItem, Spanned, TableAliasColumnDef, TableFactor};
+use sqlparser::ast::{
+    Expr, Ident, ObjectName, SchemaName, SelectItem, SetExpr, Spanned, Statement, TableAliasColumnDef, TableConstraint,
+    TableFactor, TableWithJoins,
+};
+use sqlparser::keywords::ALL_KEYWORDS;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::Span;
 use sqlparser::tokenizer::Token;
@@ -52,9 +55,16 @@ fn read_back<T>(
     Some(out)
 }
 
-/// `name` as written: itself when `bare`, else a quoted identifier.
-fn bare_or_quoted(name: &str, bare: bool) -> Cow<'_, str> {
-    match bare {
+/// `name` as written: itself when it reads back bare, else a quoted identifier.
+/// A lowercase word that is no keyword reads back bare wherever a name stands,
+/// so only another name pays `reads_bare`, the probe of the caller's positions.
+fn bare_or_quoted(name: &str, reads_bare: impl FnOnce() -> bool) -> Cow<'_, str> {
+    let plain_word = name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && ALL_KEYWORDS.binary_search(&&*name.to_ascii_uppercase()).is_err();
+    match plain_word || reads_bare() {
         true => Cow::Borrowed(name),
         false => Cow::Owned(Ident::with_quote('"', name).to_string()),
     }
@@ -64,24 +74,65 @@ fn bare_or_quoted(name: &str, bare: bool) -> Cow<'_, str> {
 /// identifier in a select list, else quoted. A standalone expression is too
 /// lenient a test: sqlparser reads `from` there as an identifier.
 pub fn column_text(name: &str) -> Cow<'_, str> {
-    let bare = read_back(&format!("SELECT {name} FROM t"), |p| p.parse_select()).is_some_and(|s| {
-        matches!(&s.projection[..], [SelectItem::UnnamedExpr(Expr::Identifier(i))]
-            if i.quote_style.is_none() && i.value == name)
-    });
-    bare_or_quoted(name, bare)
+    bare_or_quoted(name, || {
+        read_back(&format!("SELECT {name} FROM t"), |p| p.parse_select()).is_some_and(|s| {
+            matches!(&s.projection[..], [SelectItem::UnnamedExpr(Expr::Identifier(i))]
+                if i.quote_style.is_none() && i.value == name)
+        })
+    })
+}
+
+/// `name` as a rendered statement writes it, wherever it stands: a column
+/// reference, a relation name part or alias, a column definition, a column
+/// list, or a constraint, index or schema name. Bare only when it reads back
+/// as itself in each of those positions, else quoted.
+pub(crate) fn declared_text(name: &str) -> Cow<'_, str> {
+    bare_or_quoted(name, || {
+        let is = |i: &Ident| i.quote_style.is_none() && i.value == name;
+        let one = |n: &ObjectName| matches!(&n.0[..], [p] if p.as_ident().is_some_and(is));
+        let sql = format!(
+            "SELECT {name} FROM {name}; CREATE TABLE t ({name} INT, CONSTRAINT {name} UNIQUE ({name})); \
+             CREATE INDEX {name} ON t (a); CREATE SCHEMA {name}"
+        );
+        let Some(statements) = read_back(&sql, |p| p.parse_statements()) else {
+            return false;
+        };
+        let [
+            Statement::Query(q),
+            Statement::CreateTable(c),
+            Statement::CreateIndex(ci),
+            Statement::CreateSchema {
+                schema_name: SchemaName::Simple(schema), ..
+            },
+        ] = &statements[..]
+        else {
+            return false;
+        };
+        let SetExpr::Select(s) = &*q.body else {
+            return false;
+        };
+        matches!(&s.projection[..], [SelectItem::UnnamedExpr(Expr::Identifier(i))] if is(i))
+            && matches!(&s.from[..], [TableWithJoins { relation: TableFactor::Table { name, alias: None, .. }, joins }]
+                if joins.is_empty() && one(name))
+            && matches!(&c.columns[..], [col] if is(&col.name))
+            && matches!(&c.constraints[..], [TableConstraint::Unique(u)] if u.name.as_ref().is_some_and(is))
+            && !ci.concurrently
+            && !ci.r#async
+            && ci.name.as_ref().is_some_and(one)
+            && one(schema)
+    })
 }
 
 /// One part of a relation name as a `FROM` item reads it: bare when it parses
 /// back as a table of that one-part name, else quoted.
 pub fn relation_text(part: &str) -> Cow<'_, str> {
-    let bare = match read_back(part, |p| p.parse_table_factor()) {
+    bare_or_quoted(part, || match read_back(part, |p| p.parse_table_factor()) {
         Some(TableFactor::Table { name, alias: None, .. }) => match &name.0[..] {
             [p] => p.as_ident().is_some_and(|i| i.quote_style.is_none() && i.value == part),
             _ => false,
         },
         _ => false,
-    };
-    bare_or_quoted(part, bare)
+    })
 }
 
 /// An `ObjectName`'s parts as plain identifiers. `Err` when the name is empty or
@@ -115,15 +166,16 @@ pub(crate) fn extract_object_name(
     .map_err(GnitzSqlError::rejected)
 }
 
-/// A schema or an index name, canonical. Both are global, so neither takes a
+/// A schema or an index name, as written: the client API that stores or
+/// matches it canonicalizes it. Both are global, so neither takes a
 /// qualifier; `noun` names which one the statement wants.
-pub(crate) fn extract_global_name(
-    name: &sqlparser::ast::ObjectName,
+pub(crate) fn extract_global_name<'a>(
+    name: &'a sqlparser::ast::ObjectName,
     noun: &str,
     context: &str,
-) -> Result<String, GnitzSqlError> {
+) -> Result<&'a str, GnitzSqlError> {
     match object_name_parts(name, context)?.as_slice() {
-        [n] => canonical_user_name(n),
+        [n] => Ok(n),
         _ => Err(GnitzSqlError::rejected(format!(
             "{context}: {noun} names are global, so one takes no qualifier"
         ))),

@@ -249,6 +249,14 @@ fn create_index_naming_and_rejections() {
     for (sql, needle) in [
         ("CREATE INDEX _bad ON t(a)", "cannot start with '_'"),
         ("DROP INDEX \"__invalid\"", "cannot start with '_'"),
+        (
+            "CREATE TABLE u (id BIGINT PRIMARY KEY, a BIGINT, CONSTRAINT _my_idx UNIQUE(a))",
+            "cannot start with '_'",
+        ),
+        (
+            "ALTER TABLE t ADD CONSTRAINT _my_idx UNIQUE (a)",
+            "cannot start with '_'",
+        ),
         // Every DROP clause gnitz does not honor, named rather than dropped.
         ("DROP TABLE t CASCADE", "CASCADE"),
         ("DROP TABLE t PURGE", "PURGE"),

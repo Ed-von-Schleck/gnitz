@@ -37,8 +37,7 @@ use crate::error::{GnitzSqlError, derivation, reject_if, unsupported_clause};
 use crate::ir::{BExpr, BOOL, LeafTyping};
 use crate::names::{TableRef, extract_table_ref};
 use crate::rules::{
-    ClassWant, canonical_user_name, find_unique_column, has_visible_column, reject_duplicate_names, require_class,
-    single_relation_col_idx,
+    ClassWant, find_unique_column, has_visible_column, reject_duplicate_names, require_class, single_relation_col_idx,
 };
 use crate::tail::{OrderKey, OrderTarget, extract_limit_offset, parse_order_by, reject_position_out_of_range};
 use crate::validate::{QueryEnvelope, SelectSite, reject_unhonored_query_clauses, reject_unhonored_select_clauses};
@@ -81,7 +80,7 @@ pub(super) fn bind_ctes(cx: &mut BindCx<'_>, query: &Query) -> Result<(), GnitzS
         let name = &alias.name.value;
         // A CTE name is a relation name later references resolve, so it is held
         // to the reserved-prefix rule every such name passes.
-        let canonical = canonical_user_name(name)?;
+        let canonical = gnitz_wire::canonical_identifier(name).map_err(GnitzSqlError::rejected)?;
         let ctx = format!("CTE '{name}'");
         if cx.ctes.contains_key(&canonical) {
             return Err(GnitzSqlError::rejected(format!(

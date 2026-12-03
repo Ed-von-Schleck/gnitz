@@ -56,43 +56,45 @@ fn auto_index_name(table: &RelName, columns: &[ColumnDef], cols: &[u32], taken: 
         .expect("u32 range exhausted")
 }
 
-/// One inline `UNIQUE` constraint of a `CREATE TABLE`. `name` is the catalog
-/// index name `DROP INDEX` matches; `None` takes an automatic name, built from
-/// the schema, table and column names, free of every live index name and every
-/// other name in the bundle.
+/// `names`, each canonical, or the refusal of the first that is not a name:
+/// taken before a drop reads anything.
+fn canonical_names(names: &[&str]) -> Result<Vec<String>, String> {
+    names.iter().map(|n| gnitz_wire::canonical_identifier(n)).collect()
+}
+
+/// One inline `UNIQUE` constraint of a `CREATE TABLE`. `name` is its
+/// `CONSTRAINT` name as written, whose canonical form is the catalog index name
+/// `DROP INDEX` matches; `None` takes an automatic name, built from the schema,
+/// table and column names, free of every live index name and every other name
+/// in the bundle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InlineUniqueIndex {
     pub cols: PkColList,
     pub name: Option<String>,
 }
 
-/// Each of `specs`' catalog names: its written one, canonical, else an
-/// [`auto_index_name`] free of `taken` — the live names and every written one —
-/// and of each auto-name handed out before it. A written name is left as
-/// written: its collision with a live name or another written one is the
-/// engine's refusal.
+/// Each of `specs`' catalog names, their written ones already canonical: the
+/// written one, else an [`auto_index_name`] free of `taken` — the live names and
+/// every written one — and of each auto-name handed out before it. A written
+/// name is left as written: its collision with a live name or another written
+/// one is the engine's refusal.
 fn inline_index_names(
     table: &RelName,
     columns: &[ColumnDef],
     specs: &[InlineUniqueIndex],
     mut taken: HashSet<String>,
-) -> Result<Vec<String>, String> {
-    let written: Vec<Option<String>> = specs
+) -> Vec<String> {
+    taken.extend(specs.iter().filter_map(|spec| spec.name.clone()));
+    specs
         .iter()
-        .map(|spec| spec.name.as_deref().map(gnitz_wire::canonical_identifier).transpose())
-        .collect::<Result<_, _>>()?;
-    taken.extend(written.iter().flatten().cloned());
-    Ok(specs
-        .iter()
-        .zip(written)
-        .map(|(spec, written)| {
-            written.unwrap_or_else(|| {
+        .map(|spec| {
+            spec.name.clone().unwrap_or_else(|| {
                 let name = auto_index_name(table, columns, spec.cols.as_slice(), &taken);
                 taken.insert(name.clone());
                 name
             })
         })
-        .collect())
+        .collect()
 }
 
 /// A `CREATE TABLE`: the table, its FOREIGN KEY columns and its inline UNIQUE
@@ -339,12 +341,12 @@ impl GnitzClient {
         if_exists: bool,
         matches: impl Fn(&IdxTabRow) -> bool,
     ) -> Result<(), ClientError> {
+        let names = canonical_names(names)?;
         let [scanned] = self.sys_cut([SysFamily::Index], ReadBound::None).await?;
         let rows = idx_rows(&scanned)?;
         let mut b = DdlBundle::default();
         let mut retracted = Vec::new();
         for name in names {
-            let name = gnitz_wire::canonical_identifier(name)?;
             match rows.iter().find(|(_, r)| r.name == name && matches(r)) {
                 Some(&(i, _)) if retracted.contains(&i) => {}
                 Some(&(i, _)) => {
@@ -441,13 +443,13 @@ impl GnitzClient {
     /// is dropped; without, the engine refuses a schema still holding a
     /// relation. A missing schema is not found, or skipped under `if_exists`.
     pub async fn drop_schema(&mut self, names: &[&str], cascade: bool, if_exists: bool) -> Result<(), ClientError> {
+        let names = canonical_names(names)?;
         let [schemas, views, tables] = self
             .sys_cut([SysFamily::Schema, SysFamily::View, SysFamily::Table], ReadBound::None)
             .await?;
         let mut b = DdlBundle::default();
         let mut ids = Vec::new();
         for name in names {
-            let name = gnitz_wire::canonical_identifier(name)?;
             match schema_row(&schemas, &name) {
                 Some((_, id)) if ids.contains(&id) => {}
                 Some((i, id)) => {
@@ -487,6 +489,13 @@ impl GnitzClient {
                 schema.columns().len()
             )));
         }
+        // Refused before any request, so a bad name costs no round trip and no id.
+        let unique_indexes = (unique_indexes.iter())
+            .map(|spec| {
+                let name = spec.name.as_deref().map(gnitz_wire::canonical_identifier).transpose()?;
+                Ok(InlineUniqueIndex { cols: spec.cols, name })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
 
         // The table's id, then one per inline UNIQUE index; the live index
         // names only where one is unnamed, which a replayed dump never is.
@@ -503,7 +512,7 @@ impl GnitzClient {
             (schemas, HashSet::new(), new_tid)
         };
         let (_, schema_id) = schema_row(&schemas, table.schema()).ok_or_else(|| not_found("schema", table.schema()))?;
-        let index_names = inline_index_names(table, schema.columns(), unique_indexes, live)?;
+        let index_names = inline_index_names(table, schema.columns(), &unique_indexes, live);
 
         let mut b = DdlBundle::default();
         for (i, cd) in schema.columns().iter().enumerate() {

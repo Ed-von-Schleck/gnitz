@@ -44,110 +44,11 @@ fn resolve_index_columns(names: &[&str], cols: &[ColumnDef], ctx: &str) -> Resul
     Ok(indices)
 }
 
-/// One `REFERENCES` site, qualified but not yet resolved.
-struct FkSite {
-    /// The child column.
-    child: usize,
-    parent: RelName,
-    /// The parent column the clause names; `None` defaults to the parent's lone
-    /// PK column.
-    referred: Option<String>,
-    on_delete: FkAction,
-}
-
-/// One UNIQUE constraint as written: its ordered column names and the
-/// `CONSTRAINT <name>` it carried, canonical.
-struct UniqueDecl<'a> {
-    names: Vec<&'a str>,
-    name: Option<String>,
-}
-
-/// Everything `CREATE TABLE`'s own text declares, built from the statement and
-/// the session's schema alone: a PRIMARY KEY or FOREIGN KEY column name is a
-/// column of the in-flight list or it is rejected, a UNIQUE's names are kept
-/// as written, and a `REFERENCES` target is only qualified.
-#[derive(Default)]
-struct Declared<'a> {
-    cols: Vec<ColumnDef>,
-    /// Empty where no PRIMARY KEY is written: a written one names a column.
-    pk: Vec<u32>,
-    /// The columns declared SERIAL.
-    serial: Vec<u32>,
-    fks: Vec<FkSite>,
-    unique: Vec<UniqueDecl<'a>>,
-}
-
-impl<'a> Declared<'a> {
-    /// Declare `c` over the in-flight columns. Each kind holds one rule whichever
-    /// spelling it is written in.
-    fn constrain(&mut self, c: KeyConstraint<'a>, schema_name: &str) -> Result<(), GnitzSqlError> {
-        match c {
-            KeyConstraint::PrimaryKey(names) => {
-                // Resolved before the conflict is reported, so an unknown column
-                // name is named rather than eclipsed by it.
-                let key = resolve_index_columns(&names, &self.cols, "PRIMARY KEY")?;
-                if !self.pk.is_empty() {
-                    return Err(GnitzSqlError::rejected("Multiple PRIMARY KEYs defined"));
-                }
-                // The null bitmap excludes the PK region, so a nullable PK has no
-                // place to carry the null: PRIMARY KEY implies NOT NULL, coerced
-                // rather than rejected.
-                for &c in &key {
-                    self.cols[c as usize].is_nullable = false;
-                }
-                self.pk = key;
-            }
-            // Resolved once the FK-adopted column types are known: an index
-            // key's admissibility reads them.
-            KeyConstraint::Unique(names, name) => self.unique.push(UniqueDecl { names, name }),
-            KeyConstraint::ForeignKey { child, parent, referred, on_delete } => {
-                let child = require_column(&self.cols, child).map_err(|e| e.in_clause("FOREIGN KEY"))?;
-                if self.fks.iter().any(|s| s.child == child) {
-                    return Err(GnitzSqlError::rejected(format!(
-                        "column '{}' carries more than one FOREIGN KEY",
-                        self.cols[child].name
-                    )));
-                }
-                self.fks.push(FkSite {
-                    child,
-                    parent: extract_object_name(parent, schema_name, "REFERENCES")?,
-                    referred: referred.map(str::to_owned),
-                    on_delete,
-                });
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Read `create`'s columns and constraints into a [`Declared`]: every column
-/// option, then every table constraint, each in declaration order.
-fn collect_declarations<'a>(
-    create: &'a sqlparser::ast::CreateTable,
-    schema_name: &str,
-) -> Result<Declared<'a>, GnitzSqlError> {
-    let mut d = Declared::default();
-    for (i, col) in create.columns.iter().enumerate() {
-        let ColumnDecl { def, serial, constraints } = read_column(col, "column definition")?;
-        d.cols.push(def);
-        if serial {
-            d.serial.push(i as u32);
-        }
-        for c in constraints {
-            d.constrain(c, schema_name)?;
-        }
-    }
-    for constraint in &create.constraints {
-        d.constrain(read_table_constraint(constraint, "table constraint")?, schema_name)?;
-    }
-    Ok(d)
-}
-
 /// Reject every `CREATE TABLE` clause the planner does not consume.
 fn reject_unhonored_create_table_clauses(create: &sqlparser::ast::CreateTable) -> Result<(), GnitzSqlError> {
     const CTX: &str = "CREATE TABLE";
     let sqlparser::ast::CreateTable {
-        // Consumed; the columns and constraints are read by `collect_declarations`.
+        // Consumed; the columns and constraints are read by `plan_create_table`.
         name: _,
         columns: _,
         constraints: _,
@@ -165,6 +66,7 @@ fn reject_unhonored_create_table_clauses(create: &sqlparser::ast::CreateTable) -
         inherits,
         on_commit,
         primary_key,
+        partition_by,
         partition_of,
         for_values,
         multiset,
@@ -189,7 +91,6 @@ fn reject_unhonored_create_table_clauses(create: &sqlparser::ast::CreateTable) -
         comment: _,
         on_cluster: _,
         order_by: _,
-        partition_by: _,
         clustered_by: _,
         copy_grants: _,
         enable_schema_evolution: _,
@@ -227,6 +128,7 @@ fn reject_unhonored_create_table_clauses(create: &sqlparser::ast::CreateTable) -
     reject_if(on_commit.is_some(), CTX, "ON COMMIT")?;
     reject_if(primary_key.is_some(), CTX, "PRIMARY KEY expression")?;
     reject_if(partition_of.is_some() || for_values.is_some(), CTX, "PARTITION OF")?;
+    reject_if(partition_by.is_some(), CTX, "PARTITION BY")?;
     reject_if(multiset.is_some(), CTX, "MULTISET/SET table kind")?;
     Ok(())
 }
@@ -275,7 +177,60 @@ pub(crate) fn plan_create_table(
     // ambiguous *reference*, when it is the definition that is wrong.
     reject_duplicate_names(create.columns.iter().map(|c| c.name.value.as_str()), "table definition")?;
 
-    let Declared { mut cols, pk, serial, mut fks, unique } = collect_declarations(create, schema_name)?;
+    // Every column, then every constraint, each in declaration order: a column
+    // option is a constraint over its own column.
+    let mut cols = Vec::with_capacity(create.columns.len());
+    let mut serial = Vec::new();
+    let mut constraints = Vec::new();
+    for (i, col) in create.columns.iter().enumerate() {
+        let ColumnDecl { def, serial: s, constraints: c } = read_column(col)?;
+        cols.push(def);
+        if s {
+            serial.push(i as u32);
+        }
+        constraints.extend(c);
+    }
+    for c in &create.constraints {
+        constraints.push(read_table_constraint(c)?);
+    }
+
+    let mut pk: Vec<u32> = Vec::new();
+    let mut unique = Vec::new();
+    // Each REFERENCES, qualified: resolved once every declaration is checked.
+    let mut fk_sites: Vec<(usize, RelName, Option<&str>, FkAction)> = Vec::new();
+    for c in constraints {
+        match c {
+            KeyConstraint::PrimaryKey(names) => {
+                // Resolved before the conflict is reported, so an unknown column
+                // name is named rather than eclipsed by it.
+                let key = resolve_index_columns(&names, &cols, "PRIMARY KEY")?;
+                if !pk.is_empty() {
+                    return Err(GnitzSqlError::rejected("Multiple PRIMARY KEYs defined"));
+                }
+                // The null bitmap excludes the PK region, so a nullable PK has no
+                // place to carry the null: PRIMARY KEY implies NOT NULL, coerced
+                // rather than rejected.
+                for &c in &key {
+                    cols[c as usize].is_nullable = false;
+                }
+                pk = key;
+            }
+            // Resolved once the FK-adopted column types are known: an index
+            // key's admissibility reads them.
+            KeyConstraint::Unique(names, name) => unique.push((names, name)),
+            KeyConstraint::ForeignKey { child, parent, referred, on_delete } => {
+                let child = require_column(&cols, child).map_err(|e| e.in_clause("FOREIGN KEY"))?;
+                if fk_sites.iter().any(|s| s.0 == child) {
+                    return Err(GnitzSqlError::rejected(format!(
+                        "column '{}' carries more than one FOREIGN KEY",
+                        cols[child].name
+                    )));
+                }
+                let parent = extract_object_name(parent, schema_name, "REFERENCES")?;
+                fk_sites.push((child, parent, referred, on_delete));
+            }
+        }
+    }
 
     // The generated id has no compound form: a column spelled SERIAL is the table's
     // whole primary key.
@@ -288,11 +243,11 @@ pub(crate) fn plan_create_table(
 
     // A stream holds no rows to index.
     if options.stream
-        && let Some(u) = unique.first()
+        && let Some((names, _)) = unique.first()
     {
         return Err(GnitzSqlError::rejected(format!(
             "a stream cannot carry a UNIQUE constraint (column(s) {}): it holds no rows to index",
-            u.names.join(", ")
+            names.join(", ")
         )));
     }
 
@@ -302,50 +257,39 @@ pub(crate) fn plan_create_table(
     // the in-flight columns and the whole PK, the table not being in the catalog
     // yet; any other against the registered relation. The engine holds the target
     // to a base table's lone PK or a column with a single-column UNIQUE index.
-    fks.sort_by_key(|site| site.parent == table_name);
-    let fks = fks
-        .into_iter()
-        .map(|site| {
-            let probed;
-            let (parent_cols, parent_pk, table_id) = match site.parent == table_name {
-                true => (
-                    &cols[..],
-                    match pk[..] {
-                        [c] => Some(c as usize),
-                        _ => None,
-                    },
-                    gnitz_core::pending_id(0),
-                ),
-                false => {
-                    probed = cat.probe_relation(&site.parent)?;
-                    (
-                        probed.schema.columns(),
-                        probed.schema.layout().lone_pk_col(),
-                        probed.tid,
-                    )
-                }
+    fk_sites.sort_by_key(|site| site.1 == table_name);
+    let mut fks = BTreeMap::new();
+    for (child, parent, referred, on_delete) in fk_sites {
+        let probed;
+        let (pcols, lone_pk, table_id) = if parent == table_name {
+            let lone_pk = match pk[..] {
+                [c] => Some(c as usize),
+                _ => None,
             };
-            let col = match &site.referred {
-                Some(name) => require_column(parent_cols, name)
-                    .map_err(|e| e.in_clause(&format!("FOREIGN KEY REFERENCES {}", site.parent)))?,
-                None => parent_pk.ok_or_else(|| {
-                    GnitzSqlError::rejected(format!(
-                        "FK against '{}' must name the referenced column (its primary key is not a single column)",
-                        site.parent
-                    ))
-                })?,
-            };
-            let parent_ty = parent_cols[col].ty;
-            check_fk_type_compat(cols[site.child].ty, parent_ty)?;
-            cols[site.child].ty = parent_ty;
-            let fk = FkRef {
-                table_id,
-                col: col as u32,
-                on_delete: site.on_delete,
-            };
-            Ok((site.child, fk))
-        })
-        .collect::<Result<BTreeMap<_, _>, GnitzSqlError>>()?;
+            (&cols[..], lone_pk, gnitz_core::pending_id(0))
+        } else {
+            probed = cat.probe_relation(&parent)?;
+            (
+                probed.schema.columns(),
+                probed.schema.layout().lone_pk_col(),
+                probed.tid,
+            )
+        };
+        let col = match referred {
+            Some(name) => {
+                require_column(pcols, name).map_err(|e| e.in_clause(&format!("FOREIGN KEY REFERENCES {parent}")))?
+            }
+            None => lone_pk.ok_or_else(|| {
+                GnitzSqlError::rejected(format!(
+                    "FK against '{parent}' must name the referenced column (its primary key is not a single column)"
+                ))
+            })?,
+        };
+        let ty = pcols[col].ty;
+        check_fk_type_compat(cols[child].ty, ty)?;
+        cols[child].ty = ty;
+        fks.insert(child, FkRef { table_id, col: col as u32, on_delete });
+    }
 
     let schema = Schema::from_parts(cols, &pk).map_err(GnitzSqlError::rejected)?;
     // CLUSTER BY (hash distribution key), over the admitted PK. The named columns
@@ -380,7 +324,7 @@ pub(crate) fn plan_create_table(
     // indexes, as two CREATE INDEX statements make; a written name's
     // collisions are the engine's index-name rule.
     let mut unique_indexes: Vec<InlineUniqueIndex> = Vec::with_capacity(unique.len());
-    for UniqueDecl { names, name } in unique {
+    for (names, name) in unique {
         let cols = index_cols(&schema, &names, "UNIQUE")?;
         if unique_indexes
             .iter()
@@ -391,7 +335,7 @@ pub(crate) fn plan_create_table(
                 names.join(", ")
             )));
         }
-        unique_indexes.push(InlineUniqueIndex { cols, name });
+        unique_indexes.push(InlineUniqueIndex { cols, name: name.map(str::to_owned) });
     }
 
     Ok(Some(TableDef {
@@ -421,7 +365,7 @@ pub(crate) async fn execute_drop(
         names
             .iter()
             .map(|n| extract_global_name(n, noun, CTX))
-            .collect::<Result<Vec<String>, _>>()
+            .collect::<Result<Vec<&str>, _>>()
     };
     let relations = || {
         names
@@ -433,15 +377,11 @@ pub(crate) async fn execute_drop(
     // nothing else: one refusal still fails the whole statement.
     match object_type {
         ObjectType::Schema => {
-            let targets = global("schema")?;
-            let targets: Vec<&str> = targets.iter().map(String::as_str).collect();
-            client.drop_schema(&targets, cascade, if_exists).await?;
+            client.drop_schema(&global("schema")?, cascade, if_exists).await?;
             Ok("DROP SCHEMA")
         }
         ObjectType::Index => {
-            let targets = global("index")?;
-            let targets: Vec<&str> = targets.iter().map(String::as_str).collect();
-            client.drop_indexes_by_name(&targets, if_exists).await?;
+            client.drop_indexes_by_name(&global("index")?, if_exists).await?;
             Ok("DROP INDEX")
         }
         ObjectType::View => {
@@ -502,14 +442,7 @@ pub(crate) async fn execute_create_index(
     require_class(&target, &owner_name, ClassWant::Indexable, CTX)?;
     let key = index_cols(&target.schema, &columns, CTX)?;
     client
-        .create_index(
-            &owner_name,
-            &target,
-            key,
-            explicit_name.as_deref(),
-            *unique,
-            *if_not_exists,
-        )
+        .create_index(&owner_name, &target, key, explicit_name, *unique, *if_not_exists)
         .await?;
     Ok(())
 }

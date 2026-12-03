@@ -12,7 +12,7 @@ use crate::rules::{ClassWant, require_class};
 use crate::source::StatementText;
 use gnitz_core::{RelName, ViewBundle};
 use gnitz_wire::{RelClass, ViewBudget, ViewProps};
-use sqlparser::ast::{AlterView, AlterViewOperation, CreateView, Ident, Query};
+use sqlparser::ast::{AlterView, AlterViewOperation, CreateView, Ident, Query, Spanned};
 use sqlparser::tokenizer::Location;
 
 /// Reject every `CREATE VIEW` clause the planner does not consume.
@@ -98,6 +98,7 @@ pub(crate) fn plan_create_view(
         bounded: matches!(props.budget, ViewBudget::Bounded { .. }),
     };
     let aliases = cv.columns.iter().map(|c| &c.name);
+    let text = (text, cv.name.span().end);
     plan_segments(cat, view_name, view, &cv.query, text, aliases, Some(props)).map(Some)
 }
 
@@ -135,18 +136,19 @@ pub(crate) fn plan_alter_view(
         replacing: Some(old.tid),
         bounded: old.class == RelClass::BoundedView,
     };
-    plan_segments(cat, named, view, query, text, columns.iter(), None).map(Some)
+    plan_segments(cat, named, view, query, (text, name.span().end), columns.iter(), None).map(Some)
 }
 
 /// Compile a view body to its segment bundle under `name`, the user-named view's
 /// visible output columns renamed by `aliases`, carrying the definition `text`
-/// declares and the options `props`.
+/// declares — its body the text after the first `AS` past the location paired
+/// with it, where the view's name ends — and the options `props`.
 fn plan_segments<'a>(
     cat: &dyn Catalog,
     name: RelName,
     view: ViewBody,
     query: &Query,
-    text: StatementText<'_>,
+    text: (StatementText<'_>, Location),
     aliases: impl ExactSizeIterator<Item = &'a Ident>,
     props: Option<ViewProps>,
 ) -> Result<ViewBundle, GnitzSqlError> {
@@ -167,20 +169,19 @@ fn plan_segments<'a>(
 /// record it: the body's text and every place it names a catalog relation
 /// (`refs`, as binding found them), relative to that text.
 fn record_definition(
-    text: StatementText<'_>,
+    (text, name_end): (StatementText<'_>, Location),
     refs: Vec<BoundRef>,
     body_columns: Vec<String>,
 ) -> Result<ViewDefinition, GnitzSqlError> {
     let unrecorded = |why: &str| GnitzSqlError::rejected(format!("cannot record the view's definition: {why}"));
     let body = text
-        .body_after_as()
+        .body_after_as(name_end)
         .ok_or_else(|| unrecorded("no AS ahead of the body"))?;
     let query = text.script[body.clone()].to_string();
     // A location in the script, as an offset into the body.
     let in_body = |at: Location| -> Result<u32, GnitzSqlError> {
         text.offset(at)
             .and_then(|at| at.checked_sub(body.start))
-            .filter(|&at| at <= query.len())
             .and_then(|at| u32::try_from(at).ok())
             .ok_or_else(|| unrecorded("a relation reference lies outside the body"))
     };
@@ -194,9 +195,7 @@ fn record_definition(
             columns: r.columns,
         });
     }
-    // A body bound twice over one stretch of text names each relation once.
     recorded.sort_by_key(|r| r.name.start);
-    recorded.dedup_by_key(|r| r.name.start);
     let def = ViewDefinition { query, body_columns, refs: recorded };
     // Held to exactly the rules a reader holds it to.
     def.check().map_err(|e| unrecorded(&e))?;

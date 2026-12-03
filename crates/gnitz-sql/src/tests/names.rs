@@ -57,3 +57,70 @@ fn a_schema_name_reads_as_the_schema_of_a_qualified_name() {
     assert!(parse_schema_name("a.b").is_none());
     assert!(parse_schema_name("").is_none());
 }
+
+/// Every keyword, and names no keyword is, written by [`declared_text`] reads
+/// back as itself in each position a rendered statement writes one.
+#[test]
+fn a_declared_name_reads_back_wherever_a_statement_declares_it() {
+    use sqlparser::ast::{ColumnOption, SchemaName, Statement, TableConstraint};
+    let parse = |sql: &str| {
+        let mut p = Parser::new(&GnitzDialect).try_with_sql(sql).unwrap();
+        p.parse_statement().unwrap_or_else(|e| panic!("{sql}: {e}"))
+    };
+    let ident = |e: &Expr| match e {
+        Expr::Identifier(i) => i.value.clone(),
+        _ => panic!("{e}"),
+    };
+    let one = |n: &ObjectName| n.0[0].as_ident().unwrap().value.clone();
+    let specials = ["id", "name", "value", "a b", "say \"hi\"", "2024_sales", "ü"];
+    let keywords = sqlparser::keywords::ALL_KEYWORDS.iter().map(|k| k.to_lowercase());
+    for n in keywords.chain(specials.map(String::from)) {
+        let d = declared_text(&n);
+        let sql =
+            format!("CREATE TABLE t ({d} INT REFERENCES p ({d}), CONSTRAINT {d} UNIQUE ({d}), PRIMARY KEY ({d}))");
+        let Statement::CreateTable(c) = parse(&sql) else {
+            panic!("{sql}")
+        };
+        let [ColumnOption::ForeignKey(fk)] = &c.columns[0]
+            .options
+            .iter()
+            .map(|o| o.option.clone())
+            .collect::<Vec<_>>()[..]
+        else {
+            panic!("{sql}")
+        };
+        let [TableConstraint::Unique(u), TableConstraint::PrimaryKey(pk)] = &c.constraints[..] else {
+            panic!("{sql}")
+        };
+        let read = [
+            c.columns[0].name.value.clone(),
+            fk.referred_columns[0].value.clone(),
+            u.name.as_ref().unwrap().value.clone(),
+            ident(&u.columns[0].column.expr),
+            ident(&pk.columns[0].column.expr),
+        ];
+        assert_eq!(read, [(); 5].map(|_| n.clone()), "{sql}");
+        let sql = format!("CREATE INDEX {d} ON t ({d})");
+        let Statement::CreateIndex(ci) = parse(&sql) else {
+            panic!("{sql}")
+        };
+        assert!(!ci.concurrently && !ci.r#async, "{sql}");
+        assert_eq!(
+            [one(ci.name.as_ref().unwrap()), ident(&ci.columns[0].column.expr)],
+            [n.clone(), n.clone()],
+            "{sql}"
+        );
+        let sql = format!("CREATE SCHEMA {d}");
+        let Statement::CreateSchema { schema_name: SchemaName::Simple(s), .. } = parse(&sql) else {
+            panic!("{sql}")
+        };
+        assert_eq!(one(&s), n, "{sql}");
+        if RelName::new(&n, &n).is_ok() {
+            let text = format!("{d}.{d}");
+            let rel = parse_relation_name(&text, "public").unwrap_or_else(|| panic!("{text}"));
+            assert_eq!((rel.schema(), rel.name()), (&n[..], &n[..]), "{text}");
+        }
+    }
+    assert_eq!(declared_text("value"), "value");
+    assert_eq!(declared_text("key"), "\"key\"");
+}

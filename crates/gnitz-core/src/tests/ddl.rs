@@ -82,7 +82,7 @@ fn inline_auto_names_route_around_live_and_bundled_names() {
         spec(&[2], None),
     ];
     let live = ["s__t__idx_a", "s__t__idx_a_2", "keep"].map(str::to_string).into();
-    let names = inline_index_names(&rel("s", "t"), &columns, &specs, live).unwrap();
+    let names = inline_index_names(&rel("s", "t"), &columns, &specs, live);
     assert_eq!(
         names,
         [

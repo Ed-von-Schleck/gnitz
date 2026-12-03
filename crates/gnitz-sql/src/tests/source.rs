@@ -1,4 +1,5 @@
 use super::*;
+use sqlparser::ast::Spanned;
 
 #[test]
 fn each_statement_keeps_its_own_text() {
@@ -6,7 +7,7 @@ fn each_statement_keeps_its_own_text() {
     let texts: Vec<&str> = split_statements(script)
         .unwrap()
         .iter()
-        .map(|(_, t)| t.text())
+        .map(|(_, t)| &script[t.range.0..t.range.1])
         .collect();
     assert_eq!(texts, ["SELECT 1", "CREATE VIEW \"ü\" AS SELECT 'ä;' AS a", "SELECT 2"]);
     assert!(split_statements(" ; ;").unwrap().is_empty());
@@ -33,14 +34,21 @@ fn a_view_body_starts_after_the_first_top_level_as() {
             "(SELECT a FROM t)",
         ),
         ("CREATE OR REPLACE VIEW \"as\" AS SELECT 1 AS k", "SELECT 1 AS k"),
+        ("CREATE VIEW s.as AS SELECT 1 AS k", "SELECT 1 AS k"),
+        ("ALTER VIEW as AS SELECT 1 AS k", "SELECT 1 AS k"),
         (
             "ALTER VIEW v AS SELECT a FROM t WHERE s LIKE 'a%' ESCAPE '!'",
             "SELECT a FROM t WHERE s LIKE 'a%' ESCAPE '!'",
         ),
     ];
     for (script, body) in cases {
-        let (_, text) = split_statements(script).unwrap().remove(0);
-        let range = text.body_after_as().unwrap();
+        let (stmt, text) = split_statements(script).unwrap().remove(0);
+        let name = match stmt {
+            Statement::CreateView(cv) => cv.name,
+            Statement::AlterView(av) => av.name,
+            _ => unreachable!(),
+        };
+        let range = text.body_after_as(name.span().end).unwrap();
         assert_eq!(&script[range], body, "{script}");
     }
 }

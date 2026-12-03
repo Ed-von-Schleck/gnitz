@@ -18,12 +18,6 @@ pub(crate) fn reject_duplicate_names<'a>(
     }
 }
 
-/// Reject a name the user may not give a relation, an index or a constraint;
-/// otherwise return its canonical form.
-pub(crate) fn canonical_user_name(name: &str) -> Result<String, GnitzSqlError> {
-    gnitz_wire::canonical_identifier(name).map_err(GnitzSqlError::rejected)
-}
-
 /// Reject a float as a hashed key of clause `role`. `name` is the column the user
 /// wrote that holds the key, if one does.
 pub(crate) fn reject_float_key(tc: TypeCode, name: Option<&str>, role: &str) -> Result<(), GnitzSqlError> {

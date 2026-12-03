@@ -4,7 +4,6 @@
 //! `crate::validate` states.
 
 use crate::error::{GnitzSqlError, reject_if, unsupported_clause};
-use crate::rules::canonical_user_name;
 use crate::types::declared_type;
 use gnitz_wire::{ColumnDef, FkAction};
 use sqlparser::ast::{Expr, IndexColumn, OrderByExpr, OrderByOptions, TableConstraint};
@@ -14,8 +13,8 @@ use sqlparser::ast::{Expr, IndexColumn, OrderByExpr, OrderByOptions, TableConstr
 /// its own column, a table constraint over the list it names.
 pub(super) enum KeyConstraint<'a> {
     PrimaryKey(Vec<&'a str>),
-    /// With its `CONSTRAINT <name>`, canonical, which names the created index.
-    Unique(Vec<&'a str>, Option<String>),
+    /// With its `CONSTRAINT <name>`, which names the created index.
+    Unique(Vec<&'a str>, Option<&'a str>),
     ForeignKey {
         child: &'a str,
         parent: &'a sqlparser::ast::ObjectName,
@@ -29,23 +28,21 @@ pub(super) enum KeyConstraint<'a> {
 /// Read a table constraint. Exhaustive over `TableConstraint`: CHECK, inline
 /// INDEX, FULLTEXT/SPATIAL and the `{PRIMARY KEY,UNIQUE} USING INDEX`
 /// promotions (no pre-existing index at CREATE TABLE) are rejected.
-pub(super) fn read_table_constraint<'a>(
-    constraint: &'a TableConstraint,
-    context: &str,
-) -> Result<KeyConstraint<'a>, GnitzSqlError> {
+pub(super) fn read_table_constraint(constraint: &TableConstraint) -> Result<KeyConstraint<'_>, GnitzSqlError> {
+    const CTX: &str = "CREATE TABLE";
     match constraint {
-        TableConstraint::PrimaryKey(pk) => read_pk(pk, None, context),
+        TableConstraint::PrimaryKey(pk) => read_pk(pk, None),
         TableConstraint::Unique(u) => {
-            let (cols, name) = read_unique(u, None, None, context)?;
+            let (cols, name) = read_unique(u, None, None)?;
             Ok(KeyConstraint::Unique(cols, name))
         }
-        TableConstraint::ForeignKey(fk) => read_fk(fk, None, context),
-        TableConstraint::Check(_) => Err(unsupported_clause(context, "CHECK constraint")),
-        TableConstraint::Index(_) => Err(unsupported_clause(context, "INDEX in table definition")),
-        TableConstraint::FulltextOrSpatial(_) => Err(unsupported_clause(context, "FULLTEXT/SPATIAL index")),
-        TableConstraint::PrimaryKeyUsingIndex(_) => Err(unsupported_clause(context, "PRIMARY KEY USING INDEX")),
-        TableConstraint::UniqueUsingIndex(_) => Err(unsupported_clause(context, "UNIQUE USING INDEX")),
-        TableConstraint::Exclude(_) => Err(unsupported_clause(context, "EXCLUDE constraint")),
+        TableConstraint::ForeignKey(fk) => read_fk(fk, None),
+        TableConstraint::Check(_) => Err(unsupported_clause(CTX, "CHECK constraint")),
+        TableConstraint::Index(_) => Err(unsupported_clause(CTX, "INDEX in table definition")),
+        TableConstraint::FulltextOrSpatial(_) => Err(unsupported_clause(CTX, "FULLTEXT/SPATIAL index")),
+        TableConstraint::PrimaryKeyUsingIndex(_) => Err(unsupported_clause(CTX, "PRIMARY KEY USING INDEX")),
+        TableConstraint::UniqueUsingIndex(_) => Err(unsupported_clause(CTX, "UNIQUE USING INDEX")),
+        TableConstraint::Exclude(_) => Err(unsupported_clause(CTX, "EXCLUDE constraint")),
     }
 }
 
@@ -59,8 +56,8 @@ const CHARACTERISTICS: &str = "constraint characteristics (DEFERRABLE …)";
 fn read_pk<'a>(
     pk: &'a sqlparser::ast::PrimaryKeyConstraint,
     own: Option<&'a str>,
-    context: &str,
 ) -> Result<KeyConstraint<'a>, GnitzSqlError> {
+    const CTX: &str = "PRIMARY KEY";
     let sqlparser::ast::PrimaryKeyConstraint {
         columns,
         // Inert metadata: gnitz has no PK constraint/index naming surface.
@@ -72,25 +69,25 @@ fn read_pk<'a>(
         characteristics,
         include,
     } = pk;
-    reject_index_type_and_options(index_type, index_options, include, context)?;
-    reject_if(characteristics.is_some(), context, CHARACTERISTICS)?;
+    reject_index_type_and_options(index_type, index_options, include, CTX)?;
+    reject_if(characteristics.is_some(), CTX, CHARACTERISTICS)?;
     let cols = match own {
         Some(c) => vec![c],
-        None => index_column_names(columns, "PRIMARY KEY")?,
+        None => index_column_names(columns, CTX)?,
     };
     Ok(KeyConstraint::PrimaryKey(cols))
 }
 
-/// A UNIQUE's column names and canonical name: over `own` column, or over its own list where `own` is `None`. A
+/// A UNIQUE's column names and name: over `own` column, or over its own list where `own` is `None`. A
 /// column-level one's `CONSTRAINT <name>` arrives as `option_name`. `NULLS [NOT]
 /// DISTINCT` is rejected like CREATE INDEX rejects it — gnitz defines no
 /// NULL-conflict semantics to honor.
 pub(super) fn read_unique<'a>(
     u: &'a sqlparser::ast::UniqueConstraint,
-    option_name: Option<&sqlparser::ast::Ident>,
+    option_name: Option<&'a sqlparser::ast::Ident>,
     own: Option<&'a str>,
-    context: &str,
-) -> Result<(Vec<&'a str>, Option<String>), GnitzSqlError> {
+) -> Result<(Vec<&'a str>, Option<&'a str>), GnitzSqlError> {
+    const CTX: &str = "UNIQUE";
     let sqlparser::ast::UniqueConstraint {
         name,
         columns,
@@ -106,24 +103,20 @@ pub(super) fn read_unique<'a>(
         nulls_distinct,
         include,
     } = u;
-    reject_if(
-        index_name.is_some(),
-        context,
-        "a UNIQUE index name (use CONSTRAINT <name>)",
-    )?;
+    reject_if(index_name.is_some(), CTX, "an index name (use CONSTRAINT <name>)")?;
     reject_if(
         !matches!(nulls_distinct, sqlparser::ast::NullsDistinctOption::None),
-        context,
+        CTX,
         "NULLS [NOT] DISTINCT",
     )?;
-    reject_index_type_and_options(index_type, index_options, include, context)?;
-    reject_if(characteristics.is_some(), context, CHARACTERISTICS)?;
+    reject_index_type_and_options(index_type, index_options, include, CTX)?;
+    reject_if(characteristics.is_some(), CTX, CHARACTERISTICS)?;
     let cols = match own {
         Some(c) => vec![c],
-        None => index_column_names(columns, "UNIQUE")?,
+        None => index_column_names(columns, CTX)?,
     };
     let name = option_name.or(name.as_ref());
-    Ok((cols, name.map(|n| canonical_user_name(&n.value)).transpose()?))
+    Ok((cols, name.map(|n| n.value.as_str())))
 }
 
 /// A FOREIGN KEY from `own` column, or from its own single-column list where
@@ -131,8 +124,8 @@ pub(super) fn read_unique<'a>(
 fn read_fk<'a>(
     fk: &'a sqlparser::ast::ForeignKeyConstraint,
     own: Option<&'a str>,
-    context: &str,
 ) -> Result<KeyConstraint<'a>, GnitzSqlError> {
+    const CTX: &str = "FOREIGN KEY";
     let sqlparser::ast::ForeignKeyConstraint {
         columns,
         foreign_table,
@@ -146,30 +139,27 @@ fn read_fk<'a>(
         match_kind,
         characteristics,
     } = fk;
-    reject_if(on_update.is_some(), context, "FOREIGN KEY ON UPDATE action")?;
-    reject_if(match_kind.is_some(), context, "FOREIGN KEY MATCH")?;
-    reject_if(characteristics.is_some(), context, CHARACTERISTICS)?;
+    reject_if(on_update.is_some(), CTX, "an ON UPDATE action")?;
+    reject_if(match_kind.is_some(), CTX, "MATCH")?;
+    reject_if(characteristics.is_some(), CTX, CHARACTERISTICS)?;
     use sqlparser::ast::ReferentialAction as A;
     let on_delete = match on_delete {
         // Both name the check a write's fold is held to.
         None | Some(A::NoAction | A::Restrict) => FkAction::Restrict,
         Some(A::Cascade) => FkAction::Cascade,
         Some(A::SetNull | A::SetDefault) => {
-            return Err(unsupported_clause(
-                context,
-                "FOREIGN KEY ON DELETE SET NULL / SET DEFAULT",
-            ));
+            return Err(unsupported_clause(CTX, "ON DELETE SET NULL / SET DEFAULT"));
         }
     };
     let child = match (own, columns.as_slice()) {
         (Some(c), _) => c,
         (None, [c]) => c.value.as_str(),
-        (None, _) => return Err(unsupported_clause(context, "a multi-column FOREIGN KEY")),
+        (None, _) => return Err(unsupported_clause(CTX, "a multi-column key")),
     };
     let referred = match referred_columns.as_slice() {
         [] => None,
         [c] => Some(c.value.as_str()),
-        _ => return Err(unsupported_clause(context, "a multi-column REFERENCES list")),
+        _ => return Err(unsupported_clause(CTX, "a multi-column REFERENCES list")),
     };
     Ok(KeyConstraint::ForeignKey {
         child,
@@ -258,12 +248,8 @@ pub(super) struct ColumnDecl<'a> {
 /// (COMMENT/OPTIONS/POLICY/TAGS) is accepted, and each constraint option read
 /// as [`KeyConstraint`]. A SERIAL column is its signed
 /// integer; it and a column-level PRIMARY KEY are NOT NULL, so a NULL written
-/// beside either conflicts, as Postgres holds. `context` names the site in a
-/// rejection.
-pub(super) fn read_column<'a>(
-    col: &'a sqlparser::ast::ColumnDef,
-    context: &str,
-) -> Result<ColumnDecl<'a>, GnitzSqlError> {
+/// beside either conflicts, as Postgres holds.
+pub(super) fn read_column(col: &sqlparser::ast::ColumnDef) -> Result<ColumnDecl<'_>, GnitzSqlError> {
     use sqlparser::ast::ColumnOption as O;
     let sqlparser::ast::ColumnDef { name, data_type, options } = col;
     let own = Some(name.value.as_str());
@@ -272,7 +258,7 @@ pub(super) fn read_column<'a>(
     let mut not_null: Option<bool> = serial.then_some(true);
     let mut declare = |written: bool| match not_null.replace(written) {
         Some(prev) if prev != written => Err(GnitzSqlError::rejected(format!(
-            "{context}: conflicting NULL/NOT NULL declarations for column '{}'",
+            "column '{}': conflicting NULL/NOT NULL declarations",
             name.value
         ))),
         _ => Ok(()),
@@ -282,35 +268,47 @@ pub(super) fn read_column<'a>(
         // `name` is read for UNIQUE and inert elsewhere: gnitz names no other
         // column constraint.
         let sqlparser::ast::ColumnOptionDef { name: constraint_name, option } = opt;
-        match option {
-            O::Null => declare(false)?,
-            O::NotNull => declare(true)?,
+        let refused = match option {
+            O::Null => {
+                declare(false)?;
+                continue;
+            }
+            O::NotNull => {
+                declare(true)?;
+                continue;
+            }
             O::Unique(u) => {
-                let (cols, name) = read_unique(u, constraint_name.as_ref(), own, context)?;
+                let (cols, name) = read_unique(u, constraint_name.as_ref(), own)?;
                 constraints.push(KeyConstraint::Unique(cols, name));
+                continue;
             }
             O::PrimaryKey(pk) => {
                 declare(true)?;
-                constraints.push(read_pk(pk, own, context)?);
+                constraints.push(read_pk(pk, own)?);
+                continue;
             }
-            O::ForeignKey(fk) => constraints.push(read_fk(fk, own, context)?),
-            O::Comment(_) | O::Options(_) | O::Policy(_) | O::Tags(_) => {} // inert metadata
-            O::Default(_) => return Err(unsupported_clause(context, "DEFAULT")),
-            O::Check(_) => return Err(unsupported_clause(context, "CHECK")),
-            O::Generated { .. } => return Err(unsupported_clause(context, "GENERATED")),
-            O::Identity(_) => return Err(unsupported_clause(context, "IDENTITY / AUTO_INCREMENT")),
-            O::OnUpdate(_) => return Err(unsupported_clause(context, "ON UPDATE")),
-            O::OnConflict(_) => return Err(unsupported_clause(context, "ON CONFLICT")),
-            O::Collation(_) => return Err(unsupported_clause(context, "COLLATE")),
-            O::CharacterSet(_) => return Err(unsupported_clause(context, "CHARACTER SET")),
-            O::Materialized(_) => return Err(unsupported_clause(context, "MATERIALIZED column")),
-            O::Ephemeral(_) => return Err(unsupported_clause(context, "EPHEMERAL column")),
-            O::Alias(_) => return Err(unsupported_clause(context, "ALIAS column")),
-            O::Srid(_) => return Err(unsupported_clause(context, "SRID")),
-            O::Invisible => return Err(unsupported_clause(context, "INVISIBLE column")),
-            O::DialectSpecific(_) => return Err(unsupported_clause(context, "dialect-specific column option")),
-            O::GenericOptions(_) => return Err(unsupported_clause(context, "foreign-table column OPTIONS")),
-        }
+            O::ForeignKey(fk) => {
+                constraints.push(read_fk(fk, own)?);
+                continue;
+            }
+            O::Comment(_) | O::Options(_) | O::Policy(_) | O::Tags(_) => continue, // inert metadata
+            O::Default(_) => "DEFAULT",
+            O::Check(_) => "CHECK",
+            O::Generated { .. } => "GENERATED",
+            O::Identity(_) => "IDENTITY / AUTO_INCREMENT",
+            O::OnUpdate(_) => "ON UPDATE",
+            O::OnConflict(_) => "ON CONFLICT",
+            O::Collation(_) => "COLLATE",
+            O::CharacterSet(_) => "CHARACTER SET",
+            O::Materialized(_) => "MATERIALIZED column",
+            O::Ephemeral(_) => "EPHEMERAL column",
+            O::Alias(_) => "ALIAS column",
+            O::Srid(_) => "SRID",
+            O::Invisible => "INVISIBLE column",
+            O::DialectSpecific(_) => "dialect-specific column option",
+            O::GenericOptions(_) => "foreign-table column OPTIONS",
+        };
+        return Err(unsupported_clause(&format!("column '{}'", name.value), refused));
     }
     let nullable = not_null != Some(true);
     Ok(ColumnDecl {

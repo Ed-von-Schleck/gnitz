@@ -568,7 +568,7 @@ async fn execute_statement(
                 return Err(unsupported_clause(CTX, "AUTHORIZATION"));
             };
             let name = extract_global_name(name, "schema", CTX)?;
-            client.create_schema(&name, *if_not_exists).await?;
+            client.create_schema(name, *if_not_exists).await?;
             Ok(SqlResult::Ddl { tag: "CREATE SCHEMA" })
         }
         Statement::CreateView(cv) => {

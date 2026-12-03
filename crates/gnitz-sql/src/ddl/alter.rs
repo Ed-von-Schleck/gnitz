@@ -9,7 +9,7 @@ use super::table::index_cols;
 use crate::catalog::Catalog;
 use crate::error::{GnitzSqlError, missing_relation, reject_if, unsupported_clause};
 use crate::names::extract_object_name;
-use crate::rules::{ClassWant, canonical_user_name, find_unique_column, require_class, require_column};
+use crate::rules::{ClassWant, find_unique_column, require_class, require_column};
 use gnitz_core::{ColumnChange, GnitzClient, RelDescriptor, RelName};
 use sqlparser::ast::{
     AlterColumnOperation, AlterTable, AlterTableOperation, DropBehavior, RenameTableNameKind, TableConstraint,
@@ -35,10 +35,10 @@ enum Action<'a> {
     },
     AddUnique {
         columns: Vec<&'a str>,
-        explicit_name: Option<String>,
+        explicit_name: Option<&'a str>,
     },
     DropConstraint {
-        name: String,
+        name: &'a str,
         if_exists: bool,
     },
 }
@@ -125,12 +125,12 @@ pub(crate) async fn execute_alter_table(client: &mut GnitzClient, plan: AlterPla
                 .await?
         }
         Action::AddUnique { columns, explicit_name } => {
-            let key = index_cols(&rel.schema, &columns, "ADD CONSTRAINT")?;
+            let key = index_cols(&rel.schema, &columns, "UNIQUE")?;
             client
-                .create_index(&source_name, &rel, key, explicit_name.as_deref(), true, false)
+                .create_index(&source_name, &rel, key, explicit_name, true, false)
                 .await?;
         }
-        Action::DropConstraint { name, if_exists } => client.drop_unique_constraint(rel.tid, &name, if_exists).await?,
+        Action::DropConstraint { name, if_exists } => client.drop_unique_constraint(rel.tid, name, if_exists).await?,
     }
     Ok(())
 }
@@ -179,7 +179,7 @@ fn parse<'a>(
                 CTX,
                 "FIRST/AFTER (a column is always appended last)",
             )?;
-            let decl = read_column(col, CTX)?;
+            let decl = read_column(col)?;
             reject_if(decl.serial, CTX, "SERIAL")?;
             if let Some(constraint) = decl.constraints.first() {
                 return Err(unsupported_clause(
@@ -235,50 +235,36 @@ fn parse<'a>(
         }
         AlterTableOperation::AlterColumn { column_name, op } => {
             use AlterColumnOperation as Op;
-            let msg = match op {
+            const CTX: &str = "ALTER TABLE ALTER COLUMN";
+            let clause = match op {
                 Op::DropNotNull => {
-                    return Ok((
-                        "ALTER TABLE ALTER COLUMN DROP NOT NULL",
-                        Action::AlterColumn {
-                            name: &column_name.value,
-                            change: ColumnChange::DropNotNull,
-                            if_exists: false,
-                        },
-                    ));
+                    let change = ColumnChange::DropNotNull;
+                    let name = &column_name.value;
+                    return Ok((CTX, Action::AlterColumn { name, change, if_exists: false }));
                 }
-                Op::SetNotNull => "ALTER COLUMN SET NOT NULL is not supported (needs a full-table validation scan)",
-                Op::SetDataType { .. } => "ALTER COLUMN SET DATA TYPE is not supported",
-                Op::SetDefault { .. } => "ALTER COLUMN SET DEFAULT is not supported (no column defaults in gnitz)",
-                Op::DropDefault => "ALTER COLUMN DROP DEFAULT is not supported (no column defaults in gnitz)",
-                Op::AddGenerated { .. } => {
-                    "ALTER COLUMN ADD GENERATED is not supported (no generated columns in gnitz)"
-                }
-                Op::GenericOptions { .. } => "ALTER COLUMN OPTIONS is not supported (no foreign tables in gnitz)",
+                Op::SetNotNull => "SET NOT NULL (it needs a full-table validation scan)",
+                Op::SetDataType { .. } => "SET DATA TYPE",
+                Op::SetDefault { .. } | Op::DropDefault => "SET / DROP DEFAULT (gnitz has no column defaults)",
+                Op::AddGenerated { .. } => "ADD GENERATED (gnitz has no generated columns)",
+                Op::GenericOptions { .. } => "OPTIONS (gnitz has no foreign tables)",
             };
-            Err(GnitzSqlError::rejected(msg.to_string()))
+            Err(unsupported_clause(CTX, clause))
         }
         AlterTableOperation::AddConstraint { constraint, not_valid } => {
             const CTX: &str = "ALTER TABLE ADD CONSTRAINT";
             reject_if(*not_valid, CTX, "NOT VALID")?;
             let TableConstraint::Unique(u) = constraint else {
-                return Err(GnitzSqlError::rejected(
-                    "ADD CONSTRAINT: only UNIQUE constraints are supported",
-                ));
+                return Err(unsupported_clause(CTX, "a constraint other than UNIQUE"));
             };
             // The CONSTRAINT name becomes the index's; `None` auto-generates one.
-            let (columns, explicit_name) = read_unique(u, None, None, CTX)?;
+            let (columns, explicit_name) = read_unique(u, None, None)?;
             Ok((CTX, Action::AddUnique { columns, explicit_name }))
         }
         AlterTableOperation::DropConstraint { if_exists, name, drop_behavior } => {
             const CTX: &str = "ALTER TABLE DROP CONSTRAINT";
             reject_if(matches!(drop_behavior, Some(DropBehavior::Cascade)), CTX, "CASCADE")?;
-            Ok((
-                CTX,
-                Action::DropConstraint {
-                    name: canonical_user_name(&name.value)?,
-                    if_exists: *if_exists,
-                },
-            ))
+            let name = &name.value;
+            Ok((CTX, Action::DropConstraint { name, if_exists: *if_exists }))
         }
         _ => Err(unsupported_clause("ALTER TABLE", &operation.to_string())),
     }

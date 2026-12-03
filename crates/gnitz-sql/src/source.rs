@@ -22,21 +22,18 @@ pub(crate) struct StatementText<'a> {
 }
 
 impl<'a> StatementText<'a> {
-    /// The statement's own text.
-    pub(crate) fn text(&self) -> &'a str {
-        &self.script[self.range.0..self.range.1]
-    }
-
     /// The byte offset in the script of a location the parser reported in it.
     pub(crate) fn offset(&self, at: Location) -> Option<usize> {
         let (loc, byte) = self.origin;
         Offsets { src: self.script, at: loc, byte }.byte(at)
     }
 
-    /// The byte range in the script of what follows the statement's first `AS`
-    /// outside parentheses — a `CREATE VIEW`'s or an `ALTER VIEW`'s body.
-    pub(crate) fn body_after_as(&self) -> Option<Range<usize>> {
-        let text = self.text();
+    /// The byte range in the script of what follows the first `AS` past location
+    /// `from` outside parentheses — a `CREATE VIEW`'s or an `ALTER VIEW`'s body,
+    /// `from` the end of the view's name, which may itself be `as`.
+    pub(crate) fn body_after_as(&self, from: Location) -> Option<Range<usize>> {
+        let start = self.offset(from)?;
+        let text = self.script.get(start..self.range.1)?;
         let tokens = Tokenizer::new(&GnitzDialect, text).tokenize_with_location().ok()?;
         let mut depth = 0usize;
         for t in &tokens {
@@ -46,7 +43,7 @@ impl<'a> StatementText<'a> {
                 Token::Word(w) if depth == 0 && w.quote_style.is_none() && w.value.eq_ignore_ascii_case("as") => {
                     let after = Offsets::new(text).byte(t.span.end)?;
                     let lead = text[after..].len() - text[after..].trim_start().len();
-                    return Some(self.range.0 + after + lead..self.range.1);
+                    return Some(start + after + lead..self.range.1);
                 }
                 _ => {}
             }
