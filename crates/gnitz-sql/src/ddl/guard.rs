@@ -257,7 +257,9 @@ pub(super) struct ColumnDecl<'a> {
 /// Read `col`, rejecting every column option no site honours; pure metadata
 /// (COMMENT/OPTIONS/POLICY/TAGS) is accepted, and each constraint option read
 /// as [`KeyConstraint`]. A SERIAL column is its signed
-/// integer, NOT NULL. `context` names the site in a rejection.
+/// integer; it and a column-level PRIMARY KEY are NOT NULL, so a NULL written
+/// beside either conflicts, as Postgres holds. `context` names the site in a
+/// rejection.
 pub(super) fn read_column<'a>(
     col: &'a sqlparser::ast::ColumnDef,
     context: &str,
@@ -265,13 +267,15 @@ pub(super) fn read_column<'a>(
     use sqlparser::ast::ColumnOption as O;
     let sqlparser::ast::ColumnDef { name, data_type, options } = col;
     let own = Some(name.value.as_str());
-    // `Some(true)` once NOT NULL is written, `Some(false)` once NULL is.
-    let mut not_null: Option<bool> = None;
-    let conflicting = || {
-        GnitzSqlError::rejected(format!(
+    let (ty, serial) = declared_type(data_type)?;
+    // `Some(true)` once NOT NULL is declared, `Some(false)` once NULL is.
+    let mut not_null: Option<bool> = serial.then_some(true);
+    let mut declare = |written: bool| match not_null.replace(written) {
+        Some(prev) if prev != written => Err(GnitzSqlError::rejected(format!(
             "{context}: conflicting NULL/NOT NULL declarations for column '{}'",
             name.value
-        ))
+        ))),
+        _ => Ok(()),
     };
     let mut constraints = Vec::new();
     for opt in options {
@@ -279,18 +283,16 @@ pub(super) fn read_column<'a>(
         // column constraint.
         let sqlparser::ast::ColumnOptionDef { name: constraint_name, option } = opt;
         match option {
-            O::Null | O::NotNull => {
-                let written = matches!(option, O::NotNull);
-                if not_null.is_some_and(|prev| prev != written) {
-                    return Err(conflicting());
-                }
-                not_null = Some(written);
-            }
+            O::Null => declare(false)?,
+            O::NotNull => declare(true)?,
             O::Unique(u) => {
                 let (cols, name) = read_unique(u, constraint_name.as_ref(), own, context)?;
                 constraints.push(KeyConstraint::Unique(cols, name));
             }
-            O::PrimaryKey(pk) => constraints.push(read_pk(pk, own, context)?),
+            O::PrimaryKey(pk) => {
+                declare(true)?;
+                constraints.push(read_pk(pk, own, context)?);
+            }
             O::ForeignKey(fk) => constraints.push(read_fk(fk, own, context)?),
             O::Comment(_) | O::Options(_) | O::Policy(_) | O::Tags(_) => {} // inert metadata
             O::Default(_) => return Err(unsupported_clause(context, "DEFAULT")),
@@ -310,11 +312,7 @@ pub(super) fn read_column<'a>(
             O::GenericOptions(_) => return Err(unsupported_clause(context, "foreign-table column OPTIONS")),
         }
     }
-    let (ty, serial) = declared_type(data_type)?;
-    if serial && not_null == Some(false) {
-        return Err(conflicting());
-    }
-    let nullable = !serial && not_null != Some(true);
+    let nullable = not_null != Some(true);
     Ok(ColumnDecl {
         def: ColumnDef::new(name.value.as_str(), ty, nullable),
         serial,

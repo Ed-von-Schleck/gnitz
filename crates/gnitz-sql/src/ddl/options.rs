@@ -115,8 +115,9 @@ fn kv_options<'a, const N: usize>(
 /// The `CREATE TABLE … WITH (…)` keys.
 const TABLE_OPTIONS: [&str; 3] = ["replicated", "stream", "compress"];
 
-/// The boolean properties of `CREATE TABLE … WITH (…)`. A `Keyed` distribution's
-/// prefix is left at its default; the CLUSTER BY phase fills it.
+/// The boolean properties of `CREATE TABLE … WITH (…)`. SERIAL and a `Keyed`
+/// distribution's prefix are left at their defaults: the planner fills them
+/// from the columns and CLUSTER BY.
 pub(super) fn parse_table_options(table_options: &CreateTableOptions) -> Result<TableProps, GnitzSqlError> {
     let [replicated, stream, compress] = kv_options(table_options, "CREATE TABLE", TABLE_OPTIONS)?;
     let distribution = match bool_option("replicated", replicated)? {

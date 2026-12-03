@@ -69,7 +69,8 @@ pub struct InlineUniqueIndex {
 /// Each of `specs`' catalog names: its written one, canonical, else an
 /// [`auto_index_name`] free of `taken` — the live names and every written one —
 /// and of each auto-name handed out before it. A written name is left as
-/// written: a live collision with one is the engine's refusal.
+/// written: its collision with a live name or another written one is the
+/// engine's refusal.
 fn inline_index_names(
     table: &RelName,
     columns: &[ColumnDef],
@@ -259,10 +260,12 @@ impl GnitzClient {
     // ── Indexes and the catalog ────────────────────────────────────────────
 
     /// Index `cols` of `owner`, named `owner_name`, in that order, under the
-    /// catalog name `name`: the new index's id. With no name it takes the first
-    /// free automatic name built from the schema, table and column names, and
-    /// is refused where an index of `owner` on `cols` already serves it, whatever
-    /// that index is named: unique where `is_unique`.
+    /// catalog name `name`. With no name it takes the first free automatic name
+    /// built from the schema, table and column names, and is refused where an
+    /// index of `owner` on `cols` already serves it, whatever that index is
+    /// named: unique where `is_unique`. Under `if_not_exists` a live index
+    /// named `name`, on whatever relation, ends the call; the id fetched
+    /// alongside that probe goes unused, a gap in the id sequence.
     pub async fn create_index(
         &mut self,
         owner_name: &RelName,
@@ -270,26 +273,34 @@ impl GnitzClient {
         cols: PkColList,
         name: Option<&str>,
         is_unique: bool,
-    ) -> Result<u64, ClientError> {
+        if_not_exists: bool,
+    ) -> Result<(), ClientError> {
+        let name = name.map(gnitz_wire::canonical_identifier).transpose()?;
         let (index_name, index_id) = match name {
-            Some(name) => (
-                gnitz_wire::canonical_identifier(name)?,
-                self.ack(Request::AllocIds(1)).await?,
-            ),
-            None => {
+            Some(name) if !if_not_exists => (name, self.ack(Request::AllocIds(1)).await?),
+            name => {
                 let ([indexes], index_id) = self.cut_and_ids([SysFamily::Index], 1).await?;
                 let live = idx_rows(&indexes)?;
-                let serves =
-                    |r: &IdxTabRow| r.owner_id == owner.tid && r.source_col_idx == cols && (r.is_unique || !is_unique);
-                if let Some((_, same)) = live.iter().find(|(_, r)| serves(r)) {
-                    return Err(ClientError::from(format!(
-                        "an index on these columns already exists as '{}'",
-                        same.name
-                    )));
+                match name {
+                    Some(name) if live.iter().any(|(_, r)| r.name == name) => return Ok(()),
+                    Some(name) => (name, index_id),
+                    None => {
+                        let serves = |r: &IdxTabRow| {
+                            r.owner_id == owner.tid && r.source_col_idx == cols && (r.is_unique || !is_unique)
+                        };
+                        if let Some((_, same)) = live.iter().find(|(_, r)| serves(r)) {
+                            return Err(ClientError::from(format!(
+                                "an index on these columns already exists as '{}'",
+                                same.name
+                            )));
+                        }
+                        let taken: HashSet<String> = live.into_iter().map(|(_, r)| r.name.into_owned()).collect();
+                        (
+                            auto_index_name(owner_name, owner.schema.columns(), cols.as_slice(), &taken),
+                            index_id,
+                        )
+                    }
                 }
-                let taken: HashSet<String> = live.into_iter().map(|(_, r)| r.name.into_owned()).collect();
-                let name = auto_index_name(owner_name, owner.schema.columns(), cols.as_slice(), &taken);
-                (name, index_id)
             }
         };
         let mut b = DdlBundle::default();
@@ -303,8 +314,7 @@ impl GnitzClient {
             },
             1,
         );
-        self.commit_ddl(b).await?;
-        Ok(index_id)
+        self.commit_ddl(b).await
     }
 
     /// Drop indexes by name as **one** DDL zone: the whole set retires or none of

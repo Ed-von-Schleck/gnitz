@@ -196,6 +196,14 @@ fn create_index_naming_and_rejections() {
     db.refuses(&format!("DROP INDEX {sn}__t__idx_a"), NotFound, "not found");
     db.refuses("CREATE INDEX ON t(a)", Error, "already exists as 'my_idx'");
     db.refuses("CREATE INDEX my_idx ON t(c)", Error, "already exists");
+    // Two written constraint names folding to one collide under the engine's
+    // index-name rule, as two CREATE INDEX statements do.
+    db.refuses(
+        "CREATE TABLE u (id BIGINT PRIMARY KEY, a BIGINT, b BIGINT, \
+         CONSTRAINT MyIdx UNIQUE(a), CONSTRAINT myidx UNIQUE(b))",
+        Error,
+        "Index already exists: myidx",
+    );
     // `(a, b_c)` and `(a_b, c)` render the same base; the second gets `_2`, and
     // is found under it when it is asked for again.
     db.exec("DROP INDEX my_idx; CREATE INDEX ON t(a, b_c); CREATE INDEX ON t(a_b, c)");
@@ -266,10 +274,11 @@ fn create_index_naming_and_rejections() {
     assert_eq!(db.indexes("t"), [(vec!["c".to_string()], false)]);
 }
 
-/// `IF NOT EXISTS` tests the index name alone: a taken name is skipped whatever
-/// the owner, its kind or the column list would have refused.
+/// `IF NOT EXISTS` tests the index name once the owner, its kind and the column
+/// list are resolved, as Postgres orders them: a taken name is skipped whatever
+/// relation it stands on, and a statement those refuse is refused.
 #[test]
-fn create_index_if_not_exists_skips_a_taken_name_whatever_else_refuses() {
+fn create_index_if_not_exists_skips_a_taken_name_once_the_index_resolves() {
     let mut db = Db::boot(1);
     db.exec(
         "CREATE TABLE t (id BIGINT PRIMARY KEY, a BIGINT, b BIGINT);
@@ -277,14 +286,13 @@ fn create_index_if_not_exists_skips_a_taken_name_whatever_else_refuses() {
          CREATE INDEX ix_a ON t(a)",
     );
     db.exec(
-        "CREATE INDEX IF NOT EXISTS ix_a ON t(nosuch);
-         CREATE INDEX IF NOT EXISTS ix_a ON t(id);
-         CREATE INDEX IF NOT EXISTS ix_a ON nosuch(a);
-         CREATE INDEX IF NOT EXISTS ix_a ON vw(a)",
+        "CREATE INDEX IF NOT EXISTS ix_a ON t(b);
+         CREATE INDEX IF NOT EXISTS IX_A ON vw(a)",
     );
     assert_eq!(db.indexes("t"), [(vec!["a".to_string()], false)]);
-    // A free name is still resolved and refused.
-    db.refuses("CREATE INDEX IF NOT EXISTS ix_z ON t(nosuch)", Error, "nosuch");
+    assert!(db.indexes("vw").is_empty());
+    db.refuses("CREATE INDEX IF NOT EXISTS ix_a ON t(nosuch)", Error, "nosuch");
+    db.refuses("CREATE INDEX IF NOT EXISTS ix_a ON nosuch(a)", NotFound, "nosuch");
 }
 
 /// A view whose store holds each of its keys once, in full, takes an index; one
@@ -408,6 +416,13 @@ fn alter_results_and_if_exists_no_ops() {
          ALTER TABLE IF EXISTS nope ADD COLUMN IF NOT EXISTS x BIGINT;
          ALTER TABLE t2 DROP CONSTRAINT IF EXISTS nope",
     );
+    // `IF EXISTS` tests the name alone: a missing relation ends the statement
+    // whatever its operation would have refused, as Postgres holds.
+    db.exec(
+        "ALTER TABLE IF EXISTS nope RENAME TO _x;
+         ALTER TABLE IF EXISTS nope ADD COLUMN x BIGINT NOT NULL;
+         ALTER TABLE IF EXISTS nope ADD COLUMN x BIGINT DEFAULT 1",
+    );
 }
 
 /// `IF EXISTS` skips an ALTER of a name whose schema is missing, as it skips a
@@ -471,12 +486,6 @@ fn alter_rejection_matrix() {
         ),
         ("ALTER TABLE st ADD CONSTRAINT su UNIQUE (v)", Error, "is a stream"),
         ("ALTER TABLE t RENAME TO otherschema.t2", Error, "cross-schema"),
-        // The new name is checked before the IF EXISTS no-op.
-        (
-            "ALTER TABLE IF EXISTS nope RENAME TO _x",
-            Error,
-            "cannot start with '_'",
-        ),
         ("ALTER TABLE t RENAME COLUMN a TO b", Error, "duplicate column name"),
         ("ALTER TABLE t RENAME COLUMN nope TO z", Error, "not found"),
         ("ALTER TABLE vw RENAME COLUMN b TO w", Error, "base table"),

@@ -79,7 +79,7 @@ pub fn create_table_statement(catalog: &Catalog, rel: &CatalogRelation) -> Resul
     if let TableDistribution::Keyed { prefix_len } = props.distribution
         && prefix_len > 0
     {
-        let prefix = &rel.column_names(&rel.pk)[..usize::from(prefix_len).min(pk.len())];
+        let prefix = &rel.column_names(&rel.pk)[..usize::from(prefix_len)];
         out.push_str(&format!(" CLUSTER BY {}", column_list(prefix.iter().copied())));
     }
     Ok(out)

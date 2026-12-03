@@ -110,7 +110,7 @@ fn primary_key_admission() {
 }
 
 /// `CLUSTER BY` names a leading prefix of the PK list, which becomes the
-/// table's distribution prefix.
+/// table's distribution prefix; it is read over the admitted PK.
 #[test]
 fn cluster_by_is_a_leading_pk_prefix() {
     let cat = catalog(vec![]);
@@ -137,6 +137,15 @@ fn cluster_by_is_a_leading_pk_prefix() {
     ] {
         assert_rejects(&sql, plan_table(&cat, &sql), needle);
     }
+    // A key past the arity cap is refused before a prefix of it is sized.
+    let list = (0..256).map(|i| format!("c{i}")).collect::<Vec<_>>().join(", ");
+    let defs = (0..256).map(|i| format!("c{i} BIGINT")).collect::<Vec<_>>().join(", ");
+    let sql = format!("CREATE TABLE t ({defs}, PRIMARY KEY ({list})) CLUSTER BY {list}");
+    assert_rejects(
+        &sql,
+        plan_table(&cat, &sql),
+        "primary key column count 256 out of range 1..=4",
+    );
 }
 
 /// Every ordering the two PK spellings can be written in.
@@ -437,7 +446,8 @@ fn a_serial_column_must_be_the_single_column_pk() {
 }
 
 /// A column is nullable unless it says NOT NULL; writing both NULL and NOT NULL,
-/// or NULL on a SERIAL column, is refused.
+/// or NULL on a SERIAL or column-level PRIMARY KEY column, is refused. A
+/// table-level PRIMARY KEY coerces its columns to NOT NULL.
 #[test]
 fn a_column_declares_its_nullability_once() {
     let cat = catalog(vec![]);
@@ -451,9 +461,14 @@ fn a_column_declares_its_nullability_once() {
         "CREATE TABLE t (id BIGINT PRIMARY KEY, a BIGINT NULL NOT NULL)",
         "CREATE TABLE t (id BIGINT PRIMARY KEY, a BIGINT NOT NULL NULL)",
         "CREATE TABLE t (id SERIAL NULL PRIMARY KEY)",
+        "CREATE TABLE t (id BIGINT NULL PRIMARY KEY)",
+        "CREATE TABLE t (id BIGINT PRIMARY KEY NULL)",
+        "CREATE TABLE t (id BIGINT NULL CONSTRAINT k PRIMARY KEY)",
     ] {
         assert_rejects(sql, plan_table(&cat, sql), "conflicting NULL/NOT NULL declarations");
     }
+    let c = created(&cat, "CREATE TABLE t (id BIGINT NULL, PRIMARY KEY (id))");
+    assert!(!c.schema.columns()[0].is_nullable);
 }
 
 /// SERIAL is the table's property, not a column's: the plan carries it on its
@@ -626,70 +641,29 @@ fn a_repeated_column_name_is_rejected_before_it_is_resolved() {
     );
 }
 
-/// Two constraint names folding to one canonical name collide; the statement's
-/// text decides that, so the planner rejects it.
+/// `IF NOT EXISTS` tests the name alone, whatever kind stands under it and
+/// whatever the definition would have refused; only a clause gnitz does not
+/// honor is refused first.
 #[test]
-fn two_written_constraint_names_may_not_fold_together() {
-    let cat = catalog(vec![]);
-    let sql = "CREATE TABLE u (id BIGINT PRIMARY KEY, a BIGINT, b BIGINT, \
-               CONSTRAINT MyIdx UNIQUE(a), CONSTRAINT myidx UNIQUE(b))";
-    assert_rejects(sql, plan_table(&cat, sql), "'myidx'");
-}
-
-/// `IF NOT EXISTS` tests the name, whatever kind stands under it — and every
-/// rejection the statement's text alone earns outranks it.
-#[test]
-fn if_not_exists_plans_a_skip_but_a_bad_with_key_still_errors() {
+fn if_not_exists_skips_whatever_the_definition_would_refuse() {
     let cat = base();
-    match plan_table(&cat, "CREATE TABLE IF NOT EXISTS tv (id BIGINT PRIMARY KEY)") {
-        Ok(None) => {}
-        other => panic!("expected nothing planned, got {:?}", other.map(|_| "a create")),
-    }
-    for (sql, needle) in [
-        (
-            "CREATE TABLE IF NOT EXISTS tv (id BIGINT PRIMARY KEY) WITH (bogus = true)",
-            "bogus",
-        ),
-        (
-            "CREATE TABLE IF NOT EXISTS tv (id BIGINT PRIMARY KEY, id BIGINT)",
-            "'id'",
-        ),
-        (
-            "CREATE TABLE IF NOT EXISTS tv (id BIGINT PRIMARY KEY, a BIGINT DEFAULT 1)",
-            "DEFAULT",
-        ),
-        (
-            "CREATE TABLE IF NOT EXISTS tv (id BIGINT, PRIMARY KEY (id DESC))",
-            "ASC/DESC",
-        ),
-        (
-            "CREATE TABLE IF NOT EXISTS tv (id BIGINT PRIMARY KEY, a BIGINT) CLUSTER BY a",
-            "not a PRIMARY KEY column",
-        ),
-        (
-            "CREATE TABLE IF NOT EXISTS tv (id BIGINT PRIMARY KEY, a BIGINT UNIQUE) WITH (stream = true)",
-            "stream",
-        ),
-        (
-            "CREATE TABLE IF NOT EXISTS tv (id BIGINT, a SERIAL, PRIMARY KEY (id))",
-            "SERIAL",
-        ),
-        (
-            "CREATE TABLE IF NOT EXISTS tv (id BIGINT PRIMARY KEY, a BIGINT REFERENCES p(x, y))",
-            "multi-column",
-        ),
-        (
-            "CREATE TABLE IF NOT EXISTS tv (id BIGINT PRIMARY KEY, a BIGINT REFERENCES p(id), \
-             FOREIGN KEY (a) REFERENCES q(id))",
-            "more than one FOREIGN KEY",
-        ),
-        (
-            "CREATE TABLE IF NOT EXISTS tv (id BIGINT PRIMARY KEY, a BIGINT REFERENCES x.y.z(id))",
-            "too many name parts",
-        ),
+    for sql in [
+        "CREATE TABLE IF NOT EXISTS tv (id BIGINT PRIMARY KEY)",
+        "CREATE TABLE IF NOT EXISTS tv (id BIGINT PRIMARY KEY) WITH (bogus = true)",
+        "CREATE TABLE IF NOT EXISTS tv (id BIGINT PRIMARY KEY, id BIGINT)",
+        "CREATE TABLE IF NOT EXISTS tv (id BIGINT PRIMARY KEY, a BIGINT DEFAULT 1)",
+        "CREATE TABLE IF NOT EXISTS tv (id BIGINT PRIMARY KEY, a BIGINT) CLUSTER BY a",
+        "CREATE TABLE IF NOT EXISTS tv (id BIGINT PRIMARY KEY, a BIGINT UNIQUE) WITH (stream = true)",
+        "CREATE TABLE IF NOT EXISTS tv (id BIGINT PRIMARY KEY, a BIGINT REFERENCES nosuch(id))",
+        "CREATE TABLE IF NOT EXISTS tv (id TEXT PRIMARY KEY)",
     ] {
-        assert_rejects(sql, plan_table(&cat, sql), needle);
+        match plan_table(&cat, sql) {
+            Ok(None) => {}
+            other => panic!("`{sql}`: expected nothing planned, got {:?}", other.map(|_| "a create")),
+        }
     }
+    let sql = "CREATE TEMPORARY TABLE IF NOT EXISTS tv (id BIGINT PRIMARY KEY)";
+    assert_rejects(sql, plan_table(&cat, sql), "TEMPORARY");
 }
 
 /// The planner asks for exactly the names it needs.

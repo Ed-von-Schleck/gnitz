@@ -1,9 +1,8 @@
 //! `ALTER TABLE`: rename table/view/column, ADD/DROP COLUMN, DROP NOT NULL,
 //! ADD/DROP CONSTRAINT (mapped to the CREATE/DROP INDEX paths). `ALTER VIEW … AS`
-//! lives in `ddl::view` (it recompiles a query). The statement is read whole
-//! before the catalog is; the catalog is read to resolve the relation and its
-//! columns, to decide IF [NOT] EXISTS and the class gate. Whether the change is
-//! admissible is the engine precheck's.
+//! lives in `ddl::view` (it recompiles a query). The catalog is read to resolve
+//! the relation and its columns, to decide IF [NOT] EXISTS and the class gate.
+//! Whether the change is admissible is the engine precheck's.
 
 use super::guard::{KeyConstraint, read_column, read_unique};
 use super::table::index_cols;
@@ -96,12 +95,14 @@ pub(crate) fn plan_alter_table<'a>(
         ));
     };
     let name = extract_object_name(&alter.name, cat.schema_name(), "ALTER TABLE")?;
-    let (ctx, action) = parse(operation, &name)?;
+    // `IF EXISTS` tests the name alone, as Postgres does: a missing relation
+    // ends the statement whatever its operation would have refused.
     let rel = match cat.probe(&name) {
         Some(rel) => rel,
         None if alter.if_exists => return Ok(None),
         None => return Err(missing_relation(&name)),
     };
+    let (ctx, action) = parse(operation, &name)?;
     // `RENAME TO` accepts a view too, as Postgres does: views bind sources by id
     // and columns by ordinal, so a rename is safe under any class.
     if !matches!(action, Action::RenameRelation { .. }) {
@@ -126,7 +127,7 @@ pub(crate) async fn execute_alter_table(client: &mut GnitzClient, plan: AlterPla
         Action::AddUnique { columns, explicit_name } => {
             let key = index_cols(&rel.schema, &columns, "ADD CONSTRAINT")?;
             client
-                .create_index(&source_name, &rel, key, explicit_name.as_deref(), true)
+                .create_index(&source_name, &rel, key, explicit_name.as_deref(), true, false)
                 .await?;
         }
         Action::DropConstraint { name, if_exists } => client.drop_unique_constraint(rel.tid, &name, if_exists).await?,
@@ -180,12 +181,6 @@ fn parse<'a>(
             )?;
             let decl = read_column(col, CTX)?;
             reject_if(decl.serial, CTX, "SERIAL")?;
-            // Past SERIAL, only a written NOT NULL makes a column non-nullable.
-            reject_if(
-                !decl.def.is_nullable,
-                CTX,
-                "NOT NULL (a new column over existing rows is nullable)",
-            )?;
             if let Some(constraint) = decl.constraints.first() {
                 return Err(unsupported_clause(
                     CTX,
@@ -198,6 +193,13 @@ fn parse<'a>(
                     },
                 ));
             }
+            // Past SERIAL and PRIMARY KEY, only a written NOT NULL makes a
+            // column non-nullable.
+            reject_if(
+                !decl.def.is_nullable,
+                CTX,
+                "NOT NULL (a new column over existing rows is nullable)",
+            )?;
             Ok((
                 CTX,
                 Action::AddColumn {

@@ -72,7 +72,6 @@ pub(crate) fn plan_create_view(
 ) -> Result<Option<ViewBundle>, GnitzSqlError> {
     reject_unhonored_create_view_clauses(cv)?;
     let view_name = extract_object_name(&cv.name, cat.schema_name(), "CREATE VIEW")?;
-    let props = parse_view_options(&cv.options)?;
 
     // Each clause tests the name alone; a plain create leaves a taken name to
     // the engine's refusal.
@@ -84,13 +83,14 @@ pub(crate) fn plan_create_view(
         // A free name: `OR REPLACE` degenerates to a plain create.
         None => None,
         // `IF NOT EXISTS`: any relation under the name ends the statement,
-        // whatever its kind.
+        // whatever its kind and whatever its definition would have refused.
         Some(_) if cv.if_not_exists => return Ok(None),
         Some(rel) => {
             require_class(&rel, &view_name, ClassWant::View, "CREATE OR REPLACE VIEW")?;
             Some(rel.tid)
         }
     };
+    let props = parse_view_options(&cv.options)?;
 
     let view = ViewBody {
         stmt: "CREATE VIEW",

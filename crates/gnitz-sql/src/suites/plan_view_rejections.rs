@@ -968,6 +968,15 @@ fn view_statement_rejected_clause_matrix() {
         .remove(0);
     let Statement::AlterView(av) = stmt else { unreachable!() };
     assert!(matches!(plan_alter_view(&av, text, &cat), Ok(None)));
+    // `IF NOT EXISTS` tests the name alone: a taken one ends the statement
+    // whatever its options would have refused.
+    let (stmt, text) = split_statements("CREATE VIEW IF NOT EXISTS tv WITH (bogus = 1) AS SELECT id FROM t")
+        .expect("parses")
+        .remove(0);
+    let Statement::CreateView(cv) = stmt else {
+        unreachable!()
+    };
+    assert!(matches!(plan_create_view(&cv, text, &cat), Ok(None)));
     // The column list is consumed as positional output aliases on both.
     assert!(plan(&cat, "ALTER VIEW tv (x, y) AS SELECT id, v FROM t").is_ok());
 }

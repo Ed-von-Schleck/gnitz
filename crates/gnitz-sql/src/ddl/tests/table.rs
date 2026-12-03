@@ -41,7 +41,7 @@ fn an_fk_child_type_must_fit_the_parent_type() {
 #[test]
 fn a_dist_prefix_is_a_leading_pk_prefix_in_pk_order() {
     let cols = ["a", "b", "c", "d"].map(|n| col(n, TypeCode::U64));
-    let check = |pk: &[u32], cluster: &[u32]| dist_prefix_len(&cols, pk, cluster);
+    let check = |pk: &[u32], cluster: &[u32]| dist_prefix_len(&Schema::from_parts(cols.to_vec(), pk).unwrap(), cluster);
     assert_eq!(check(&[0, 1], &[0]).unwrap(), 1);
     assert_eq!(check(&[0, 1], &[0, 1]).unwrap(), 2);
     // A reordered PK whose distribution column leads.

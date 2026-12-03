@@ -9,23 +9,11 @@ use super::options::parse_table_options;
 use crate::catalog::Catalog;
 use crate::error::{GnitzSqlError, reject_if, unsupported_clause};
 use crate::names::{extract_global_name, extract_object_name};
-use crate::rules::{ClassWant, column_names, reject_duplicate_names, require_class, require_column};
-use gnitz_core::{ClientError, GnitzClient, InlineUniqueIndex, RelName, Schema, TableDef};
-use gnitz_wire::{ColType, ColumnDef, FkAction, FkRef, PkColList, PkListRole};
+use crate::rules::{ClassWant, reject_duplicate_names, require_class, require_column};
+use gnitz_core::{GnitzClient, InlineUniqueIndex, RelName, Schema, TableDef};
+use gnitz_wire::{ColType, ColumnDef, FkAction, FkRef, PkColList, PkListRole, TableProps};
 use sqlparser::ast::{ObjectType, WrappedCollection};
 use std::collections::BTreeMap;
-
-/// The column list of an index on `key` of `schema`, or why no index can be
-/// built on it.
-fn index_key(schema: &Schema, key: &[u32], role: &str) -> Result<PkColList, GnitzSqlError> {
-    let cols = schema.columns();
-    gnitz_wire::validate_index_key(key, cols.len(), schema.pk_cols().len(), |c| cols[c as usize].ty.tc).map_err(
-        |rule| {
-            let named = rule.named(PkListRole::ColumnList, |c| cols.get(c as usize).map(|d| &*d.name));
-            GnitzSqlError::rejected(format!("{role}: {named}"))
-        },
-    )
-}
 
 /// The FK child-type rule: a child adopts the referenced type, so its type must
 /// equal it or be an integer whose domain fits inside it.
@@ -67,32 +55,32 @@ struct FkSite {
     on_delete: FkAction,
 }
 
-/// One UNIQUE constraint as written: its ordered column list and the
+/// One UNIQUE constraint as written: its ordered column names and the
 /// `CONSTRAINT <name>` it carried, canonical.
-struct UniqueDecl {
-    cols: Vec<u32>,
+struct UniqueDecl<'a> {
+    names: Vec<&'a str>,
     name: Option<String>,
 }
 
-/// Everything `CREATE TABLE`'s own text declares. Built from the statement and
-/// the session's schema alone, so it is complete before any catalog read: a
-/// column name is a column of the in-flight list or it is rejected, and a
-/// `REFERENCES` target is only qualified.
+/// Everything `CREATE TABLE`'s own text declares, built from the statement and
+/// the session's schema alone: a PRIMARY KEY or FOREIGN KEY column name is a
+/// column of the in-flight list or it is rejected, a UNIQUE's names are kept
+/// as written, and a `REFERENCES` target is only qualified.
 #[derive(Default)]
-struct Declared {
+struct Declared<'a> {
     cols: Vec<ColumnDef>,
     /// Empty where no PRIMARY KEY is written: a written one names a column.
     pk: Vec<u32>,
     /// The columns declared SERIAL.
     serial: Vec<u32>,
     fks: Vec<FkSite>,
-    unique: Vec<UniqueDecl>,
+    unique: Vec<UniqueDecl<'a>>,
 }
 
-impl Declared {
+impl<'a> Declared<'a> {
     /// Declare `c` over the in-flight columns. Each kind holds one rule whichever
     /// spelling it is written in.
-    fn constrain(&mut self, c: KeyConstraint<'_>, schema_name: &str) -> Result<(), GnitzSqlError> {
+    fn constrain(&mut self, c: KeyConstraint<'a>, schema_name: &str) -> Result<(), GnitzSqlError> {
         match c {
             KeyConstraint::PrimaryKey(names) => {
                 // Resolved before the conflict is reported, so an unknown column
@@ -109,30 +97,9 @@ impl Declared {
                 }
                 self.pk = key;
             }
-            // The rule CREATE INDEX holds an unnamed index to: an unnamed UNIQUE
-            // may not repeat a column set another declares. `a INT UNIQUE UNIQUE`
-            // is one constraint written twice; two written names on one column
-            // list are two indexes, as two CREATE INDEX statements make. No two
-            // may share a written name.
-            KeyConstraint::Unique(names, name) => {
-                let cols = resolve_index_columns(&names, &self.cols, "UNIQUE")?;
-                if self
-                    .unique
-                    .iter()
-                    .any(|d| d.cols == cols && (d.name.is_none() || name.is_none()))
-                {
-                    return Err(GnitzSqlError::rejected(format!(
-                        "duplicate UNIQUE constraint on column(s) ({})",
-                        names.join(", ")
-                    )));
-                }
-                if let Some(name) = &name
-                    && self.unique.iter().any(|d| d.name.as_ref() == Some(name))
-                {
-                    return Err(GnitzSqlError::rejected(format!("duplicate constraint name '{name}'")));
-                }
-                self.unique.push(UniqueDecl { cols, name });
-            }
+            // Resolved once the FK-adopted column types are known: an index
+            // key's admissibility reads them.
+            KeyConstraint::Unique(names, name) => self.unique.push(UniqueDecl { names, name }),
             KeyConstraint::ForeignKey { child, parent, referred, on_delete } => {
                 let child = require_column(&self.cols, child).map_err(|e| e.in_clause("FOREIGN KEY"))?;
                 if self.fks.iter().any(|s| s.child == child) {
@@ -155,7 +122,10 @@ impl Declared {
 
 /// Read `create`'s columns and constraints into a [`Declared`]: every column
 /// option, then every table constraint, each in declaration order.
-fn collect_declarations(create: &sqlparser::ast::CreateTable, schema_name: &str) -> Result<Declared, GnitzSqlError> {
+fn collect_declarations<'a>(
+    create: &'a sqlparser::ast::CreateTable,
+    schema_name: &str,
+) -> Result<Declared<'a>, GnitzSqlError> {
     let mut d = Declared::default();
     for (i, col) in create.columns.iter().enumerate() {
         let ColumnDecl { def, serial, constraints } = read_column(col, "column definition")?;
@@ -262,14 +232,15 @@ fn reject_unhonored_create_table_clauses(create: &sqlparser::ast::CreateTable) -
 }
 
 /// The distribution prefix length `cluster` declares, or `Err` unless it is a
-/// non-empty leading prefix of `pk`, in PK order: the distribution key is a
-/// leading PK prefix so write-side routing is a byte-slice of the OPK region.
-/// `cols` names a column the PK does not hold.
-fn dist_prefix_len(cols: &[ColumnDef], pk: &[u32], cluster: &[u32]) -> Result<u8, GnitzSqlError> {
+/// non-empty leading prefix of `schema`'s PK, in PK order: the distribution key
+/// is a leading PK prefix so write-side routing is a byte-slice of the OPK
+/// region.
+fn dist_prefix_len(schema: &Schema, cluster: &[u32]) -> Result<u8, GnitzSqlError> {
+    let pk = schema.pk_cols();
     if let Some(&c) = cluster.iter().find(|c| !pk.contains(c)) {
         return Err(GnitzSqlError::rejected(format!(
             "CLUSTER BY column '{}' is not a PRIMARY KEY column",
-            cols[c as usize].name
+            schema.columns()[c as usize].name
         )));
     }
     if cluster.is_empty() || !pk.starts_with(cluster) {
@@ -278,13 +249,11 @@ fn dist_prefix_len(cols: &[ColumnDef], pk: &[u32], cluster: &[u32]) -> Result<u8
              in PK order; reorder the PK so the distribution column(s) lead",
         ));
     }
-    Ok(u8::try_from(cluster.len()).expect("a PRIMARY KEY prefix fits a u8"))
+    Ok(u8::try_from(cluster.len()).expect("an admitted PRIMARY KEY's prefix fits a u8"))
 }
 
 /// Plan a `CREATE TABLE` into the bundle its commit writes, an unnamed UNIQUE
 /// left for the writer to name; `None` when `IF NOT EXISTS` finds the name taken.
-/// [`collect_declarations`] and the checks after it read the statement alone;
-/// everything past the `IF NOT EXISTS` probe resolves against the catalog.
 pub(crate) fn plan_create_table(
     create: &sqlparser::ast::CreateTable,
     cat: &dyn Catalog,
@@ -292,11 +261,15 @@ pub(crate) fn plan_create_table(
     reject_unhonored_create_table_clauses(create)?;
     let schema_name = cat.schema_name();
     let table_name = extract_object_name(&create.name, schema_name, "CREATE TABLE")?;
+    // `IF NOT EXISTS` tests the name alone, as Postgres does: any relation
+    // standing under it ends the statement, whatever its kind and whatever its
+    // definition would have refused. Probed only under the clause, so a plain
+    // CREATE TABLE resolves nothing.
+    if create.if_not_exists && cat.probe(&table_name).is_some() {
+        return Ok(None);
+    }
 
-    // The `WITH (…)` keys and values are decidable from the statement's own text.
-    // A `Keyed` distribution's prefix is the other half of `props`, and needs
-    // CLUSTER BY.
-    let mut props = parse_table_options(&create.table_options)?;
+    let options = parse_table_options(&create.table_options)?;
 
     // Before any column list is resolved: a repeat would otherwise surface as an
     // ambiguous *reference*, when it is the definition that is wrong.
@@ -312,43 +285,15 @@ pub(crate) fn plan_create_table(
             cols[c as usize].name
         )));
     }
-    props.serial = !serial.is_empty();
 
     // A stream holds no rows to index.
-    if props.stream
+    if options.stream
         && let Some(u) = unique.first()
     {
         return Err(GnitzSqlError::rejected(format!(
             "a stream cannot carry a UNIQUE constraint (column(s) {}): it holds no rows to index",
-            column_names(&cols, &u.cols)
+            u.names.join(", ")
         )));
-    }
-
-    // CLUSTER BY (hash distribution key). The named columns must be the PK's
-    // leading prefix in PK order; the prefix length `k` is persisted in
-    // `TABLE_TAB.dist_prefix` and drives write-side routing and co-partition detection.
-    // No clause ⇒ `k = 0` ⇒ default full-PK distribution.
-    if let Some(cluster) = &create.cluster_by {
-        let (WrappedCollection::NoWrapping(exprs) | WrappedCollection::Parentheses(exprs)) = cluster;
-        let names = exprs
-            .iter()
-            .map(|e| simple_ident_expr(e, "CLUSTER BY"))
-            .collect::<Result<Vec<_>, _>>()?;
-        let cluster_indices = resolve_index_columns(&names, &cols, "CLUSTER BY")?;
-        let prefix_len = dist_prefix_len(&cols, &pk, &cluster_indices)?;
-        props.distribution = props
-            .distribution
-            .cluster_by(prefix_len)
-            .map_err(GnitzSqlError::rejected)?;
-    }
-    props.validate(pk.len()).map_err(GnitzSqlError::rejected)?;
-
-    // `IF NOT EXISTS` tests the NAME, not the definition — no dialect compares the
-    // two — so any relation standing under it ends the statement, whatever its
-    // kind. Probed only under the clause, so a plain CREATE TABLE resolves nothing;
-    // probed after every rejection the statement's text earns, which outrank it.
-    if create.if_not_exists && cat.probe(&table_name).is_some() {
-        return Ok(None);
     }
 
     // Each FK REWRITES its child column's type to the parent's, so the
@@ -403,15 +348,51 @@ pub(crate) fn plan_create_table(
         .collect::<Result<BTreeMap<_, _>, GnitzSqlError>>()?;
 
     let schema = Schema::from_parts(cols, &pk).map_err(GnitzSqlError::rejected)?;
-    // Keyed after FK resolution: an index key's admissibility reads the adopted
-    // column types.
-    let unique_indexes = unique
-        .into_iter()
-        .map(|u| {
-            let cols = index_key(&schema, &u.cols, "UNIQUE")?;
-            Ok(InlineUniqueIndex { cols, name: u.name })
-        })
-        .collect::<Result<_, GnitzSqlError>>()?;
+    // CLUSTER BY (hash distribution key), over the admitted PK. The named columns
+    // must be the PK's leading prefix in PK order; the prefix length `k` is
+    // persisted in `TABLE_TAB.dist_prefix` and drives write-side routing and
+    // co-partition detection. No clause ⇒ `k = 0` ⇒ default full-PK distribution.
+    let prefix_len = match &create.cluster_by {
+        None => 0,
+        Some(WrappedCollection::NoWrapping(exprs) | WrappedCollection::Parentheses(exprs)) => {
+            let names = exprs
+                .iter()
+                .map(|e| simple_ident_expr(e, "CLUSTER BY"))
+                .collect::<Result<Vec<_>, _>>()?;
+            dist_prefix_len(&schema, &resolve_index_columns(&names, schema.columns(), "CLUSTER BY")?)?
+        }
+    };
+    let props = TableProps {
+        serial: !serial.is_empty(),
+        distribution: options
+            .distribution
+            .cluster_by(prefix_len)
+            .map_err(GnitzSqlError::rejected)?,
+        ..options
+    };
+    props
+        .validate(schema.pk_cols().len())
+        .map_err(GnitzSqlError::rejected)?;
+
+    // An unnamed UNIQUE may not repeat a column list another declares, the
+    // rule CREATE INDEX holds an unnamed index to: `a INT UNIQUE UNIQUE` is one
+    // constraint written twice. Two written names on one column list are two
+    // indexes, as two CREATE INDEX statements make; a written name's
+    // collisions are the engine's index-name rule.
+    let mut unique_indexes: Vec<InlineUniqueIndex> = Vec::with_capacity(unique.len());
+    for UniqueDecl { names, name } in unique {
+        let cols = index_cols(&schema, &names, "UNIQUE")?;
+        if unique_indexes
+            .iter()
+            .any(|d| d.cols == cols && (d.name.is_none() || name.is_none()))
+        {
+            return Err(GnitzSqlError::rejected(format!(
+                "duplicate UNIQUE constraint on column(s) ({})",
+                names.join(", ")
+            )));
+        }
+        unique_indexes.push(InlineUniqueIndex { cols, name });
+    }
 
     Ok(Some(TableDef {
         name: table_name,
@@ -475,19 +456,21 @@ pub(crate) async fn execute_drop(
     }
 }
 
-/// Reject every `CreateIndex` field `execute_create_index` does not consume (`name`, `table_name`,
-/// `columns`, `unique`). `using` is accepted only for the BTree default (gnitz's index is ordered /
-/// range-scannable); any other type, plus `predicate` (partial index → full index), `concurrently`/`async`
-/// (no non-blocking-build guarantee), `include`/`nulls_distinct`/`with` (silent default semantics)
-/// are rejected. `if_not_exists` is consumed by `execute_create_index`.
-fn reject_unhonored_create_index_clauses(ci: &sqlparser::ast::CreateIndex) -> Result<(), GnitzSqlError> {
+/// `CREATE [UNIQUE] INDEX [IF NOT EXISTS]`.
+pub(crate) async fn execute_create_index(
+    client: &mut GnitzClient,
+    schema_name: &str,
+    ci: &sqlparser::ast::CreateIndex,
+) -> Result<(), GnitzSqlError> {
     const CTX: &str = "CREATE INDEX";
     let sqlparser::ast::CreateIndex {
-        name: _,
-        table_name: _,
-        columns: _,
-        unique: _,
-        if_not_exists: _, // consumed by `execute_create_index`
+        name,
+        table_name,
+        columns,
+        unique,
+        if_not_exists,
+        // Rejected: each silently changes the index if dropped. `using` is
+        // accepted only for the BTree default, gnitz's ordered index.
         using,
         concurrently,
         r#async,
@@ -505,60 +488,44 @@ fn reject_unhonored_create_index_clauses(ci: &sqlparser::ast::CreateIndex) -> Re
     reject_if(*r#async, CTX, "ASYNC")?;
     reject_if(nulls_distinct.is_some(), CTX, "NULLS [NOT] DISTINCT")?;
     reject_if(!with.is_empty(), CTX, "WITH (storage parameters)")?;
-    Ok(())
-}
-
-pub(crate) async fn execute_create_index(
-    client: &mut GnitzClient,
-    schema_name: &str,
-    ci: &sqlparser::ast::CreateIndex,
-) -> Result<(), GnitzSqlError> {
-    const CTX: &str = "CREATE INDEX";
-    reject_unhonored_create_index_clauses(ci)?;
-    let columns = index_column_names(&ci.columns, CTX)?;
-    let owner_name = extract_object_name(&ci.table_name, schema_name, CTX)?;
-    let explicit_name = ci
-        .name
+    let columns = index_column_names(columns, CTX)?;
+    let owner_name = extract_object_name(table_name, schema_name, CTX)?;
+    let explicit_name = name
         .as_ref()
         .map(|n| extract_global_name(n, "index", CTX))
         .transpose()?;
-    let created = async {
-        // The one resolve on this path: `create_index` takes the descriptor.
-        let target = client.resolve_relation(&owner_name).await?;
-        require_class(&target, &owner_name, ClassWant::Indexable, CTX)?;
-        let key = index_cols(&target.schema, &columns, CTX)?;
-        client
-            .create_index(&owner_name, &target, key, explicit_name.as_deref(), ci.unique)
-            .await?;
-        Ok(())
-    }
-    .await;
-    // `IF NOT EXISTS` tests the name alone: a standing index under it ends the
-    // statement whatever its owner or column list would have refused, and
-    // whoever created it first — the server refuses a taken name, so the test
-    // runs on a refusal. Index names are global, so the index may stand on any
-    // relation. sqlparser requires a name under the clause.
-    if ci.if_not_exists
-        && let Err(GnitzSqlError::Client(ClientError::Refused(_))) = created
-        && let Some(name) = &explicit_name
-        && client
-            .catalog()
-            .await?
-            .relations
-            .iter()
-            .flat_map(|r| &r.indexes)
-            .any(|i| &i.name == name)
-    {
-        return Ok(());
-    }
-    created
+    // The one resolve on this path: `create_index` takes the descriptor. The
+    // owner, its kind and the column list are resolved before `IF NOT EXISTS`
+    // tests the name, as Postgres orders them; index names are global, so the
+    // name may stand on any relation. sqlparser requires a name under the clause.
+    let target = client.resolve_relation(&owner_name).await?;
+    require_class(&target, &owner_name, ClassWant::Indexable, CTX)?;
+    let key = index_cols(&target.schema, &columns, CTX)?;
+    client
+        .create_index(
+            &owner_name,
+            &target,
+            key,
+            explicit_name.as_deref(),
+            *unique,
+            *if_not_exists,
+        )
+        .await?;
+    Ok(())
 }
 
-/// The key of an index on `columns` of `schema`, in that order, as CREATE INDEX
-/// and `ALTER TABLE … ADD CONSTRAINT UNIQUE` (which `ctx` names) ask for it.
+/// The key of an index on `columns` of `schema`, in that order, as CREATE INDEX,
+/// an inline UNIQUE and `ALTER TABLE … ADD CONSTRAINT UNIQUE` (which `ctx`
+/// names) ask for it, or why no index can be built on it.
 pub(super) fn index_cols(schema: &Schema, columns: &[&str], ctx: &str) -> Result<PkColList, GnitzSqlError> {
-    let col_indices = resolve_index_columns(columns, schema.columns(), ctx)?;
-    index_key(schema, &col_indices, ctx)
+    let key = resolve_index_columns(columns, schema.columns(), ctx)?;
+    let cols = schema.columns();
+    gnitz_wire::validate_index_key(&key, cols.len(), schema.pk_cols().len(), |c| cols[c as usize].ty.tc).map_err(
+        |rule| {
+            let named = rule.named(PkListRole::ColumnList, |c| cols.get(c as usize).map(|d| &*d.name));
+            GnitzSqlError::rejected(format!("{ctx}: {named}"))
+        },
+    )
 }
 
 #[cfg(test)]

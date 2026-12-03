@@ -69,7 +69,7 @@ fn a_unique_index_the_catalog_refuses_is_not_scanned_for_duplicates() {
 
     let unique_on_v = |client: &mut GnitzClient, owner: &RelName| {
         let desc = block_on(client.resolve_relation(owner)).unwrap();
-        block_on(client.create_index(owner, &desc, PkColList::from_slice(&[1]), Some("ix"), true))
+        block_on(client.create_index(owner, &desc, PkColList::from_slice(&[1]), Some("ix"), true, false))
             .unwrap_err()
             .to_string()
     };
