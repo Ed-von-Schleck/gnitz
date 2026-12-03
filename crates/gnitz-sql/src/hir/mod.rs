@@ -247,12 +247,8 @@ pub(crate) fn cross_comparison<'a>(
     left: &'a [HirCol],
     right: &'a [HirCol],
 ) -> Option<(&'a HirCol, &'a HirCol, BinOp)> {
-    let BExpr::BinOp(a, op, b) = conj else { return None };
-    let (a, b) = (a.as_col()?, b.as_col()?);
-    match (col_by_id(left, a), col_by_id(right, b)) {
-        (Some(l), Some(r)) => Some((l, r, *op)),
-        _ => Some((col_by_id(left, b)?, col_by_id(right, a)?, op.converse())),
-    }
+    let (l, op, r) = conj.oriented(|e| col_by_id(left, e.as_col()?))?;
+    Some((l, col_by_id(right, r.as_col()?)?, op))
 }
 
 /// The bound-expression IR hosted on the HIR leaf. Structurally identical to the
@@ -570,11 +566,11 @@ impl HirAgg {
             expr: Box::new(e),
             to: ColType::of(TypeCode::F64),
         };
-        let float = |v: f64| BExpr::LitFloat { v: F64Bits(v), dec: None };
+        let float = |v: f64| BExpr::LitFloat(F64Bits(v));
         let count = || col(self.companion.as_ref().expect("agg_ops gives AVG and BOOL_AND a count"));
         let value = match self.func {
             AggFunc::BoolAnd => BExpr::bin(col(&self.out), BinOp::Eq, count()),
-            AggFunc::BoolOr => BExpr::bin(col(&self.out), BinOp::Gt, BExpr::LitInt(0)),
+            AggFunc::BoolOr => BExpr::bin(col(&self.out), BinOp::Gt, BExpr::int(0)),
             // An average of a wide sum is of its float image, which no row
             // count overflows.
             AggFunc::Avg => {
@@ -594,14 +590,14 @@ impl HirAgg {
         let value = match &self.companion {
             None => value,
             Some(n) => BExpr::Case {
-                branches: vec![(BExpr::bin(col(n), BinOp::Ne, BExpr::LitInt(0)), value)],
+                branches: vec![(BExpr::bin(col(n), BinOp::Ne, BExpr::int(0)), value)],
                 else_: Box::new(BExpr::LitNull),
             },
         };
         let Some([pos, neg]) = &self.infs else {
             return value;
         };
-        let some = |c: &AggCol| BExpr::bin(col(c), BinOp::Ne, BExpr::LitInt(0));
+        let some = |c: &AggCol| BExpr::bin(col(c), BinOp::Ne, BExpr::int(0));
         BExpr::Case {
             branches: vec![
                 (BExpr::bin(some(pos), BinOp::And, some(neg)), float(f64::NAN)),
@@ -776,18 +772,15 @@ impl JoinClass {
     }
 }
 
-/// The type a set-op column pair shares: its own where the two agree, else one a
-/// column copy widens both into. `None` where there is neither.
+/// The type a set-op column pair shares: its own where the two agree, else the
+/// two's blend where a column copy widens each into it — or it is a DECIMAL,
+/// which a side at a coarser scale is CAST to. `None` where there is none.
 fn set_op_common_type(l: ColType, r: ColType) -> Option<ColType> {
     if l == r {
         return Some(l);
     }
-    // Two exact numbers of different types, one a DECIMAL, meet at a DECIMAL
-    // of the finer scale.
-    if let Some(t) = crate::ir::finer_exact_type((l, r)) {
-        return Some(t);
-    }
-    crate::ir::int_join(l.tc, r.tc).map(ColType::of)
+    let copies = |t: ColType| l.tc.is_widening_promotion(t.tc) && r.tc.is_widening_promotion(t.tc);
+    crate::ir::unify_blend_type(l, r).filter(|&t| t.is_decimal() || copies(t))
 }
 
 /// Whether a set operation's column of type `from` is CAST to its pair's

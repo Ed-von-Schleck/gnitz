@@ -81,12 +81,12 @@ fn a_rows_reply_numbers_the_select_list_over_the_relations_regions() {
         (&hidden, "SELECT * FROM t ORDER BY w",              true,  "id v w",    &[0], "w", false),
         // A hidden key the ORDER BY computes, behind the SELECT list.
         (&t,   "SELECT * FROM t ORDER BY v + 1",             true,  "id v w [_order0]", &[0], "[_order0]", false),
-        // A DECIMAL has no negative zero, so `-0.0` is the literal `0.0` is; a
-        // float literal is the same literal only bit for bit. Past 18 fractional
-        // digits a literal is a float.
+        // A numeric literal is its exact value, which has no negative zero, so
+        // `-0.0` is the literal `0.0` is — past 18 fractional digits too, where
+        // it is a DOUBLE.
         (&t,   "SELECT v * 0.0 AS a FROM t ORDER BY v * -0.0", true, "[id] a", &[0], "a", false),
         (&t,   "SELECT v * 0.0000000000000000000 AS a FROM t ORDER BY v * -0.0000000000000000000", true,
-               "[id] a [_order0]", &[0], "[_order0]", false),
+               "[id] a", &[0], "a", false),
     ];
     for &(desc, sql, mapped, cols, key, order_cols, pk_ordered) in cases {
         let r = rows_reply_of(sql, desc);

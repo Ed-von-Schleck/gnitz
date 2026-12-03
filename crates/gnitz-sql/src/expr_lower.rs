@@ -5,12 +5,11 @@
 //! (`RelExpr` → DBSP circuit) and calls into this one for every filter, map and
 //! projection expression it emits.
 
-use std::convert::Infallible;
 use std::sync::Arc;
 
 use crate::error::GnitzSqlError;
 use crate::ir::{
-    BExpr, BOOL, BinOp, BoundExpr, F64Bits, NumFunc, NumLit, RangeStep, RegClass, STRING, StrArg, StrFunc, bin_types,
+    BExpr, BOOL, BinOp, BoundExpr, F64Bits, Num, NumFunc, RangeStep, RegClass, STRING, StrArg, StrFunc, bin_types,
     blended, case_results, check_decimal_scale, finer_exact_type, is_plain_int, operand_ty_pair, range_step,
 };
 use crate::literal::{Compared, Placed, assign, invalid_literal, place};
@@ -38,19 +37,22 @@ impl Lowering<'_> {
     fn lower(&mut self, expr: &BoundExpr) -> Result<Reg, GnitzSqlError> {
         Ok(match expr {
             BoundExpr::ColRef(c) => self.col_ref(*c)?,
-            BoundExpr::LitInt(v) | BoundExpr::LitTemporal { v, .. } => {
-                self.eb.emit(L::LoadConst { val: *v, unsigned: false })
-            }
+            BoundExpr::LitTemporal { v, .. } => self.eb.emit(L::LoadConst { val: *v, unsigned: false }),
             BoundExpr::LitBool(b) => self.eb.emit(L::LoadConst { val: i64::from(*b), unsigned: false }),
-            BoundExpr::LitDec { v, .. } => self.eb.emit(L::LoadConst { val: *v, unsigned: false }),
-            BoundExpr::LitFloat { v, .. } => self.eb.const_f64(v.0),
+            BoundExpr::LitFloat(v) => self.eb.const_f64(v.0),
             BoundExpr::LitStr(s) => {
                 let const_idx = self.eb.add_const_bytes(s.as_bytes());
                 self.eb.emit(L::LoadConstStr { const_idx })
             }
-            BoundExpr::LitWide(lit) => match lit.to_u64() {
-                Some(v) => self.eb.emit(L::LoadConst { val: v as i64, unsigned: true }),
-                None => {
+            // Each in the register class of the type it reads as.
+            BoundExpr::LitNum(lit) => match (lit.ty().tc, lit.to_i64()) {
+                (TypeCode::F64, _) => self.eb.const_f64(lit.to_f64()),
+                (TypeCode::U64, _) => self.eb.emit(L::LoadConst {
+                    val: lit.mag as u64 as i64,
+                    unsigned: true,
+                }),
+                (_, Some(val)) => self.eb.emit(L::LoadConst { val, unsigned: false }),
+                (_, None) => {
                     return Err(GnitzSqlError::rejected(format!(
                         "integer literal {lit} does not fit a 64-bit register; it is usable only in a comparison \
                          or IN list against an integer column, an INSERT value or an UPDATE SET value"
@@ -178,7 +180,7 @@ impl Lowering<'_> {
         match (e, class) {
             (BoundExpr::LitNull, RegClass::Str) => return Ok(self.eb.emit(L::LoadNullStr)),
             (BoundExpr::LitNull, _) => return Ok(self.eb.emit(L::LoadNull)),
-            (_, RegClass::Dec(_)) if matches!(e, BoundExpr::LitStr(_)) || e.decimal_literal().is_some() => {
+            (BoundExpr::LitStr(_) | BoundExpr::LitNum(_), RegClass::Dec(_)) => {
                 let val = FixedInt::I64.unpack(assign(e, to).map_err(GnitzSqlError::rejected)?);
                 return Ok(self.eb.emit(L::LoadConst { val, unsigned: false }));
             }
@@ -193,7 +195,7 @@ impl Lowering<'_> {
         }
         let from = self.ty(e);
         let r = self.lower(e)?;
-        let r = self.stepped(r, range_step(from, to, || e.int_range(self.cols)));
+        let r = self.stepped(r, range_step(from, to, || e.facts(self.cols).range));
         Ok(match (RegClass::of(from), class) {
             (RegClass::Str, RegClass::Str)
             | (RegClass::Int, RegClass::Int)
@@ -231,17 +233,11 @@ impl Lowering<'_> {
         })
     }
 
-    /// Lower one result of a CASE or one argument of a GREATEST/LEAST at the
-    /// type the whole list blends to. A DATE or TIMESTAMP blends only with its
-    /// own type, a DATE with a TIMESTAMP too.
-    fn lower_blended(&mut self, e: &BoundExpr, blend: ColType) -> Result<Reg, GnitzSqlError> {
-        let src = self.ty(e).tc;
-        if src.is_temporal() && src != blend.tc && blend.tc != TypeCode::Timestamp {
-            return Err(GnitzSqlError::rejected(format!(
-                "cannot mix {src} with {blend} in one CASE/COALESCE/GREATEST/LEAST"
-            )));
-        }
-        self.lower_to(e, blend)
+    /// The type a CASE's results or GREATEST/LEAST's arguments blend to.
+    fn blend<'e>(&self, items: impl Iterator<Item = &'e BoundExpr>) -> Result<ColType, GnitzSqlError> {
+        blended(items, self.cols).map_err(|(a, b)| {
+            GnitzSqlError::rejected(format!("cannot mix {a} with {b} in one CASE/COALESCE/GREATEST/LEAST"))
+        })
     }
 
     /// `e` rendered as text: CAST to a string type, and CONCAT's implicit cast
@@ -339,11 +335,11 @@ impl Lowering<'_> {
     fn func(&mut self, f: NumFunc, arg: &BoundExpr) -> Result<Reg, GnitzSqlError> {
         use FloatUnaryOp as F;
         let arg_ty = self.ty(arg);
-        match RegClass::of(arg_ty) {
-            RegClass::Str => return Err(self.not_scalar(arg)),
-            RegClass::Bool => {
+        match arg_ty.tc {
+            TypeCode::String => return Err(self.not_scalar(arg)),
+            t @ (TypeCode::Bool | TypeCode::Date | TypeCode::Timestamp) => {
                 return Err(GnitzSqlError::rejected(format!(
-                    "{} is BOOLEAN; a numeric function takes a number",
+                    "{} is {t}; a numeric function takes a number",
                     self.describe(arg)
                 )));
             }
@@ -424,7 +420,7 @@ impl Lowering<'_> {
                 // The opcode reads the register as an integer, so a fraction is
                 // an error rather than a silent truncation.
                 StrArg::Int | StrArg::IntOpt => {
-                    if RegClass::of(self.ty(a)) != RegClass::Int {
+                    if !is_plain_int(self.ty(a).tc) {
                         return Err(GnitzSqlError::rejected(format!(
                             "{}: argument {} must be an integer expression",
                             f.sql_name(),
@@ -473,10 +469,10 @@ impl Lowering<'_> {
     /// none, so each step selects: `b` where the running extreme is NULL or `b`
     /// beats it, else the extreme — which a NULL `b`, comparing as NULL, keeps.
     fn min_max_n(&mut self, is_max: bool, args: &[BoundExpr]) -> Result<Reg, GnitzSqlError> {
-        let ty = blended(args.iter(), self.cols);
-        let mut acc = self.lower_blended(&args[0], ty)?;
+        let ty = self.blend(args.iter())?;
+        let mut acc = self.lower_to(&args[0], ty)?;
         for a in &args[1..] {
-            let b = self.lower_blended(a, ty)?;
+            let b = self.lower_to(a, ty)?;
             acc = if ty.tc == TypeCode::String {
                 let op = if is_max { CmpOp::Gt } else { CmpOp::Lt };
                 let beats = self.eb.emit(L::StrCmp { op, a: b, b: acc });
@@ -512,7 +508,7 @@ impl Lowering<'_> {
             // A BOOLEAN is the integer 0 or 1, and an integer is true where it
             // is not zero; a fraction and a calendar value are neither.
             (RegClass::Bool, RegClass::Bool) => return self.lower(expr),
-            (_, RegClass::Bool) if is_plain_int(from.tc) => return self.binop(expr, BinOp::Ne, &BoundExpr::LitInt(0)),
+            (_, RegClass::Bool) if is_plain_int(from.tc) => return self.binop(expr, BinOp::Ne, &BoundExpr::int(0)),
             (RegClass::Bool, _) if is_plain_int(to.tc) => {}
             (RegClass::Bool, _) | (_, RegClass::Bool) => {
                 return Err(GnitzSqlError::rejected(format!(
@@ -557,7 +553,7 @@ impl Lowering<'_> {
                     self.eb.emit(L::IntCast { a: whole, fi })
                 }
             }
-            RegClass::Int | RegClass::Bool => self.stepped(a, range_step(from, to, || expr.int_range(self.cols))),
+            RegClass::Int | RegClass::Bool => self.stepped(a, range_step(from, to, || expr.facts(self.cols).range)),
         })
     }
 
@@ -565,12 +561,12 @@ impl Lowering<'_> {
     /// WHEN wins. `Select` blends raw bit patterns, so every result is lowered
     /// at the type they blend to.
     fn case(&mut self, branches: &[(BoundExpr, BoundExpr)], else_: &BoundExpr) -> Result<Reg, GnitzSqlError> {
-        let ty = blended(case_results(branches, else_), self.cols);
+        let ty = self.blend(case_results(branches, else_))?;
         let mut arms = Vec::with_capacity(branches.len());
         for (cond, result) in branches {
-            arms.push((self.lower_bool(cond)?, self.lower_blended(result, ty)?));
+            arms.push((self.lower_bool(cond)?, self.lower_to(result, ty)?));
         }
-        let mut acc = self.lower_blended(else_, ty)?;
+        let mut acc = self.lower_to(else_, ty)?;
         for (cond, a) in arms.into_iter().rev() {
             acc = if ty.tc == TypeCode::String {
                 self.eb.emit(L::StrSelect { cond, a, b: acc })
@@ -665,7 +661,7 @@ impl Lowering<'_> {
     /// for any other comparison.
     fn scaled_cmp(&mut self, left: &BoundExpr, op: BinOp, right: &BoundExpr) -> Result<Option<Reg>, GnitzSqlError> {
         let (lt, rt) = operand_ty_pair(left, right, self.cols);
-        if op.as_cmp().is_none() || finer_exact_type((lt, rt)).is_none() {
+        if op.as_cmp().is_none() || finer_exact_type(lt, rt).is_none() {
             return Ok(None);
         }
         let (ls, rs) = (lt.scale, rt.scale);
@@ -812,15 +808,7 @@ fn refuse_wide(e: &BoundExpr, cols: &[ColumnDef]) -> Result<(), GnitzSqlError> {
                 c.name, c.ty,
             )))
         }
-        _ => {
-            let mut r = Ok(());
-            e.for_each_child(&mut |c| {
-                if r.is_ok() {
-                    r = refuse_wide(c, cols);
-                }
-            });
-            r
-        }
+        _ => e.try_for_each_child(&mut |c| refuse_wide(c, cols)),
     }
 }
 
@@ -980,18 +968,14 @@ pub(crate) fn out_of_range(col: &ColumnDef, src: ColType, v: i128) -> GnitzSqlEr
 /// It is lowered and run as a computed value is, over one row, so a written
 /// constant casts exactly as a column's value does. A float is its binary64
 /// value with no decimal spelling, a DECIMAL the exact decimal it holds.
-pub(crate) fn fold_constant(
-    e: &BExpr<Infallible>,
-    into: Option<&ColumnDef>,
-) -> Result<BExpr<Infallible>, GnitzSqlError> {
+pub(crate) fn fold_constant(expr: &BoundExpr, into: Option<&ColumnDef>) -> Result<BoundExpr, GnitzSqlError> {
     let schema = Arc::new(
         Schema::from_parts(vec![ColumnDef::new("k", TypeCode::U64, false)], &[0]).expect("a one-key schema is valid"),
     );
-    let expr: BoundExpr = e.rebuild(&mut |r: &Infallible| match *r {});
     let src = expr.infer_ty(schema.columns());
     let (ty, mut ev) = match into {
-        Some(col) => (col.ty, compile_assignment(&expr, col, &schema)?),
-        None => (src, compile_scalar_evaluator(&expr, &schema)?),
+        Some(col) => (col.ty, compile_assignment(expr, col, &schema)?),
+        None => (src, compile_scalar_evaluator(expr, &schema)?),
     };
     let mut row = ZSetBatch::with_capacity(&schema, 1);
     row.builder().begin_row_natives(&[0], 1);
@@ -1002,7 +986,7 @@ pub(crate) fn fold_constant(
 }
 
 /// One evaluated value of type `ty` as the literal that spells it.
-fn literal_of(cell: ScalarCell<'_>, ty: ColType) -> Result<BExpr<Infallible>, GnitzSqlError> {
+fn literal_of(cell: ScalarCell<'_>, ty: ColType) -> Result<BoundExpr, GnitzSqlError> {
     let v = match cell {
         ScalarCell::Int(None) | ScalarCell::Str(None) => return Ok(BExpr::LitNull),
         ScalarCell::Str(Some(b)) => {
@@ -1015,15 +999,9 @@ fn literal_of(cell: ScalarCell<'_>, ty: ColType) -> Result<BExpr<Infallible>, Gn
     Ok(match RegClass::of(ty) {
         RegClass::Bool => BExpr::LitBool(v != 0),
         _ if ty.tc.is_temporal() => BExpr::LitTemporal { tc: ty.tc, v: v as i64 },
-        RegClass::Float => BExpr::LitFloat {
-            v: F64Bits(f64::from_bits(v as i64 as u64)),
-            dec: None,
-        },
-        RegClass::Dec(scale) => BExpr::LitDec { v: v as i64, scale },
-        _ => match i64::try_from(v) {
-            Ok(v) => BExpr::LitInt(v),
-            Err(_) => BExpr::LitWide(NumLit { mag: v.unsigned_abs(), neg: v < 0 }),
-        },
+        RegClass::Float => BExpr::LitFloat(F64Bits(f64::from_bits(v as i64 as u64))),
+        RegClass::Dec(scale) => BExpr::LitNum(Num::dec(v, scale)),
+        _ => BExpr::LitNum(Num::int(v)),
     })
 }
 

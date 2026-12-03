@@ -5,18 +5,18 @@
 //! [`check_not_null`] is the NOT NULL verdict both DML write paths take.
 
 use crate::error::GnitzSqlError;
-use crate::ir::BExpr;
+use crate::ir::{BExpr, BoundExpr};
 use crate::literal::assign;
 use gnitz_wire::ColumnDef;
 
 /// Write one literal into `cell`, one cell of its column's region, spilling a string into
 /// `blob`. Dispatch is on the *column type*, never on the literal: `5` into a UUID column is
 /// the decimal spelling.
-pub(crate) fn write_value_cell<R>(
+pub(crate) fn write_value_cell(
     cell: &mut [u8],
     blob: &mut Vec<u8>,
     def: &ColumnDef,
-    lit: &BExpr<R>,
+    lit: &BoundExpr,
 ) -> Result<(), GnitzSqlError> {
     let tc = def.ty.tc;
     debug_assert_eq!(cell.len(), tc.wire_stride(), "one cell of the column");
@@ -35,7 +35,7 @@ pub(crate) fn write_value_cell<R>(
 }
 
 /// A literal as the native image of a column's cell, refused naming the column.
-pub(crate) fn native_value<R>(lit: &BExpr<R>, def: &ColumnDef) -> Result<u128, GnitzSqlError> {
+pub(crate) fn native_value(lit: &BoundExpr, def: &ColumnDef) -> Result<u128, GnitzSqlError> {
     assign(lit, def.ty).map_err(|m| GnitzSqlError::rejected(format!("column '{}': {m}", def.name)))
 }
 

@@ -15,14 +15,14 @@ use sqlparser::ast::{Expr, LimitClause, OrderBy, OrderByExpr, OrderByKind, Order
 pub(crate) fn expr_usize_literal(e: &Expr, what: &str) -> Result<usize, GnitzSqlError> {
     let not_a_literal = || GnitzSqlError::rejected(format!("{what} must be an integer literal, not an expression"));
     let c = bind_constant(e).map_err(|_| not_a_literal())?;
+    if let Some(n) = c.as_int().filter(|n| *n >= 0) {
+        return Ok(n as usize);
+    }
     match c {
-        BExpr::LitInt(n) if n >= 0 => Ok(n as usize),
-        BExpr::LitInt(_) | BExpr::LitDec { .. } | BExpr::LitFloat { .. } | BExpr::LitWide(_) => {
-            Err(GnitzSqlError::rejected(format!(
-                "{what} must be a non-negative integer literal, got '{}'",
-                c.literal_text()
-            )))
-        }
+        BExpr::LitNum(_) | BExpr::LitFloat(_) => Err(GnitzSqlError::rejected(format!(
+            "{what} must be a non-negative integer literal, got '{}'",
+            c.literal_text()
+        ))),
         _ => Err(not_a_literal()),
     }
 }

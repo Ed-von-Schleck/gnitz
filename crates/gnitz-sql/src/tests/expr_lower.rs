@@ -381,6 +381,16 @@ fn the_temporal_forms_compute_their_values() {
             ("CAST(DATE '-0001-01-01' AS TEXT)", &[Null], Str("-001-01-01")),
         ],
     );
+    // A DATE brought to a TIMESTAMP is its day count in microseconds, which a
+    // narrowing CAST checks.
+    check(
+        &[T::I8],
+        &[(
+            "CAST((DATE '2020-01-01' + c1) - TIMESTAMP '1970-01-01 00:00:00.018262' AS SMALLINT)",
+            &[Int(0)],
+            Null,
+        )],
+    );
     check(
         &[T::Timestamp],
         &[
@@ -689,15 +699,11 @@ fn each_refused_form_names_its_rule() {
         (
             "c1 + 1",
             vec![t(T::Bool)],
-            "operator Add is not supported on a BOOLEAN operand",
+            "operator + is not supported on a BOOLEAN operand",
         ),
-        ("c1 = 1", vec![t(T::Bool)], "comparison Eq between BOOLEAN and INT"),
-        (
-            "c1 IN (1, 0)",
-            vec![t(T::Bool)],
-            "comparison Eq between BOOLEAN and INT",
-        ),
-        ("c1 = TRUE", vec![t(T::I64)], "comparison Eq between BIGINT and BOOLEAN"),
+        ("c1 = 1", vec![t(T::Bool)], "comparison = between BOOLEAN and INT"),
+        ("c1 IN (1, 0)", vec![t(T::Bool)], "comparison = between BOOLEAN and INT"),
+        ("c1 = TRUE", vec![t(T::I64)], "comparison = between BIGINT and BOOLEAN"),
         (
             "c1 AND TRUE",
             vec![t(T::I64)],
@@ -711,14 +717,23 @@ fn each_refused_form_names_its_rule() {
         (
             "CASE WHEN c1 THEN 1 ELSE TRUE END",
             vec![t(T::Bool)],
-            "CAST it to use it as BOOLEAN",
+            "cannot mix INT with BOOLEAN",
+        ),
+        ("GREATEST(c1, 1)", vec![t(T::Bool)], "cannot mix BOOLEAN with INT"),
+        ("ABS(c1)", vec![t(T::Bool)], "a numeric function takes a number"),
+        (
+            "ABS(c1)",
+            vec![t(T::Date)],
+            "is DATE; a numeric function takes a number",
         ),
         (
-            "GREATEST(c1, 1)",
-            vec![t(T::Bool)],
-            "is INT; CAST it to use it as BOOLEAN",
+            "-c1",
+            vec![t(T::Timestamp)],
+            "is TIMESTAMP; a numeric function takes a number",
         ),
-        ("ABS(c1)", vec![t(T::Bool)], "a numeric function takes a number"),
+        ("SQRT(c1)", vec![t(T::Date)], "a numeric function takes a number"),
+        ("LEFT('abc', c1)", vec![t(T::Date)], "must be an integer expression"),
+        ("LPAD('a', c1)", vec![t(T::Timestamp)], "must be an integer expression"),
         ("LEFT('abc', c1)", vec![t(T::Bool)], "must be an integer expression"),
         ("c1 || 'x'", vec![t(T::Bool)], "is BOOLEAN; CAST it to use it as TEXT"),
         (
@@ -759,7 +774,7 @@ fn each_refused_form_names_its_rule() {
         ("-c1", vec![t(T::String)], "column \"c1\" is a string"),
         ("ABS(c1)", vec![t(T::String)], "column \"c1\" is a string"),
         ("ROUND(c1, 2)", vec![t(T::String)], "column \"c1\" is a string"),
-        ("GREATEST(c1, 1)", vec![t(T::String)], "expected a string value here"),
+        ("GREATEST(c1, 1)", vec![t(T::String)], "cannot mix TEXT with INT"),
         (
             "SUBSTR(c1, c1)",
             vec![t(T::String)],
@@ -783,7 +798,7 @@ fn each_refused_form_names_its_rule() {
         (
             "CASE WHEN TRUE THEN 'x' ELSE 0 END",
             vec![t(T::I64)],
-            "expected a string value here",
+            "cannot mix TEXT with INT",
         ),
         // A float in an integer position.
         (
@@ -851,6 +866,7 @@ fn each_refused_form_names_its_rule() {
             "integer literal 18446744073709551616 does not fit a 64-bit register",
         ),
         ("c1 % 1.5", vec![t(T::F64)], "float modulo not supported"),
+        ("c1 % c2", vec![t(T::F32), t(T::F32)], "float modulo not supported"),
         // Temporal values: arithmetic outside the allow-list, a blend with another
         // type, and a string that is no literal.
         ("c1 * 2", vec![t(T::Date)], "not supported on a DATE/TIMESTAMP operand"),
@@ -869,8 +885,9 @@ fn each_refused_form_names_its_rule() {
         (
             "c1 + 1.5",
             vec![t(T::Date)],
-            "not supported on a DATE/TIMESTAMP operand",
+            "operator + between DATE and DECIMAL(18, 1)",
         ),
+        ("c1 = 1.5", vec![t(T::Date)], "between DATE and DECIMAL(18, 1)"),
         (
             "CASE WHEN TRUE THEN c1 ELSE 1.5 END",
             vec![t(T::Date)],

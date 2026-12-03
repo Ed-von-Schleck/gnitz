@@ -97,12 +97,7 @@ fn int_bounds(tc: TypeCode) -> Option<(i128, u128)> {
 /// The bounds a type's key image spans: its storage integer's, a UUID's the U128
 /// it is stored as.
 fn key_bounds(tc: TypeCode) -> (i128, u128) {
-    let storage = if tc == TypeCode::UUID {
-        TypeCode::U128
-    } else {
-        tc.storage_type()
-    };
-    int_bounds(storage).expect("an integer key type")
+    int_bounds(tc.storage_type()).expect("an integer key type")
 }
 
 fn contains(outer: (i128, u128), inner: (i128, u128)) -> bool {

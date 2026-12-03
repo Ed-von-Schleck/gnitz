@@ -126,11 +126,12 @@ impl TypeCode {
 
     /// The integer type a value of this type is stored, ordered and computed as:
     /// `I32` for `Date`, `I64` for `Timestamp` and `Decimal`, `U8` for `Bool`,
-    /// and the type itself otherwise.
+    /// `U128` for `UUID`, and the type itself otherwise.
     #[inline(always)]
     const fn storage_type(self) -> TypeCode {
         match self.form() {
             ValueForm::Scalar(ScalarKind::Int(fi)) => fi.type_code(),
+            ValueForm::Wide(WideForm::Int128 { signed: false }) => TypeCode::U128,
             _ => self,
         }
     }
@@ -229,6 +230,22 @@ impl TypeCode {
         }
     }
 
+    /// The narrowest integer every value of integer types `self` and `other` is
+    /// one of; `None` where either is no integer, or for a U128 beside a signed
+    /// one, which none holds.
+    pub const fn int_join(self, other: TypeCode) -> Option<TypeCode> {
+        use TypeCode::*;
+        const LADDER: [TypeCode; 10] = [U8, I8, U16, I16, U32, I32, U64, I64, U128, I128];
+        let mut i = 0;
+        while i < LADDER.len() {
+            if self.int_domain_fits(LADDER[i]) && other.int_domain_fits(LADDER[i]) {
+                return Some(LADDER[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
     /// True iff a column copy may widen `self` into `target`: a fixed-width
     /// integer slot whose domain holds every value of `self`.
     #[inline]
@@ -271,30 +288,10 @@ impl TypeCode {
         if l.is_temporal() && r.is_temporal() {
             return Err(JoinKeyRule::UnitMismatch);
         }
-        // A temporal side keys as its storage integer.
-        if l.is_signed_int() && r.is_signed_int() {
-            let (l, r) = (l.storage_type(), r.storage_type());
-            return Ok(if l.wire_stride() >= r.wire_stride() { l } else { r });
-        }
-        if !l.is_signed_int() && !r.is_signed_int() {
-            let wider = if l.wire_stride() >= r.wire_stride() { l } else { r };
-            return Ok(if wider.wire_stride() == 16 {
-                TypeCode::U128
-            } else {
-                wider
-            });
-        }
-        // Cross-sign: the narrowest signed type strictly wider than the unsigned
-        // side and at least as wide as the signed one.
-        let (s, u) = if l.is_signed_int() { (l, r) } else { (r, l) };
-        let uw = u.wire_stride() * 2;
-        let common_w = if uw > s.wire_stride() { uw } else { s.wire_stride() };
-        match common_w {
-            2 => Ok(TypeCode::I16),
-            4 => Ok(TypeCode::I32),
-            8 => Ok(TypeCode::I64),
-            16 => Ok(TypeCode::I128),
-            _ => Err(JoinKeyRule::NoSigned256),
+        // A calendar or DECIMAL side keys as its storage integer, a UUID as U128.
+        match l.storage_type().int_join(r.storage_type()) {
+            Some(t) => Ok(t),
+            None => Err(JoinKeyRule::NoSigned256),
         }
     }
 }

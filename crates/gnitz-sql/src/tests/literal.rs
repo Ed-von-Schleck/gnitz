@@ -2,9 +2,8 @@ use super::*;
 use crate::bind::bind_constant;
 use crate::test_support::parse_expr_sql;
 use Placed::*;
-use std::convert::Infallible;
 
-fn lit(src: &str) -> BExpr<Infallible> {
+fn lit(src: &str) -> BoundExpr {
     bind_constant(&parse_expr_sql(src)).unwrap_or_else(|e| panic!("{src}: {e}"))
 }
 
@@ -243,11 +242,20 @@ fn a_number_text_is_the_decimal_it_spells() {
             "0.49999999999999999999999999999999999999",
             Some((49999999999999999999999999999999999999, 38)),
         ),
-        ("100000000000000000000000000000000000000", Some((10i128.pow(38), 0))),
+        ("1e38", Some((10i128.pow(38), 0))),
         ("999999999999999999999999999999999999999", None),
         ("1e39", None),
         ("1e-2147483648", None),
     ] {
-        assert_eq!(decimal_of_number_text(text), want, "{text}");
+        assert_eq!(num_of_text(text), want.map(|(v, s)| Num::dec(v, s)), "{text}");
     }
+    // An integer's text is an integer, up to `u128::MAX`.
+    let int = |v: u128| Some(Num::new(v, false, None));
+    assert_eq!(num_of_text("7"), int(7));
+    assert_eq!(num_of_text(&u128::MAX.to_string()), int(u128::MAX));
+    assert_eq!(num_of_text("340282366920938463463374607431768211456"), None);
+    assert_eq!(
+        num_of_text("123456789012345678901.5"),
+        Some(Num::dec(1234567890123456789015, 1))
+    );
 }

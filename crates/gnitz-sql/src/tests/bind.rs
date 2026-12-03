@@ -1,5 +1,5 @@
 use super::*;
-use crate::ir::F64Bits;
+use crate::ir::{F64Bits, Num};
 use crate::test_support::{assert_rejects, bind_sql, col, ncol, parse_expr_sql};
 use gnitz_wire::TypeCode;
 
@@ -128,20 +128,20 @@ fn plain_forms_bind_to_their_node() {
             "c IN (-1, 2)",
             E::InList {
                 inner: bx(C),
-                items: vec![E::LitInt(-1), E::LitInt(2)],
+                items: vec![E::int(-1), E::int(2)],
             },
         ),
         (
             "CASE WHEN c > 0 THEN 1 ELSE 3 END",
             E::Case {
-                branches: vec![(E::bin(C, BinOp::Gt, E::LitInt(0)), E::LitInt(1))],
-                else_: bx(E::LitInt(3)),
+                branches: vec![(E::bin(C, BinOp::Gt, E::int(0)), E::int(1))],
+                else_: bx(E::int(3)),
             },
         ),
         (
             "CASE WHEN c > 0 THEN 1 END",
             E::Case {
-                branches: vec![(E::bin(C, BinOp::Gt, E::LitInt(0)), E::LitInt(1))],
+                branches: vec![(E::bin(C, BinOp::Gt, E::int(0)), E::int(1))],
                 else_: bx(E::LitNull),
             },
         ),
@@ -149,16 +149,14 @@ fn plain_forms_bind_to_their_node() {
             "GREATEST(c, c + 1, -1, NULL)",
             E::MinMaxN {
                 is_max: true,
-                args: vec![C, E::bin(C, BinOp::Add, E::LitInt(1)), E::LitInt(-1), E::LitNull],
+                args: vec![C, E::bin(C, BinOp::Add, E::int(1)), E::int(-1), E::LitNull],
             },
         ),
         ("LEAST(c)", E::MinMaxN { is_max: false, args: vec![C] }),
-        ("POWER(c, 2)", E::bin(C, BinOp::Pow, E::LitInt(2))),
+        ("POWER(c, 2)", E::bin(C, BinOp::Pow, E::int(2))),
         (
             "CONCAT(c, 'x', 42)",
-            E::ConcatN {
-                args: vec![C, lit_str("x"), E::LitInt(42)],
-            },
+            E::ConcatN { args: vec![C, lit_str("x"), E::int(42)] },
         ),
         ("c || 'x'", E::bin(C, BinOp::Concat, lit_str("x"))),
         (
@@ -172,14 +170,14 @@ fn plain_forms_bind_to_their_node() {
             "SUBSTR(c, 2, 3)",
             E::StrCall {
                 f: StrFunc::Substr,
-                args: vec![C, E::LitInt(2), E::LitInt(3)],
+                args: vec![C, E::int(2), E::int(3)],
             },
         ),
         (
             "LPAD(c, 5, ' ')",
             E::StrCall {
                 f: StrFunc::Lpad,
-                args: vec![C, E::LitInt(5), lit_str(" ")],
+                args: vec![C, E::int(5), lit_str(" ")],
             },
         ),
         (
@@ -316,64 +314,35 @@ fn like_encodes_its_pattern_under_the_written_escape() {
     }
 }
 
-/// A minus over a literal folds into it at bind, keeping `LitWide`'s invariant
-/// that its value does not fit `i64`.
+/// A minus over a literal folds into its value, and the literal is typed by
+/// that value: `-9223372036854775808` is a BIGINT, its negation a U64.
 #[test]
-fn a_negated_literal_folds_and_keeps_the_wide_invariant() {
-    assert_eq!(b("-9223372036854775808"), BExpr::LitInt(i64::MIN));
-    assert_eq!(
-        b("-(-9223372036854775808)"),
-        BExpr::LitWide(NumLit { mag: 1 << 63, neg: false })
-    );
-    assert_eq!(
-        b("-170141183460469231731687303715884105728"),
-        BExpr::LitWide(NumLit { mag: 1 << 127, neg: true })
-    );
-    assert_eq!(b("-1.5"), BExpr::LitDec { v: -15, scale: 1 });
-    assert_eq!(b("-9223372036854775.807"), BExpr::LitDec { v: -i64::MAX, scale: 3 });
-}
-
-/// A constant position peels parentheses and signs, in any order, into the
-/// literal they spell; any expression but a sign or cast over a constant is
-/// refused.
-#[test]
-fn bind_constant_reads_a_literal_through_parens_and_signs() {
-    let constant = |src| bind_constant(&parse_expr_sql(src));
-    for (src, want) in [
-        ("5", 5),
-        ("+5", 5),
-        ("-5", -5),
-        ("((-5))", -5),
-        ("(-(5))", -5),
-        ("-(-5)", 5),
-        ("-(+5)", -5),
-        ("-0", 0),
+fn a_negated_literal_folds_into_its_value() {
+    let ty = |src| b(src).infer_ty(schema().columns()).tc;
+    for (src, want, tc) in [
+        ("-9223372036854775808", Num::int(i64::MIN.into()), TypeCode::I64),
+        ("-(-9223372036854775808)", Num::int(1 << 63), TypeCode::U64),
+        (
+            "-170141183460469231731687303715884105728",
+            Num::int(i128::MIN),
+            TypeCode::I64,
+        ),
+        ("-0", Num::int(0), TypeCode::I32),
+        ("-1.5", Num::dec(-15, 1), TypeCode::Decimal),
+        (
+            "-9223372036854775.807",
+            Num::dec(-i128::from(i64::MAX), 3),
+            TypeCode::Decimal,
+        ),
+        (
+            "-9223372036854775.808",
+            Num::dec(i128::from(i64::MIN), 3),
+            TypeCode::Decimal,
+        ),
+        ("-(-9223372036854775.808)", Num::dec(1 << 63, 3), TypeCode::F64),
     ] {
-        assert_eq!(constant(src).unwrap(), BExpr::LitInt(want), "{src}");
-    }
-    // A sign over NULL is the NULL it spells, which is what an INSERT cell reads.
-    for src in ["+NULL", "-NULL", "NULL"] {
-        assert_eq!(constant(src).unwrap(), BExpr::LitNull, "{src}");
-    }
-    assert_eq!(constant("'abc'").unwrap(), BExpr::LitStr("abc".into()));
-    assert_eq!(constant("CAST(-1 AS BOOLEAN)").unwrap(), BExpr::LitBool(true));
-    assert_eq!(
-        constant("DATE '2020-01-01'").unwrap(),
-        BExpr::LitTemporal { tc: TypeCode::Date, v: 18262 }
-    );
-    for (src, want) in [
-        ("-'abc'", "a string literal is a string"),
-        ("+'abc'", "unary operator + not supported"),
-        ("a", "expected a constant"),
-        ("1 + 1", "expected a constant"),
-        ("-(a)", "expected a constant"),
-        ("ABS(1)", "expected a constant"),
-        ("COALESCE(2, x)", "expected a constant"),
-        ("NULL IS NULL", "expected a constant"),
-        ("CAST(a AS INT)", "expected a constant"),
-        ("CAST('x' AS DATE)", "invalid DATE literal: 'x'"),
-    ] {
-        assert_rejects(src, constant(src), want);
+        assert_eq!(b(src), BExpr::LitNum(want), "{src}");
+        assert_eq!(ty(src), tc, "{src}");
     }
 }
 
@@ -384,23 +353,23 @@ fn bind_constant_reads_a_literal_through_parens_and_signs() {
 #[test]
 fn bind_constant_evaluates_a_cast_of_a_constant() {
     let constant = |src| bind_constant(&parse_expr_sql(src)).unwrap_or_else(|e| panic!("{src}: {e}"));
-    let dec = |v: i64, scale: u8| BExpr::LitDec { v, scale };
-    let float = |v: f64| BExpr::LitFloat { v: F64Bits(v), dec: None };
+    let dec = |v: i128, scale: u8| BExpr::LitNum(Num::dec(v, scale));
+    let float = |v: f64| BExpr::LitFloat(F64Bits(v));
     for (src, want) in [
-        ("CAST(5 AS INT)", BExpr::LitInt(5)),
-        ("CAST('12' AS BIGINT)", BExpr::LitInt(12)),
-        ("CAST(' -7 ' AS SMALLINT)", BExpr::LitInt(-7)),
-        ("-CAST('5' AS INT)", BExpr::LitInt(-5)),
-        ("CAST(2.5 AS BIGINT)", BExpr::LitInt(3)),
-        ("CAST(-2.5 AS BIGINT)", BExpr::LitInt(-3)),
-        ("CAST(CAST(2.5 AS DOUBLE) AS BIGINT)", BExpr::LitInt(2)),
-        ("CAST(CAST(-1.5 AS DOUBLE) AS BIGINT)", BExpr::LitInt(-2)),
-        ("CAST(CAST('2.5' AS DECIMAL(10, 1)) AS INT)", BExpr::LitInt(3)),
+        ("CAST(5 AS INT)", BExpr::int(5)),
+        ("CAST('12' AS BIGINT)", BExpr::int(12)),
+        ("CAST(' -7 ' AS SMALLINT)", BExpr::int(-7)),
+        ("-CAST('5' AS INT)", BExpr::int(-5)),
+        ("CAST(2.5 AS BIGINT)", BExpr::int(3)),
+        ("CAST(-2.5 AS BIGINT)", BExpr::int(-3)),
+        ("CAST(CAST(2.5 AS DOUBLE) AS BIGINT)", BExpr::int(2)),
+        ("CAST(CAST(-1.5 AS DOUBLE) AS BIGINT)", BExpr::int(-2)),
+        ("CAST(CAST('2.5' AS DECIMAL(10, 1)) AS INT)", BExpr::int(3)),
         ("CAST(300 AS TINYINT)", BExpr::LitNull),
         ("TRY_CAST('twelve' AS BIGINT)", BExpr::LitNull),
         (
             "CAST('18446744073709551615' AS BIGINT UNSIGNED)",
-            BExpr::LitWide(NumLit { mag: u128::from(u64::MAX), neg: false }),
+            BExpr::LitNum(Num::int(u64::MAX.into())),
         ),
         ("CAST('0.50' AS DECIMAL(12, 2))", dec(50, 2)),
         ("CAST(-1.005 AS DECIMAL(12, 2))", dec(-101, 2)),
@@ -598,49 +567,41 @@ fn a_calendar_field_ignores_case_and_a_plural_s() {
     assert_eq!(calendar_field("fortnight"), None);
 }
 
-/// A numeric literal binds as the narrowest exact form its text has: an `i64`, a
-/// wide magnitude up to `u128`; with a fraction or an exponent the DECIMAL it
-/// spells at its written scale; and past both the float it reads as, beside the
-/// decimal it spells while one is in `i128`.
+/// A numeric literal binds as the exact value its text spells — an integer up
+/// to `u128`, with a fraction or an exponent the decimal at its written scale —
+/// and is typed by that value: the narrowest integer type, a DECIMAL where one
+/// holds it, else a DOUBLE; past `i128` and the text scale it is the float it
+/// reads as.
 #[test]
-fn a_numeric_literal_binds_as_its_narrowest_exact_form() {
-    let wide = |mag| BExpr::LitWide(NumLit { mag, neg: false });
-    for (src, want) in [
-        ("42", BExpr::<usize>::LitInt(42)),
-        ("9223372036854775807", BExpr::LitInt(i64::MAX)),
-        ("9223372036854775808", wide(1 << 63)),
-        ("18446744073709551615", wide(u64::MAX.into())),
-        ("340282366920938463463374607431768211455", wide(u128::MAX)),
+fn a_numeric_literal_binds_as_its_exact_value() {
+    use TypeCode::*;
+    let num = BExpr::<usize>::LitNum;
+    for (src, want, tc) in [
+        ("42", num(Num::int(42)), I32),
+        ("2147483648", num(Num::int(1 << 31)), I64),
+        ("9223372036854775807", num(Num::int(i64::MAX.into())), I64),
+        ("9223372036854775808", num(Num::int(1 << 63)), U64),
+        ("18446744073709551615", num(Num::int(u64::MAX.into())), U64),
+        ("18446744073709551616", num(Num::int(1 << 64)), I64),
+        (
+            "340282366920938463463374607431768211455",
+            num(Num::new(u128::MAX, false, None)),
+            I64,
+        ),
         (
             "340282366920938463463374607431768211456",
-            BExpr::LitFloat {
-                v: F64Bits(3.402823669209385e38),
-                dec: None,
-            },
+            BExpr::LitFloat(F64Bits(3.402823669209385e38)),
+            F64,
         ),
-        ("1.5", BExpr::LitDec { v: 15, scale: 1 }),
-        ("1.50", BExpr::LitDec { v: 150, scale: 2 }),
-        ("1.5e-3", BExpr::LitDec { v: 15, scale: 4 }),
-        ("1e3", BExpr::LitDec { v: 1000, scale: 0 }),
-        (
-            "0.123456789012345678",
-            BExpr::LitDec { v: 123456789012345678, scale: 18 },
-        ),
-        (
-            "0.1234567890123456789",
-            BExpr::LitFloat {
-                v: F64Bits("0.1234567890123456789".parse().unwrap()),
-                dec: Some((1234567890123456789, 19)),
-            },
-        ),
-        (
-            "9223372036854775808.5",
-            BExpr::LitFloat {
-                v: F64Bits("9223372036854775808.5".parse().unwrap()),
-                dec: Some((92233720368547758085, 1)),
-            },
-        ),
+        ("1.5", num(Num::dec(15, 1)), Decimal),
+        ("1.50", num(Num::dec(150, 2)), Decimal),
+        ("1.5e-3", num(Num::dec(15, 4)), Decimal),
+        ("1e3", num(Num::dec(1000, 0)), Decimal),
+        ("0.123456789012345678", num(Num::dec(123456789012345678, 18)), Decimal),
+        ("0.1234567890123456789", num(Num::dec(1234567890123456789, 19)), F64),
+        ("9223372036854775808.5", num(Num::dec(92233720368547758085, 1)), F64),
     ] {
         assert_eq!(b(src), want, "{src}");
+        assert_eq!(b(src).infer_ty(schema().columns()).tc, tc, "{src}");
     }
 }

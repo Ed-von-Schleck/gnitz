@@ -4,7 +4,9 @@
 //! fixed-width integer type's values is here too, and the Python driver's
 //! DECIMAL push reads it.
 
-use crate::ir::BExpr;
+use std::num::IntErrorKind;
+
+use crate::ir::{BExpr, BoundExpr, Num};
 use gnitz_expr::CmpOp;
 use gnitz_wire::{ColType, FixedInt, MAX_DECIMAL_TEXT_SCALE, MICROS_PER_DAY, TypeCode, parse_decimal_text};
 
@@ -139,7 +141,7 @@ pub(crate) fn invalid_literal(ty: ColType, s: &str) -> String {
 /// The value an assignment of `lit` into `ty` stores, as its native image. A
 /// float column takes every numeric spelling as its binary64 value, an F32 one
 /// that value narrowed.
-pub(crate) fn assign<R>(lit: &BExpr<R>, ty: ColType) -> Result<u128, String> {
+pub(crate) fn assign(lit: &BoundExpr, ty: ColType) -> Result<u128, String> {
     let stored = match ty.tc {
         // SQL spells no infinity, so an infinite value is a literal past the float type.
         TypeCode::F64 => lit
@@ -163,7 +165,7 @@ pub(crate) fn assign<R>(lit: &BExpr<R>, ty: ColType) -> Result<u128, String> {
 /// NULL, a string that is not one of the type's spellings, a fraction for a
 /// DATE/TIMESTAMP or a 16-byte type, a number for a BOOLEAN or a BOOLEAN for
 /// anything else, and anything for a type not stored as an integer.
-pub(crate) fn place<R>(lit: &BExpr<R>, ty: ColType) -> Option<Placed> {
+pub(crate) fn place(lit: &BoundExpr, ty: ColType) -> Option<Placed> {
     let tc = ty.tc;
     if !tc.is_pk_eligible() {
         return None;
@@ -183,15 +185,18 @@ pub(crate) fn place<R>(lit: &BExpr<R>, ty: ColType) -> Option<Placed> {
         (BExpr::LitTemporal { tc: TypeCode::Date, v }, TypeCode::Timestamp) => (i128::from(*v) * day, 0),
         // A temporal literal into a numeric column is its storage integer.
         (BExpr::LitTemporal { v, .. }, _) => (i128::from(*v), 0),
-        // Past `i128`, only a U128 or UUID holds a value.
-        (BExpr::LitWide(n), _) if n.to_i128().is_none() => {
-            return Some(match n.is_negative() {
-                true => Placed::Below { nearest: None },
-                false if matches!(tc, TypeCode::U128 | TypeCode::UUID) => Placed::At(n.mag),
-                false => Placed::Above { nearest: None },
-            });
-        }
-        _ => lit.decimal_literal()?,
+        (BExpr::LitNum(n), _) => match n.to_i128() {
+            Some(v) => (v, n.scale.unwrap_or(0)),
+            // Past `i128`, only a U128 or UUID holds a value.
+            None => {
+                return Some(match n.is_negative() {
+                    true => Placed::Below { nearest: None },
+                    false if matches!(tc, TypeCode::U128 | TypeCode::UUID) => Placed::At(n.mag),
+                    false => Placed::Above { nearest: None },
+                });
+            }
+        },
+        _ => return None,
     };
     match FixedInt::from_type_code(tc) {
         Some(_) if s > 0 && tc.is_temporal() => None,
@@ -202,11 +207,22 @@ pub(crate) fn place<R>(lit: &BExpr<R>, ty: ColType) -> Option<Placed> {
     }
 }
 
-/// The decimal a SQL numeric literal spells, exponent included, as
-/// `(unscaled, scale)` at its written scale, the exponent applied — `1.50` is
-/// `(150, 2)`, `1.5e-3` is `(15, 4)`, `1e3` is `(1000, 0)`. `None` past `i128`
-/// or [`MAX_DECIMAL_TEXT_SCALE`] fractional digits.
-pub(crate) fn decimal_of_number_text(s: &str) -> Option<(i128, u8)> {
+/// The exact value a SQL numeric literal spells: an integer up to
+/// `u128::MAX`, else the decimal at its written scale, the exponent applied —
+/// `1.50` is `150·10^-2`, `1.5e-3` is `15·10^-4`, `1e3` is `1000·10^0`. `None`
+/// past `i128` or [`MAX_DECIMAL_TEXT_SCALE`] fractional digits, which only a
+/// DOUBLE holds.
+pub(crate) fn num_of_text(s: &str) -> Option<Num> {
+    // The `u64` parse first: a `u128` one costs a wide multiply per digit. A
+    // parse overflows before it reads a fraction's point.
+    let int = match s.parse::<u64>() {
+        Ok(v) => Some(v.into()),
+        Err(e) if *e.kind() == IntErrorKind::PosOverflow => s.parse().ok(),
+        Err(_) => None,
+    };
+    if let Some(mag) = int {
+        return Some(Num::new(mag, false, None));
+    }
     let (mantissa, exp) = match s.split_once(['e', 'E']) {
         Some((m, e)) => (m, e.parse::<i32>().ok()?),
         None => (s, 0),
@@ -217,7 +233,10 @@ pub(crate) fn decimal_of_number_text(s: &str) -> Option<(i128, u8)> {
         v = v.checked_mul(10i128.checked_pow(scale.unsigned_abs())?)?;
         scale = 0;
     }
-    Some((v, u8::try_from(scale).ok().filter(|s| *s <= MAX_DECIMAL_TEXT_SCALE)?))
+    Some(Num::dec(
+        v,
+        u8::try_from(scale).ok().filter(|s| *s <= MAX_DECIMAL_TEXT_SCALE)?,
+    ))
 }
 
 #[cfg(test)]

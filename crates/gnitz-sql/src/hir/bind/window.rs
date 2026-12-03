@@ -187,7 +187,7 @@ fn desugar<L: ItemLeaf>(
         }
         // A ranking over an order its partition fixes: every row is first.
         if call.order.is_empty() && !matches!(call.func, WinFunc::Agg(_)) {
-            values.insert(call.out, BExpr::LitInt(1));
+            values.insert(call.out, BExpr::int(1));
             continue;
         }
         match specs
@@ -286,18 +286,9 @@ fn desugar<L: ItemLeaf>(
 /// placeholder `rn` keeps of each partition, the literal on either side; `None`
 /// for any other predicate, or a bound keeping no slot.
 fn row_number_bound(conjunct: &HirExpr, rn: ColId) -> Option<WeightSlots> {
-    let BExpr::BinOp(l, op, r) = conjunct else {
-        return None;
-    };
-    let is_rn = |e: &HirExpr| matches!(e, BExpr::ColRef(id) if *id == rn);
-    // Normalize to `rn OP n`; `x OP y` ⟺ `y OP.converse() x`.
-    let (op, n) = match (l.as_ref(), r.as_ref()) {
-        (lhs, BExpr::LitInt(n)) if is_rn(lhs) => (*op, *n),
-        (BExpr::LitInt(n), rhs) if is_rn(rhs) => (op.converse(), *n),
-        _ => return None,
-    };
+    let (_, op, n) = conjunct.oriented(|e| (e.as_col()? == rn).then_some(()))?;
     // The row numbered `n` fills slot `n - 1`.
-    let n = u64::try_from(n).ok().filter(|&n| n >= 1)?;
+    let n = u64::try_from(n.as_int()?).ok().filter(|&n| n >= 1)?;
     match op {
         BinOp::Le => Some(WeightSlots { skip: 0, keep: n }),
         BinOp::Lt => (n > 1).then_some(WeightSlots { skip: 0, keep: n - 1 }),

@@ -21,14 +21,7 @@ use std::ops::RangeInclusive;
 /// literal placed among the column's values. The returned comparison always reads
 /// `col CMP lit`.
 fn bound_col_vs_literal(expr: &BoundExpr, schema: &Schema) -> Option<(usize, Placed, CmpOp)> {
-    let BExpr::BinOp(left, op, right) = expr else {
-        return None;
-    };
-    let (col, lit, op) = match (left.as_ref(), right.as_ref()) {
-        (BExpr::ColRef(idx), lit) => (*idx, lit, *op),
-        (lit, BExpr::ColRef(idx)) => (*idx, lit, op.converse()),
-        _ => return None,
-    };
+    let (col, op, lit) = expr.oriented(BExpr::as_col)?;
     let cmp = op.as_cmp().filter(|c| *c != CmpOp::Ne)?;
     Some((col, place(lit, schema.columns()[col].ty)?, cmp))
 }

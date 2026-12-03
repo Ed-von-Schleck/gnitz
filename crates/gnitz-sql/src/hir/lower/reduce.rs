@@ -116,7 +116,7 @@ fn emit_sets(
             Some(arg) => value_set(cb, input, &union.groups, arg, rows, &rows_frame)?,
         };
         let image = union.image(set, |id| Ok(BExpr::ColRef(from.slot(id)?)))?;
-        let items = std::iter::once((BExpr::LitInt(0), None, key.clone()))
+        let items = std::iter::once((BExpr::int(0), None, key.clone()))
             .chain((image.into_iter().zip(payload.iter().cloned())).map(|(e, (id, def))| (e, id, def)))
             .collect();
         let (map, mapped) = physical::keyed_map(items, &from)?;

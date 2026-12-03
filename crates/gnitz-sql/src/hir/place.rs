@@ -214,7 +214,7 @@ fn rescaled_equality(conj: HirExpr, left: &[HirCol], right: &[HirCol]) -> HirExp
     }
     let cols: Vec<HirCol> = left.iter().chain(right).cloned().collect();
     let (at, bt) = operand_ty_pair(a, b, &cols[..]);
-    let Some(to) = finer_exact_type((at, bt)) else {
+    let Some(to) = finer_exact_type(at, bt) else {
         return conj;
     };
     let finer = |e: &HirExpr, t: ColType| match t == to {

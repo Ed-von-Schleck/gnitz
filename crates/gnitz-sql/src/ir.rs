@@ -2,7 +2,7 @@ use std::convert::Infallible;
 
 use gnitz_expr::CalendarOp;
 use gnitz_wire::{
-    ColType, ColumnDef, FixedInt, FloatText, MAX_DECIMAL_SCALE, TypeCode, VALUE_TEXT_MAX, write_date, write_decimal,
+    ColType, ColumnDef, FixedInt, FloatText, MAX_DECIMAL_SCALE, MICROS_PER_DAY, TypeCode, VALUE_TEXT_MAX, write_date,
     write_timestamp,
 };
 
@@ -41,40 +41,24 @@ impl PartialEq for F64Bits {
 }
 
 /// The bound-expression IR, generic over its leaf reference type `R`, which only
-/// `ColRef` carries. `R` has three instantiations: `usize` (the [`BoundExpr`]
-/// alias), a resolved column index into a batch schema; `ColId`, the view
-/// path's column identity that survives every tree the binder builds; and
-/// `Infallible`, in a written constant, where no column can occur.
+/// `ColRef` carries. `R` has two instantiations: `usize` (the [`BoundExpr`]
+/// alias), a resolved column index into a batch schema, which a written
+/// constant is bound as too; and `ColId`, the view path's column identity that
+/// survives every tree the binder builds.
 /// `PartialEq` is structural equality over the *bound* form — what makes "the same
 /// expression written twice" decidable after names resolve, so `t.a + b` and
 /// `a + b` are one expression.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum BExpr<R> {
     ColRef(R),
-    LitInt(i64),
-    /// A fractional or exponent literal that is a DECIMAL value, typed DECIMAL
-    /// at its written scale as PostgreSQL types it NUMERIC: `v · 10^-scale`,
-    /// `scale <= MAX_DECIMAL_SCALE`. [`BExpr::fraction`] decides which literal
-    /// is one; a DECIMAL constant folds to one too.
-    LitDec {
-        v: i64,
-        scale: u8,
-    },
-    /// A DOUBLE literal: a fractional or exponent literal that is no DECIMAL
-    /// value, or a constant folded to a float. `v` is the float it reads as,
-    /// `dec` the decimal its text spells at its written scale — `None` past
-    /// `i128` or [`gnitz_wire::MAX_DECIMAL_TEXT_SCALE`] fractional digits, and
-    /// for a folded float, which spells no decimal. A DECIMAL consumer reads
-    /// `dec`, never `v`.
-    LitFloat {
-        v: F64Bits,
-        dec: Option<(i128, u8)>,
-    },
+    /// A numeric literal with an exact value, typed by [`Num::ty`]; a DECIMAL
+    /// or integer constant folds to one too.
+    LitNum(Num),
+    /// A DOUBLE with no exact value: a numeric literal past `i128` or
+    /// [`gnitz_wire::MAX_DECIMAL_TEXT_SCALE`] fractional digits, or a constant
+    /// folded to a float.
+    LitFloat(F64Bits),
     LitStr(String),
-    /// An integer literal whose value does not fit `i64` (that is a `LitInt`),
-    /// sign folded in. A register holds one up to `u64::MAX`, as a U64 value;
-    /// past that only a placement against a column's type reads it.
-    LitWide(NumLit),
     /// A `DATE '…'` / `TIMESTAMP '…'` literal: its storage integer, typed as its
     /// temporal type — a difference of two dates is an integer, a date shifted by
     /// one is a date.
@@ -228,7 +212,7 @@ impl StrFunc {
     /// Whether the kernel can make a NULL from non-NULL arguments: the arena
     /// producers' length overflow, SPLIT_PART's zero field, SUBSTRING's negative
     /// length (present only in its three-argument form).
-    pub(crate) fn may_null(self, args: usize) -> bool {
+    fn may_null(self, args: usize) -> bool {
         match self {
             StrFunc::Replace | StrFunc::Lpad | StrFunc::Rpad | StrFunc::SplitPart => true,
             StrFunc::Substr => args == 3,
@@ -328,54 +312,97 @@ impl LeafTyping<usize> for [ColumnDef] {
     }
 }
 
-/// An integer literal as sign and magnitude: a column of any integer type,
-/// U128 included, reads its value from this without a width it may not fit.
+/// A numeric literal's exact value, `±mag · 10^-scale`: an integer where
+/// `scale` is `None`, else a fractional or exponent literal at its written
+/// scale, so `1e3` is not `1000`. A column of any integer type, U128 included,
+/// reads its value from this without a width it may not fit. Zero is never
+/// negative, so equal values compare equal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct NumLit {
+pub(crate) struct Num {
     pub(crate) mag: u128,
-    pub(crate) neg: bool,
+    neg: bool,
+    pub(crate) scale: Option<u8>,
 }
 
-impl NumLit {
+impl Num {
+    pub(crate) fn new(mag: u128, neg: bool, scale: Option<u8>) -> Self {
+        Num { mag, neg: neg && mag != 0, scale }
+    }
+
+    pub(crate) fn int(v: i128) -> Self {
+        Num::new(v.unsigned_abs(), v < 0, None)
+    }
+
+    pub(crate) fn dec(unscaled: i128, scale: u8) -> Self {
+        Num::new(unscaled.unsigned_abs(), unscaled < 0, Some(scale))
+    }
+
     pub(crate) fn is_negative(self) -> bool {
-        self.neg && self.mag != 0
+        self.neg
     }
 
     pub(crate) fn to_u64(self) -> Option<u64> {
-        (!self.is_negative()).then(|| u64::try_from(self.mag).ok()).flatten()
+        (!self.neg).then(|| u64::try_from(self.mag).ok()).flatten()
     }
 
+    /// The unscaled value.
     pub(crate) fn to_i128(self) -> Option<i128> {
         match self.neg {
-            true => (self.mag <= i128::MIN.unsigned_abs()).then(|| (self.mag as i128).wrapping_neg()),
+            true => 0i128.checked_sub_unsigned(self.mag),
             false => i128::try_from(self.mag).ok(),
+        }
+    }
+
+    pub(crate) fn to_i64(self) -> Option<i64> {
+        self.to_i128().and_then(|v| i64::try_from(v).ok())
+    }
+
+    /// The value of an integer literal that fits `i64`.
+    pub(crate) fn as_int(self) -> Option<i64> {
+        self.scale.is_none().then(|| self.to_i64()).flatten()
+    }
+
+    /// The value as a float column holds it, rounded once.
+    pub(crate) fn to_f64(self) -> f64 {
+        let v = match self.scale.unwrap_or(0) {
+            0 => self.mag as f64,
+            // Every operand exact, so the quotient rounds once; past them, parsed
+            // from text, which rounds once where `mag / 10^s` would twice.
+            s if self.mag <= 1 << 53 && s <= 22 => self.mag as f64 / 10f64.powi(s.into()),
+            s => format!("{}e-{s}", self.mag)
+                .parse()
+                .expect("a decimal's text parses as a float"),
+        };
+        if self.neg { -v } else { v }
+    }
+
+    /// An integer is an INT where it fits one, as in PostgreSQL (`int_col + 1`
+    /// is INT arithmetic), else a BIGINT, or a U64 past `i64` up to
+    /// `u64::MAX`; one past that no register holds, so lowering refuses it. A
+    /// fraction is a DECIMAL at its written scale, as PostgreSQL types it
+    /// NUMERIC, where a DECIMAL holds it, else a DOUBLE.
+    pub(crate) fn ty(self) -> ColType {
+        match (self.scale, self.to_i64()) {
+            (None, Some(v)) if i32::try_from(v).is_ok() => ColType::of(TypeCode::I32),
+            (None, None) if self.to_u64().is_some() => ColType::of(TypeCode::U64),
+            (None, _) => ColType::of(TypeCode::I64),
+            (Some(scale), Some(_)) if scale <= MAX_DECIMAL_SCALE => ColType::decimal(scale),
+            (Some(_), _) => ColType::of(TypeCode::F64),
         }
     }
 }
 
-impl std::fmt::Display for NumLit {
+/// Plain decimal text with exactly `scale` fractional digits.
+impl std::fmt::Display for Num {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let sign = if self.is_negative() { "-" } else { "" };
-        write!(f, "{sign}{}", self.mag)
-    }
-}
-
-/// `10^s` for every DECIMAL scale `s`, each exact in f64.
-const POW10_F64: [f64; MAX_DECIMAL_SCALE as usize + 1] = [
-    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18,
-];
-
-/// `unscaled · 10^-scale` as plain decimal text with exactly `scale` fractional
-/// digits. Unlike [`gnitz_wire::write_decimal`], it takes an `i128` and a scale
-/// past [`MAX_DECIMAL_SCALE`], as a literal's decimal may have.
-fn scaled_text(unscaled: i128, scale: u8) -> String {
-    let scale = usize::from(scale);
-    let digits = format!("{:0>width$}", unscaled.unsigned_abs(), width = scale + 1);
-    let (int, frac) = digits.split_at(digits.len() - scale);
-    let sign = if unscaled < 0 { "-" } else { "" };
-    match scale {
-        0 => format!("{sign}{int}"),
-        _ => format!("{sign}{int}.{frac}"),
+        let sign = if self.neg { "-" } else { "" };
+        let scale = usize::from(self.scale.unwrap_or(0));
+        if scale == 0 {
+            return write!(f, "{sign}{}", self.mag);
+        }
+        let digits = format!("{:0>width$}", self.mag, width = scale + 1);
+        let (int, frac) = digits.split_at(digits.len() - scale);
+        write!(f, "{sign}{int}.{frac}")
     }
 }
 
@@ -404,40 +431,31 @@ impl RegClass {
     }
 }
 
-/// Common type for arithmetic and conditional blends: any float operand → F64;
-/// else any DECIMAL operand → the DECIMAL of the wider scale; else, two
-/// integers → the narrowest integer type holding both ([`int_join`]), as
-/// PostgreSQL types `smallint + int` as `int`.
-///
-/// A STRING operand wins outright, because the two are different register
-/// classes rather than two widths of one: a CASE with any string branch is a
-/// string CASE, and lowering rejects the genuinely mixed shapes when it reads
-/// the branches.
-fn unify_blend_type(a: ColType, b: ColType) -> ColType {
-    if let Some(t) = int_join(a.tc, b.tc) {
-        return ColType::of(t);
-    }
-    match (a.tc, b.tc) {
-        (TypeCode::String, _) | (_, TypeCode::String) => STRING,
-        _ if a.tc.is_float() || b.tc.is_float() => ColType::of(TypeCode::F64),
-        (TypeCode::Decimal, TypeCode::Decimal) => ColType::decimal(a.scale.max(b.scale)),
-        (TypeCode::Decimal, _) => a,
-        (_, TypeCode::Decimal) => b,
-        // A U64 beside a signed integer, which no integer type holds both of.
-        (TypeCode::U64, _) | (_, TypeCode::U64) => ColType::of(TypeCode::U64),
-        // A temporal or BOOLEAN type absorbs an integer.
-        (_, y) if is_plain_int(y) => a,
-        (x, _) if is_plain_int(x) => b,
-        (x, y) if x == y => a,
-        // DATE meets TIMESTAMP at the finer unit.
-        (TypeCode::Date, TypeCode::Timestamp) | (TypeCode::Timestamp, TypeCode::Date) => {
-            ColType::of(TypeCode::Timestamp)
-        }
-        // Lowering refuses a BOOLEAN beside another type.
-        (TypeCode::Bool, _) | (_, TypeCode::Bool) => BOOL,
-        // A 128-bit or BLOB operand, which lowering refuses.
-        _ => ColType::of(TypeCode::I64),
-    }
+/// The type two operands are both brought to where one node combines them —
+/// a CASE's results, GREATEST's arguments, a set operation's columns — or
+/// `None` where they are of different families. Two integers meet at the
+/// narrowest integer of at most 8 bytes holding both, as PostgreSQL types
+/// `smallint + int` as `int`; an integer meets a DECIMAL at its scale, and
+/// any exact number a float at F64; a DATE meets a TIMESTAMP at the finer
+/// unit, and either an integer at its own type.
+pub(crate) fn unify_blend_type(a: ColType, b: ColType) -> Option<ColType> {
+    use TypeCode as T;
+    let numeric = |t: ColType| t.tc.is_float() || t.is_decimal() || is_plain_int(t.tc);
+    Some(match (a.tc, b.tc) {
+        _ if numeric(a) && numeric(b) => match () {
+            _ if a.tc.is_float() || b.tc.is_float() => ColType::of(T::F64),
+            _ if a.is_decimal() || b.is_decimal() => ColType::decimal(a.scale.max(b.scale)),
+            // A U64 beside a signed integer, which no integer type holds both
+            // of, is read as a U64.
+            _ => ColType::of(a.tc.int_join(b.tc).filter(|t| t.is_fixed_int()).unwrap_or(T::U64)),
+        },
+        _ if a == b => a,
+        (T::Date, T::Timestamp) | (T::Timestamp, T::Date) => ColType::of(T::Timestamp),
+        // A calendar value absorbs an integer, which is its storage integer.
+        (x, y) if x.is_temporal() && is_plain_int(y) => a,
+        (x, y) if is_plain_int(x) && y.is_temporal() => b,
+        _ => return None,
+    })
 }
 
 /// The integer a value of type `t` is stored as, an `i64` where it is stored
@@ -461,23 +479,12 @@ pub(crate) fn is_plain_int(tc: TypeCode) -> bool {
     FixedInt::exact(tc).is_some()
 }
 
-/// The narrowest integer of at most 8 bytes every value of `a` and of `b` is
-/// one of, as PostgreSQL types `smallint + int` and a UNION of the two. `None`
-/// where either is no such integer, or for a U64 beside a signed one, which
-/// none holds.
-pub(crate) fn int_join(a: TypeCode, b: TypeCode) -> Option<TypeCode> {
-    FixedInt::ALL
-        .into_iter()
-        .map(FixedInt::type_code)
-        .find(|&t| a.int_domain_fits(t) && b.int_domain_fits(t))
-}
-
 pub(crate) const BOOL: ColType = ColType::of(TypeCode::Bool);
 pub(crate) const STRING: ColType = ColType::of(TypeCode::String);
 
 /// Whether a value of type `t` is computed in a register the engine reads as a
 /// `u64`.
-pub(crate) fn reads_unsigned(t: ColType) -> bool {
+fn reads_unsigned(t: ColType) -> bool {
     t.tc == TypeCode::U64
 }
 
@@ -508,6 +515,7 @@ pub(crate) struct BinTypes {
 pub(crate) fn bin_types(op: BinOp, lt: ColType, rt: ColType) -> Result<BinTypes, String> {
     let (int, f64, string) = (ColType::of(TypeCode::I64), ColType::of(TypeCode::F64), STRING);
     let is_cmp = op.as_cmp().is_some();
+    let name = op.sql_name();
     // Both operands at `t`; a comparison is a boolean whatever it compares.
     let both = |t: ColType, arith: ColType| {
         Ok(BinTypes {
@@ -524,32 +532,15 @@ pub(crate) fn bin_types(op: BinOp, lt: ColType, rt: ColType) -> Result<BinTypes,
         return match (is_cmp, lt == rt) {
             (true, true) => both(BOOL, BOOL),
             (true, false) => Err(format!(
-                "comparison {op:?} between {lt} and {rt}; CAST one side to the other's type"
+                "comparison {name} between {lt} and {rt}; CAST one side to the other's type"
             )),
-            (false, _) => Err(format!("operator {op:?} is not supported on a BOOLEAN operand")),
+            (false, _) => Err(format!("operator {name} is not supported on a BOOLEAN operand")),
         };
     }
-    if lt.tc.is_temporal() || rt.tc.is_temporal() {
-        let arith = match is_cmp {
-            true => BOOL,
-            false => temporal_arith_type(op, lt, rt)
-                .ok_or_else(|| format!("operator {op:?} is not supported on a DATE/TIMESTAMP operand"))?,
-        };
-        // Days meet microseconds at TIMESTAMP.
-        if lt.tc.is_temporal() && rt.tc.is_temporal() && lt.tc != rt.tc {
-            return both(ColType::of(TypeCode::Timestamp), arith);
-        }
-        // Temporal arithmetic is signed.
-        if !is_cmp {
-            let signed = |t: ColType| if reads_unsigned(t) { int } else { t };
-            return Ok(BinTypes { l: signed(lt), r: signed(rt), out: arith });
-        }
-    }
-    let blend = unify_blend_type(lt, rt);
-    if blend.tc == TypeCode::String {
+    if lt.tc == TypeCode::String || rt.tc == TypeCode::String {
         if lt.is_decimal() || rt.is_decimal() {
             return Err(format!(
-                "operator {op:?} is not supported between a DECIMAL and a string"
+                "operator {name} is not supported between a DECIMAL and a string"
             ));
         }
         // Only the comparisons are defined on strings, and one carries no
@@ -557,14 +548,31 @@ pub(crate) fn bin_types(op: BinOp, lt: ColType, rt: ColType) -> Result<BinTypes,
         // `strcol + 1` reads as "no such operator on strings" rather than as a
         // demand that its right-hand side become one.
         if !is_cmp {
-            return Err(format!("operator {op:?} is not supported on a string operand"));
+            return Err(format!("operator {name} is not supported on a string operand"));
         }
         if !(lt.tc.is_german_string() && rt.tc.is_german_string()) {
             return Err(format!(
-                "comparison {op:?} against a string needs both operands to be strings"
+                "comparison {name} against a string needs both operands to be strings"
             ));
         }
         return both(string, int);
+    }
+    let blend = unify_blend_type(lt, rt)
+        .ok_or_else(|| format!("operator {name} between {lt} and {rt}; CAST one side to the other's type"))?;
+    if blend.tc.is_temporal() {
+        let out = match is_cmp {
+            true => BOOL,
+            false => temporal_arith_type(op, lt, rt)
+                .ok_or_else(|| format!("operator {name} is not supported on a DATE/TIMESTAMP operand"))?,
+        };
+        // Days meet microseconds at TIMESTAMP. Beside an integer, a calendar
+        // value is its storage integer; temporal arithmetic is signed, and a
+        // comparison reads each side with its own signedness.
+        let signed = |t: ColType| if !is_cmp && reads_unsigned(t) { int } else { t };
+        return Ok(match lt.tc.is_temporal() && rt.tc.is_temporal() {
+            true => BinTypes { l: blend, r: blend, out },
+            false => BinTypes { l: signed(lt), r: signed(rt), out },
+        });
     }
     // POWER has no integer form, and a DECIMAL quotient no scale of its own:
     // truncating it to one would make `1 / 3.0` read `0.3`.
@@ -599,23 +607,15 @@ pub(crate) fn bin_types(op: BinOp, lt: ColType, rt: ColType) -> Result<BinTypes,
     })
 }
 
-/// The DECIMAL scale of an exact number — an integer's is 0 — or `None` for
-/// any other type.
-pub(crate) fn exact_scale(t: ColType) -> Option<u8> {
-    match RegClass::of(t) {
-        RegClass::Dec(s) => Some(s),
-        RegClass::Int if !t.tc.is_temporal() => Some(0),
-        _ => None,
-    }
-}
-
 /// Where `(l, r)` are two exact numbers of different types, one a DECIMAL,
-/// the DECIMAL of the finer one's scale: an equality key or a set operation
-/// brings both to it, and a comparison takes each as it is
+/// the DECIMAL they blend to, at the finer one's scale: an equality key or a
+/// set operation brings both to it, and a comparison takes each as it is
 /// ([`crate::expr_lower`]'s `scaled_cmp`). `None` for any other pair.
-pub(crate) fn finer_exact_type((l, r): (ColType, ColType)) -> Option<ColType> {
-    let (ls, rs) = (exact_scale(l)?, exact_scale(r)?);
-    ((l.is_decimal() || r.is_decimal()) && l != r).then(|| ColType::decimal(ls.max(rs)))
+pub(crate) fn finer_exact_type(l: ColType, r: ColType) -> Option<ColType> {
+    if l == r || !(l.is_decimal() || r.is_decimal()) {
+        return None;
+    }
+    unify_blend_type(l, r).filter(|t| t.is_decimal())
 }
 
 /// The range check that brings an operand of type `from` to `to`, where the
@@ -664,17 +664,23 @@ pub(crate) fn check_decimal_scale(scale: u8) -> Result<(), crate::error::GnitzSq
 
 /// The type a node's operands blend to: [`unify_blend_type`] over every one
 /// but a `LitNull`, which takes any sibling's type, and I64 where all are NULL.
+/// `Err` names the first two operand types of different families.
 pub(crate) fn blended<'e, R: 'e>(
     items: impl Iterator<Item = &'e BExpr<R>>,
     t: &(impl LeafTyping<R> + ?Sized),
-) -> ColType {
+) -> Result<ColType, (ColType, ColType)> {
+    blend(items.map(|e| (e, e.infer_ty(t))))
+}
+
+/// [`blended`] over operands already typed.
+fn blend<'e, R: 'e>(items: impl Iterator<Item = (&'e BExpr<R>, ColType)>) -> Result<ColType, (ColType, ColType)> {
     items
-        .filter(|e| !matches!(e, BExpr::LitNull))
-        .map(|e| e.infer_ty(t))
-        .fold(None, |b: Option<ColType>, ty| {
-            Some(unify_blend_type(b.unwrap_or(ty), ty))
+        .filter(|(e, _)| !matches!(e, BExpr::LitNull))
+        .try_fold(None, |b: Option<ColType>, (_, ty)| {
+            let b = b.unwrap_or(ty);
+            unify_blend_type(b, ty).map(Some).ok_or((b, ty))
         })
-        .unwrap_or(ColType::of(TypeCode::I64))
+        .map(|b| b.unwrap_or(ColType::of(TypeCode::I64)))
 }
 
 /// A CASE's results in order: each branch's, then the ELSE.
@@ -690,27 +696,43 @@ pub(crate) fn case_results<'e, R>(
 /// the integer an offset is, and beside a DECIMAL, whose product would add
 /// its scale twice.
 pub(crate) fn operand_ty_pair<R>(l: &BExpr<R>, r: &BExpr<R>, t: &(impl LeafTyping<R> + ?Sized)) -> (ColType, ColType) {
-    let mut tys = [l.infer_ty(t), r.infer_ty(t)];
-    let adopts = |t: ColType| !t.tc.is_temporal() && !t.is_decimal();
-    match (l, r) {
-        (BExpr::LitNull, _) if adopts(tys[1]) => tys[0] = tys[1],
-        (_, BExpr::LitNull) if adopts(tys[0]) => tys[1] = tys[0],
-        _ => {}
-    }
-    (tys[0], tys[1])
+    adopt_null((l, l.infer_ty(t)), (r, r.infer_ty(t)))
 }
 
-impl<R: Copy> BExpr<R> {
+/// [`operand_ty_pair`] over operands already typed.
+fn adopt_null<R>((l, lt): (&BExpr<R>, ColType), (r, rt): (&BExpr<R>, ColType)) -> (ColType, ColType) {
+    let adopts = |t: ColType| !t.tc.is_temporal() && !t.is_decimal();
+    match (l, r) {
+        (BExpr::LitNull, _) if adopts(rt) => (rt, rt),
+        (_, BExpr::LitNull) if adopts(lt) => (lt, lt),
+        _ => (lt, rt),
+    }
+}
+
+impl<R> BExpr<R> {
     /// The leaf of a bare `ColRef`, else `None` (a literal or a computed expression).
-    pub(crate) fn as_col(&self) -> Option<R> {
+    pub(crate) fn as_col(&self) -> Option<R>
+    where
+        R: Copy,
+    {
         match self {
             BExpr::ColRef(r) => Some(*r),
             _ => None,
         }
     }
-}
 
-impl<R> BExpr<R> {
+    /// A comparison as `x OP other`, `x` what `pick` makes of an operand — the
+    /// left one where it takes it — and the operator its converse where `x` is
+    /// the right one.
+    pub(crate) fn oriented<'a, T>(&'a self, pick: impl Fn(&'a Self) -> Option<T>) -> Option<(T, BinOp, &'a Self)> {
+        let BExpr::BinOp(a, op, b) = self else { return None };
+        op.as_cmp()?;
+        match pick(a) {
+            Some(x) => Some((x, *op, b)),
+            None => Some((pick(b)?, op.converse(), a)),
+        }
+    }
+
     /// `l op r`.
     pub(crate) fn bin(l: BExpr<R>, op: BinOp, r: BExpr<R>) -> Self {
         BExpr::BinOp(Box::new(l), op, Box::new(r))
@@ -749,32 +771,15 @@ impl<R> BExpr<R> {
         }
     }
 
-    /// A fractional or exponent literal reading as the float `v` and spelling
-    /// the decimal `dec`: a [`BExpr::LitDec`] where `dec` is a DECIMAL value — a
-    /// scale a DECIMAL holds and an unscaled value in `i64` — else the DOUBLE
-    /// [`BExpr::LitFloat`].
-    pub(crate) fn fraction(v: f64, dec: Option<(i128, u8)>) -> Self {
-        match dec {
-            Some((u, scale))
-                if scale <= MAX_DECIMAL_SCALE
-                    && let Ok(v) = i64::try_from(u) =>
-            {
-                BExpr::LitDec { v, scale }
-            }
-            _ => BExpr::LitFloat { v: F64Bits(v), dec },
-        }
+    /// The integer literal `v`.
+    pub(crate) fn int(v: i64) -> Self {
+        BExpr::LitNum(Num::int(v.into()))
     }
 
-    /// The decimal a numeric literal spells, as `(unscaled, scale)` — an integer
-    /// at scale 0, a fractional literal at its written scale. The consumer
-    /// re-expresses it at a column's scale, exactly or by rounding as its own
-    /// contract says.
-    pub(crate) fn decimal_literal(&self) -> Option<(i128, u8)> {
+    /// The value of an integer literal that fits `i64`.
+    pub(crate) fn as_int(&self) -> Option<i64> {
         match self {
-            BExpr::LitInt(v) => Some((i128::from(*v), 0)),
-            BExpr::LitWide(n) => n.to_i128().map(|v| (v, 0)),
-            BExpr::LitDec { v, scale } => Some((i128::from(*v), *scale)),
-            BExpr::LitFloat { dec, .. } => *dec,
+            BExpr::LitNum(n) => n.as_int(),
             _ => None,
         }
     }
@@ -783,17 +788,9 @@ impl<R> BExpr<R> {
     /// included, which a DOUBLE holds and no integer parse would.
     pub(crate) fn float_literal(&self) -> Option<f64> {
         match self {
-            BExpr::LitInt(v) | BExpr::LitTemporal { v, .. } => Some(*v as f64),
-            BExpr::LitFloat { v, .. } => Some(v.0),
-            // Both operands exact up to 2^53, so the quotient rounds once; past
-            // that, parsed from its text, which rounds once where `v / 10^scale`
-            // would twice.
-            BExpr::LitDec { v, scale } if v.unsigned_abs() <= 1 << 53 => {
-                Some(*v as f64 / POW10_F64[usize::from(*scale)])
-            }
-            BExpr::LitDec { v, scale } => scaled_text(i128::from(*v), *scale).parse().ok(),
-            BExpr::LitWide(n) if n.is_negative() => Some(-(n.mag as f64)),
-            BExpr::LitWide(n) => Some(n.mag as f64),
+            BExpr::LitTemporal { v, .. } => Some(*v as f64),
+            BExpr::LitFloat(v) => Some(v.0),
+            BExpr::LitNum(n) => Some(n.to_f64()),
             _ => None,
         }
     }
@@ -802,10 +799,8 @@ impl<R> BExpr<R> {
     pub(crate) fn is_literal(&self) -> bool {
         matches!(
             self,
-            BExpr::LitInt(_)
-                | BExpr::LitWide(_)
-                | BExpr::LitDec { .. }
-                | BExpr::LitFloat { .. }
+            BExpr::LitNum(_)
+                | BExpr::LitFloat(_)
                 | BExpr::LitStr(_)
                 | BExpr::LitTemporal { .. }
                 | BExpr::LitBool(_)
@@ -814,16 +809,13 @@ impl<R> BExpr<R> {
     }
 
     /// A literal as SQL spells it, and so as an error message quotes it: a
-    /// fractional one as the exact decimal it spells while it has one, a
+    /// fractional one as the exact decimal it spells, a
     /// DATE/TIMESTAMP as its typed string.
     pub(crate) fn literal_text(&self) -> String {
         let buf = &mut [0; VALUE_TEXT_MAX];
         match self {
-            BExpr::LitInt(v) => v.to_string(),
-            BExpr::LitDec { v, scale } => write_decimal(*v, *scale, buf).to_string(),
-            BExpr::LitFloat { dec: Some((u, scale)), .. } => scaled_text(*u, *scale),
-            BExpr::LitFloat { v, dec: None } => FloatText(v.0).to_string(),
-            BExpr::LitWide(n) => n.to_string(),
+            BExpr::LitNum(n) => n.to_string(),
+            BExpr::LitFloat(v) => FloatText(v.0).to_string(),
             BExpr::LitTemporal { tc: TypeCode::Date, v } => format!("DATE '{}'", write_date(*v, buf)),
             BExpr::LitTemporal { v, .. } => format!("TIMESTAMP '{}'", write_timestamp(*v, buf)),
             BExpr::LitStr(s) => format!("'{}'", s.replace('\'', "''")),
@@ -836,43 +828,30 @@ impl<R> BExpr<R> {
     /// `-self` when `self` is a numeric literal or NULL; `Err(self)` otherwise.
     pub(crate) fn negate_literal(self) -> Result<Self, Self> {
         Ok(match self {
-            BExpr::LitInt(v) => v
-                .checked_neg()
-                .map_or(BExpr::LitWide(NumLit { mag: 1 << 63, neg: false }), BExpr::LitInt),
-            // Typed again once negated: `-922337203685477.5808` is a DECIMAL
-            // value where its magnitude is not.
-            fraction @ (BExpr::LitDec { .. } | BExpr::LitFloat { .. }) => BExpr::fraction(
-                -fraction.float_literal().expect("a fraction reads as a float"),
-                fraction.decimal_literal().map(|(u, s)| (-u, s)),
-            ),
-            // A negated wide literal that fits i64 is the LitInt it is.
-            BExpr::LitWide(n) => {
-                let n = NumLit { mag: n.mag, neg: !n.neg };
-                n.to_i128()
-                    .and_then(|v| i64::try_from(v).ok())
-                    .map_or(BExpr::LitWide(n), BExpr::LitInt)
-            }
+            BExpr::LitNum(n) => BExpr::LitNum(Num::new(n.mag, !n.neg, n.scale)),
+            BExpr::LitFloat(v) => BExpr::LitFloat(F64Bits(-v.0)),
             BExpr::LitNull => BExpr::LitNull,
             other => return Err(other),
         })
     }
 
     /// The type of the value this node computes, a leaf reference typed through
-    /// `t`. A `ColRef` is the referenced column's declared type, a `CAST` its
-    /// target, and integer arithmetic the join of its operands' types, which
-    /// lowering checks the result into.
+    /// `t`: [`Self::facts`]'s, read off the node alone where its operands do not
+    /// decide it.
     pub(crate) fn infer_ty(&self, t: &(impl LeafTyping<R> + ?Sized)) -> ColType {
+        self.own_ty().unwrap_or_else(|| self.facts(t).ty)
+    }
+
+    /// The type of this node where its operands do not decide it: a literal's,
+    /// a test's BOOLEAN, a CAST's target, a string function's result. `None`
+    /// for a node [`Self::facts`] types from its operands.
+    fn own_ty(&self) -> Option<ColType> {
         let int = ColType::of(TypeCode::I64);
-        match self {
-            BExpr::ColRef(r) => t.decl(r).0,
-            BExpr::LitWide(n) if n.to_u64().is_some() => ColType::of(TypeCode::U64),
-            // An integer literal is an INT where it fits one, as in PostgreSQL:
-            // `int_col + 1` is INT arithmetic.
-            BExpr::LitInt(v) if i32::try_from(*v).is_ok() => ColType::of(TypeCode::I32),
-            BExpr::LitInt(_) | BExpr::LitWide(_) | BExpr::LitNull => int,
-            BExpr::LitDec { scale, .. } => ColType::decimal(*scale),
-            BExpr::LitFloat { .. } => ColType::of(TypeCode::F64),
-            BExpr::LitStr(_) => STRING,
+        Some(match self {
+            BExpr::LitNum(n) => n.ty(),
+            BExpr::LitNull => int,
+            BExpr::LitFloat(_) => ColType::of(TypeCode::F64),
+            BExpr::LitStr(_) | BExpr::TrimCall { .. } | BExpr::ConcatN { .. } => STRING,
             BExpr::LitTemporal { tc, .. } => ColType::of(*tc),
             // The literal, the connectives and every test.
             BExpr::LitBool(_)
@@ -882,202 +861,153 @@ impl<R> BExpr<R> {
             | BExpr::Like { .. }
             | BExpr::BinOp(_, BinOp::And | BinOp::Or, _) => BOOL,
             BExpr::BinOp(_, op, _) if op.as_cmp().is_some() => BOOL,
-            // A pair the operator does not take is refused by lowering.
-            BExpr::BinOp(l, op, r) => {
-                let (lt, rt) = operand_ty_pair(l, r, t);
-                bin_types(*op, lt, rt).map_or(int, |t| t.out)
-            }
-            BExpr::Case { branches, else_ } => blended(case_results(branches, else_), t),
-            BExpr::Func { f, arg } => f.result_type(arg.infer_ty(t)),
-            BExpr::Calendar { op, arg } if op.keeps_type() => arg.infer_ty(t),
-            BExpr::Calendar { .. } => int,
-            BExpr::MinMaxN { args, .. } => blended(args.iter(), t),
+            BExpr::Calendar { op, .. } if !op.keeps_type() => int,
             BExpr::Cast { to, .. } if to.tc.is_float() => ColType::of(TypeCode::F64),
             BExpr::Cast { to, .. } => *to,
             BExpr::StrCall { f, .. } => ColType::of(f.result_type()),
-            BExpr::TrimCall { .. } | BExpr::ConcatN { .. } => STRING,
-        }
-    }
-
-    /// How a column holding this value is declared: its [`Self::infer_ty`], and
-    /// nullable unless the value is never NULL.
-    pub(crate) fn declared(&self, t: &(impl LeafTyping<R> + ?Sized)) -> (ColType, bool) {
-        (self.infer_ty(t), !self.never_null(t))
-    }
-
-    /// The interval the integer this value's register holds lies in: the part
-    /// of its [`Self::exact_interval`] its type holds — every kernel checks its
-    /// result into its type — and its type's range where it has none.
-    pub(crate) fn int_range(&self, t: &(impl LeafTyping<R> + ?Sized)) -> (i128, i128) {
-        let (min, max) = type_range(self.infer_ty(t));
-        self.exact_interval(t)
-            .map_or((min, max), |(lo, hi)| (lo.max(min), hi.min(max)))
-    }
-
-    /// The interval this value's register holds brought to `by` more decimal
-    /// places, as lowering scales an operand up to a finer DECIMAL scale.
-    fn scaled_range(&self, by: u8, t: &(impl LeafTyping<R> + ?Sized)) -> (i128, i128) {
-        let (lo, hi) = self.int_range(t);
-        let q = 10i128.pow(u32::from(by));
-        (lo * q, hi * q)
-    }
-
-    /// The exact interval of the integer this node computes, before the check
-    /// into its type: for an integer literal, a point; for an integer cast to
-    /// an integer type, a NEG or ABS of an integer-stored value, and
-    /// arithmetic over integer-stored operands — integers, DECIMALs, a date or
-    /// timestamp shifted — each at the scale lowering brings it to, the
-    /// interval of its kernel's result; for a quotient or remainder, the one
-    /// by a divisor whose interval excludes zero. `None` for any other value.
-    fn exact_interval(&self, t: &(impl LeafTyping<R> + ?Sized)) -> Option<(i128, i128)> {
-        let int = |ty: ColType| matches!(RegClass::of(ty), RegClass::Int | RegClass::Dec(_));
-        match self {
-            BExpr::LitInt(v) | BExpr::LitTemporal { v, .. } => Some((i128::from(*v), i128::from(*v))),
-            // No value at all, so every interval holds it.
-            BExpr::LitNull => Some((0, 0)),
-            BExpr::Cast { expr, to } if is_plain_int(expr.infer_ty(t).tc) && is_plain_int(to.tc) => {
-                Some(expr.int_range(t))
-            }
-            BExpr::Func {
-                f: NumFunc::Unary(op @ (FloatUnaryOp::Neg | FloatUnaryOp::Abs)),
-                arg,
-            } => {
-                let at = arg.infer_ty(t);
-                if !int(at) {
-                    return None;
-                }
-                let (lo, hi) = arg.int_range(t);
-                Some(match op {
-                    FloatUnaryOp::Neg => (-hi, -lo),
-                    // ABS of an unsigned value is the value.
-                    _ if !at.tc.is_signed_int() => (lo, hi),
-                    _ => (lo.max(-hi).max(0), hi.max(-lo)),
-                })
-            }
-            BExpr::BinOp(l, op @ (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod), r) => {
-                let (lt, rt) = operand_ty_pair(l, r, t);
-                let b = bin_types(*op, lt, rt).ok()?;
-                if !(int(b.l) && int(b.r)) {
-                    return None;
-                }
-                let up =
-                    |e: &BExpr<R>, from: ColType, to: ColType| e.scaled_range(to.scale.saturating_sub(from.scale), t);
-                let ((ll, lh), (rl, rh)) = (up(l, lt, b.l), up(r, rt, b.r));
-                let corners = |f: fn(i128, i128) -> i128| {
-                    let p = [f(ll, rl), f(ll, rh), f(lh, rl), f(lh, rh)];
-                    (*p.iter().min().expect("four"), *p.iter().max().expect("four"))
-                };
-                Some(match op {
-                    BinOp::Add => (ll + rl, lh + rh),
-                    BinOp::Sub => (ll - rh, lh - rl),
-                    BinOp::Mul => corners(|x, y| x * y),
-                    _ if rl <= 0 && 0 <= rh => return None,
-                    // Truncating division by a divisor of one sign is monotone
-                    // in each operand.
-                    BinOp::Div => corners(|x, y| x / y),
-                    // A remainder takes the dividend's sign and is smaller than
-                    // the divisor.
-                    _ => {
-                        let m = rl.abs().max(rh.abs()) - 1;
-                        (if ll < 0 { -m } else { 0 }, if lh > 0 { m } else { 0 })
-                    }
-                })
-            }
-            _ => None,
-        }
-    }
-
-    /// Whether this node's [`Self::exact_interval`], where it has one, lies in
-    /// its type, so the kernel's check into the type makes no NULL.
-    fn fits_type(&self, t: &(impl LeafTyping<R> + ?Sized)) -> bool {
-        self.exact_interval(t).is_none_or(|(lo, hi)| {
-            let (min, max) = type_range(self.infer_ty(t));
-            min <= lo && hi <= max
+            BExpr::ColRef(_)
+            | BExpr::BinOp(..)
+            | BExpr::Case { .. }
+            | BExpr::MinMaxN { .. }
+            | BExpr::Func { .. }
+            | BExpr::Calendar { .. } => return None,
         })
     }
 
-    /// Whether the expression can never evaluate to NULL, a leaf reference
-    /// declared through `t`. Each arm mirrors which
-    /// engine kernels make a NULL of their own from non-NULL operands.
-    /// Conservative: `false` is always safe.
-    pub(crate) fn never_null(&self, t: &(impl LeafTyping<R> + ?Sized)) -> bool {
-        let go = |e: &BExpr<R>| e.never_null(t);
-        // An operand of type `from` that lowering brings to `to` unchecked, and
-        // scales up to `to`'s DECIMAL places inside `i64`.
-        let whole = |e: &BExpr<R>, from: ColType, to: ColType| {
-            let scaled_fits = match RegClass::of(to) {
-                RegClass::Dec(s) if s > from.scale => {
-                    let (lo, hi) = e.scaled_range(s - from.scale, t);
-                    let (min, max) = FixedInt::I64.range();
-                    min <= lo && hi <= max
-                }
-                _ => true,
-            };
-            go(e) && scaled_fits && range_step(from, to, || e.int_range(t)) == RangeStep::None
-        };
-        // A kernel's result outside its type is NULL.
-        self.fits_type(t)
-            && match self {
-                BExpr::ColRef(r) => !t.decl(r).1,
-                BExpr::LitInt(_)
-                | BExpr::LitDec { .. }
-                | BExpr::LitFloat { .. }
-                | BExpr::LitStr(_)
-                | BExpr::LitWide(_)
-                | BExpr::LitBool(_)
-                | BExpr::LitTemporal { .. } => true,
-                BExpr::LitNull => false,
-                BExpr::BinOp(l, BinOp::And | BinOp::Or, r) => go(l) && go(r),
-                // A concatenation past `u32::MAX` bytes is NULL.
-                BExpr::BinOp(_, BinOp::Concat, _) => false,
-                // Two exact numbers of different types, one a DECIMAL, compare each
-                // as it is.
-                BExpr::BinOp(l, op, r)
-                    if op.as_cmp().is_some() && finer_exact_type(operand_ty_pair(l, r, t)).is_some() =>
-                {
-                    go(l) && go(r)
-                }
-                BExpr::BinOp(l, op, r) => {
-                    let (lt, rt) = operand_ty_pair(l, r, t);
-                    // A zero divisor is NULL.
-                    let divides = !matches!(op, BinOp::Div | BinOp::Mod) || {
-                        let (rl, rh) = r.int_range(t);
-                        rl > 0 || rh < 0
-                    };
-                    divides && bin_types(*op, lt, rt).is_ok_and(|t| whole(l, lt, t.l) && whole(r, rt, t.r))
-                }
-                BExpr::Not(inner) => go(inner),
-                BExpr::NullTest { .. } => true,
-                BExpr::Case { branches, else_ } => {
-                    let blend = blended(case_results(branches, else_), t);
-                    case_results(branches, else_).all(|e| whole(e, e.infer_ty(t), blend))
-                }
-                // Past a NEG or ABS outside its type, no numeric kernel, LIKE or
-                // TRIM introduces a NULL of its own.
-                BExpr::Func { arg, .. } | BExpr::Like { s: arg, .. } | BExpr::TrimCall { s: arg, .. } => go(arg),
-                BExpr::Calendar { op, arg } => !op.may_null() && go(arg),
-                // Each item is compared with `inner` as `=` compares the pair.
-                BExpr::InList { inner, items } => items.iter().all(|item| {
-                    let (lt, rt) = operand_ty_pair(inner, item, t);
-                    bin_types(BinOp::Eq, lt, rt).is_ok_and(|t| whole(inner, lt, t.l) && whole(item, rt, t.r))
-                }),
-                // GREATEST/LEAST skip a NULL argument, one a range check made included.
-                BExpr::MinMaxN { args, .. } => {
-                    let blend = blended(args.iter(), t);
-                    args.iter().any(|a| whole(a, a.infer_ty(t), blend))
-                }
-                BExpr::StrCall { f, args } => !f.may_null(args.len()) && args.iter().all(go),
-                // Text is a total rendering of any scalar, and an integer cast to an
-                // integer type its range lies in keeps it; every other cast can
-                // refuse a value.
-                BExpr::Cast { expr, to } if to.tc == TypeCode::String => go(expr),
-                BExpr::Cast { expr, to } if is_plain_int(expr.infer_ty(t).tc) && is_plain_int(to.tc) => go(expr),
-                BExpr::Cast { .. } | BExpr::ConcatN { .. } => false,
-            }
+    /// How a column holding this value is declared: its type, and nullable
+    /// unless the value is never NULL.
+    pub(crate) fn declared(&self, t: &(impl LeafTyping<R> + ?Sized)) -> (ColType, bool) {
+        let f = self.facts(t);
+        (f.ty, !f.never_null)
     }
-}
 
-impl<R> BExpr<R> {
+    /// Whether the expression can never evaluate to NULL, a leaf reference
+    /// declared through `t`.
+    pub(crate) fn never_null(&self, t: &(impl LeafTyping<R> + ?Sized)) -> bool {
+        self.facts(t).never_null
+    }
+
+    /// What typing proves of the value this node computes, each leaf reference
+    /// declared through `t`: one pass up the tree, each node's [`Facts`] from
+    /// its operands'. Each arm follows what lowering emits for the node, and
+    /// which engine kernels make a NULL of their own from non-NULL operands.
+    pub(crate) fn facts(&self, t: &(impl LeafTyping<R> + ?Sized)) -> Facts {
+        let go = |e: &BExpr<R>| e.facts(t);
+        let int = |ty: ColType| matches!(RegClass::of(ty), RegClass::Int | RegClass::Dec(_));
+        let refused = (Some(ColType::of(TypeCode::I64)), None, false);
+        // The type where the operands decide it, else [`Self::own_ty`]'s; the
+        // exact interval of the integer the node computes, before the check
+        // into its type, where it has one; and whether neither an operand nor
+        // the node's kernel makes a NULL.
+        let (derived, exact, never_null) = match self {
+            BExpr::ColRef(r) => {
+                let (ty, nullable) = t.decl(r);
+                (Some(ty), None, !nullable)
+            }
+            BExpr::LitTemporal { v, .. } => (None, Some((i128::from(*v), i128::from(*v))), true),
+            BExpr::LitNum(_) => (None, self.as_int().map(|v| (i128::from(v), i128::from(v))), true),
+            // No value at all, so every interval holds it.
+            BExpr::LitNull => (None, Some((0, 0)), false),
+            BExpr::LitFloat(_) | BExpr::LitStr(_) | BExpr::LitBool(_) | BExpr::NullTest { .. } => (None, None, true),
+            // Past a NEG or ABS outside its type, no numeric kernel, LIKE or
+            // TRIM introduces a NULL of its own.
+            BExpr::Not(e) | BExpr::Like { s: e, .. } | BExpr::TrimCall { s: e, .. } => (None, None, go(e).never_null),
+            BExpr::BinOp(l, BinOp::And | BinOp::Or, r) => (None, None, go(l).never_null && go(r).never_null),
+            BExpr::BinOp(l, op, r) => {
+                let (lf, rf) = (go(l), go(r));
+                let (lt, rt) = adopt_null((l, lf.ty), (r, rf.ty));
+                match bin_types(*op, lt, rt) {
+                    // A pair the operator does not take is refused by lowering.
+                    Err(_) => refused,
+                    // A concatenation past `u32::MAX` bytes is NULL.
+                    Ok(b) if *op == BinOp::Concat => (Some(b.out), None, false),
+                    // Two exact numbers of different types, one a DECIMAL,
+                    // compare each as it is.
+                    Ok(b) if op.as_cmp().is_some() && finer_exact_type(lt, rt).is_some() => {
+                        (Some(b.out), None, lf.never_null && rf.never_null)
+                    }
+                    Ok(b) => {
+                        let (lb, rb) = (lf.brought(b.l), rf.brought(b.r));
+                        let exact = (int(b.l) && int(b.r)).then(|| arith(*op, lb.range, rb.range)).flatten();
+                        // A zero divisor is NULL.
+                        let divides = !matches!(op, BinOp::Div | BinOp::Mod) || rf.range.0 > 0 || rf.range.1 < 0;
+                        (Some(b.out), exact, divides && lb.never_null && rb.never_null)
+                    }
+                }
+            }
+            BExpr::Case { branches, else_ } => {
+                let results: Vec<_> = case_results(branches, else_).map(|e| (e, go(e))).collect();
+                match blend(results.iter().map(|(e, f)| (*e, f.ty))) {
+                    Ok(ty) => (Some(ty), None, results.iter().all(|(_, f)| f.brought(ty).never_null)),
+                    Err(_) => refused,
+                }
+            }
+            // GREATEST/LEAST skip a NULL argument, one a range check made included.
+            BExpr::MinMaxN { args, .. } => {
+                let args: Vec<_> = args.iter().map(|e| (e, go(e))).collect();
+                match blend(args.iter().map(|(e, f)| (*e, f.ty))) {
+                    Ok(ty) => (Some(ty), None, args.iter().any(|(_, f)| f.brought(ty).never_null)),
+                    Err(_) => refused,
+                }
+            }
+            BExpr::Func { f, arg } => {
+                let a = go(arg);
+                let (lo, hi) = a.range;
+                let exact = match f {
+                    NumFunc::Unary(FloatUnaryOp::Neg) if int(a.ty) => Some((-hi, -lo)),
+                    // ABS of an unsigned value is the value.
+                    NumFunc::Unary(FloatUnaryOp::Abs) if int(a.ty) && !a.ty.tc.is_signed_int() => Some((lo, hi)),
+                    NumFunc::Unary(FloatUnaryOp::Abs) if int(a.ty) => Some((lo.max(-hi).max(0), hi.max(-lo))),
+                    _ => None,
+                };
+                (Some(f.result_type(a.ty)), exact, a.never_null)
+            }
+            BExpr::Calendar { op, arg } => {
+                let a = go(arg);
+                (op.keeps_type().then_some(a.ty), None, !op.may_null() && a.never_null)
+            }
+            // Each item is compared with `inner` as `=` compares the pair.
+            BExpr::InList { inner, items } => {
+                let i = go(inner);
+                let never_null = items.iter().all(|item| {
+                    let f = go(item);
+                    let (lt, rt) = adopt_null((inner, i.ty), (item, f.ty));
+                    bin_types(BinOp::Eq, lt, rt).is_ok_and(|b| i.brought(b.l).never_null && f.brought(b.r).never_null)
+                });
+                (None, None, never_null)
+            }
+            BExpr::StrCall { f, args } => (
+                None,
+                None,
+                !f.may_null(args.len()) && args.iter().all(|a| go(a).never_null),
+            ),
+            // Text is a total rendering of any scalar, and an integer cast to an
+            // integer type its range lies in keeps it; every other cast can
+            // refuse a value.
+            BExpr::Cast { expr, to } => {
+                let e = go(expr);
+                match to.tc {
+                    TypeCode::String => (None, None, e.never_null),
+                    tc if is_plain_int(e.ty.tc) && is_plain_int(tc) => (None, Some(e.range), e.never_null),
+                    _ => (None, None, false),
+                }
+            }
+            BExpr::ConcatN { .. } => (None, None, false),
+        };
+        let ty = self
+            .own_ty()
+            .or(derived)
+            .expect("a node `own_ty` leaves untyped is typed from its operands");
+        // A kernel's result outside its type is NULL.
+        let (min, max) = type_range(ty);
+        let (lo, hi) = exact.unwrap_or((min, max));
+        Facts {
+            ty,
+            range: (lo.max(min), hi.min(max)),
+            never_null: never_null && min <= lo && hi <= max,
+        }
+    }
+
     /// Rebuild the expression structurally, replacing each `ColRef` by whatever
     /// `leaf` returns for it — another leaf, or a whole sub-expression. The one
     /// rebuilding walk (`for_each_ref` reads, `infer_ty` types); the match
@@ -1090,11 +1020,9 @@ impl<R> BExpr<R> {
                 inner: Box::new(go(inner)?),
                 want_null: *want_null,
             },
-            BExpr::LitInt(v) => BExpr::LitInt(*v),
-            BExpr::LitDec { v, scale } => BExpr::LitDec { v: *v, scale: *scale },
-            BExpr::LitFloat { v, dec } => BExpr::LitFloat { v: *v, dec: *dec },
+            BExpr::LitNum(n) => BExpr::LitNum(*n),
+            BExpr::LitFloat(v) => BExpr::LitFloat(*v),
             BExpr::LitStr(s) => BExpr::LitStr(s.clone()),
-            BExpr::LitWide(n) => BExpr::LitWide(*n),
             BExpr::LitTemporal { tc, v } => BExpr::LitTemporal { tc: *tc, v: *v },
             BExpr::LitBool(b) => BExpr::LitBool(*b),
             BExpr::LitNull => BExpr::LitNull,
@@ -1147,31 +1075,36 @@ impl<R> BExpr<R> {
     /// Visit every leaf reference (the `ColRef` positions), depth-first. The
     /// one reference-collection walk.
     pub(crate) fn for_each_ref(&self, f: &mut impl FnMut(&R)) {
+        let Ok(()) = self.try_for_each_ref::<Infallible>(&mut |r| {
+            f(r);
+            Ok(())
+        });
+    }
+
+    /// Whether any leaf reference satisfies `p`, stopping at the first that does.
+    pub(crate) fn any_ref(&self, p: impl Fn(&R) -> bool) -> bool {
+        self.try_for_each_ref(&mut |r| if p(r) { Err(()) } else { Ok(()) })
+            .is_err()
+    }
+
+    /// [`Self::for_each_ref`], stopping at the first error.
+    fn try_for_each_ref<E>(&self, f: &mut impl FnMut(&R) -> Result<(), E>) -> Result<(), E> {
         match self {
             BExpr::ColRef(r) => f(r),
-            _ => self.for_each_child(&mut |c| c.for_each_ref(&mut *f)),
+            _ => self.try_for_each_child(&mut |c| c.try_for_each_ref(&mut *f)),
         }
     }
 
-    /// Whether any leaf reference satisfies `p`.
-    pub(crate) fn any_ref(&self, p: impl Fn(&R) -> bool) -> bool {
-        let mut hit = false;
-        self.for_each_ref(&mut |r| hit = hit || p(r));
-        hit
-    }
-
-    /// Visit each direct sub-expression, in order.
-    pub(crate) fn for_each_child(&self, f: &mut impl FnMut(&Self)) {
+    /// Visit each direct sub-expression, in order, stopping at the first error.
+    pub(crate) fn try_for_each_child<E>(&self, f: &mut impl FnMut(&Self) -> Result<(), E>) -> Result<(), E> {
         match self {
             BExpr::ColRef(_)
-            | BExpr::LitInt(_)
-            | BExpr::LitDec { .. }
-            | BExpr::LitFloat { .. }
+            | BExpr::LitNum(_)
+            | BExpr::LitFloat(_)
             | BExpr::LitStr(_)
-            | BExpr::LitWide(_)
             | BExpr::LitTemporal { .. }
             | BExpr::LitBool(_)
-            | BExpr::LitNull => {}
+            | BExpr::LitNull => Ok(()),
             BExpr::NullTest { inner: e, .. }
             | BExpr::Not(e)
             | BExpr::Func { arg: e, .. }
@@ -1180,25 +1113,88 @@ impl<R> BExpr<R> {
             | BExpr::TrimCall { s: e, .. }
             | BExpr::Like { s: e, .. } => f(e),
             BExpr::MinMaxN { args, .. } | BExpr::StrCall { args, .. } | BExpr::ConcatN { args } => {
-                args.iter().for_each(f)
+                args.iter().try_for_each(f)
             }
             BExpr::BinOp(l, _, r) => {
-                f(l);
-                f(r);
+                f(l)?;
+                f(r)
             }
             BExpr::Case { branches, else_ } => {
                 for (c, r) in branches {
-                    f(c);
-                    f(r);
+                    f(c)?;
+                    f(r)?;
                 }
-                f(else_);
+                f(else_)
             }
             BExpr::InList { inner, items } => {
-                f(inner);
-                items.iter().for_each(f);
+                f(inner)?;
+                items.iter().try_for_each(f)
             }
         }
     }
+}
+
+/// What typing proves of the value a node computes ([`BExpr::facts`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Facts {
+    pub(crate) ty: ColType,
+    /// The interval the integer its register holds lies in: the part of the
+    /// exact interval of what it computes its type holds — every kernel checks
+    /// its result into its type — and its type's range where it has none.
+    pub(crate) range: (i128, i128),
+    /// It can never be NULL. Conservative: `false` is always safe.
+    pub(crate) never_null: bool,
+}
+
+impl Facts {
+    /// This value as lowering brings it to type `to` ([`crate::expr_lower`]'s
+    /// `lower_to`): its register's interval then — a day count as
+    /// microseconds, a number at `to`'s finer DECIMAL scale — and never NULL
+    /// only if it was, and neither a range step nor a scale-up past `i64`
+    /// makes one. A NULL literal brought to the type it adopts beside an
+    /// operand ([`operand_ty_pair`]) is NULL either way.
+    fn brought(self, to: ColType) -> Facts {
+        let from = self.ty;
+        let step = range_step(from, to, || self.range);
+        let k = match (step, RegClass::of(to)) {
+            (RangeStep::ToMicros, _) => i128::from(MICROS_PER_DAY),
+            (_, RegClass::Dec(s)) if s > from.scale => 10i128.saturating_pow(u32::from(s - from.scale)),
+            _ => 1,
+        };
+        let (lo, hi) = (self.range.0.saturating_mul(k), self.range.1.saturating_mul(k));
+        let (min, max) = FixedInt::I64.range();
+        Facts {
+            ty: to,
+            range: (lo, hi),
+            never_null: self.never_null && step == RangeStep::None && (k == 1 || (min <= lo && hi <= max)),
+        }
+    }
+}
+
+/// The exact interval of `l op r` over operands in the intervals `l` and `r`,
+/// for an integer arithmetic operator — a quotient or remainder only by a
+/// divisor whose interval excludes zero — saturating at `i128`'s bounds, which
+/// no type holds. `None` for any other.
+fn arith(op: BinOp, (ll, lh): (i128, i128), (rl, rh): (i128, i128)) -> Option<(i128, i128)> {
+    let corners = |f: fn(i128, i128) -> i128| {
+        let p = [f(ll, rl), f(ll, rh), f(lh, rl), f(lh, rh)];
+        (*p.iter().min().expect("four"), *p.iter().max().expect("four"))
+    };
+    Some(match op {
+        BinOp::Add => (ll.saturating_add(rl), lh.saturating_add(rh)),
+        BinOp::Sub => (ll.saturating_sub(rh), lh.saturating_sub(rl)),
+        BinOp::Mul => corners(i128::saturating_mul),
+        BinOp::Div | BinOp::Mod if rl <= 0 && 0 <= rh => return None,
+        // Truncating division by a divisor of one sign is monotone in each
+        // operand.
+        BinOp::Div => corners(i128::saturating_div),
+        // A remainder takes the dividend's sign and is smaller than the divisor.
+        BinOp::Mod => {
+            let m = rl.saturating_abs().max(rh.saturating_abs()) - 1;
+            (if ll < 0 { -m } else { 0 }, if lh > 0 { m } else { 0 })
+        }
+        _ => return None,
+    })
 }
 
 #[derive(Clone, Debug, Copy, PartialEq, Eq)]
@@ -1226,9 +1222,7 @@ pub(crate) enum BinOp {
 impl BinOp {
     /// The six ordering/equality operators — the ones defined on every scalar
     /// domain, and the only ones defined on strings — mapped to the opcode that
-    /// computes them. The single spelling of that set: returning the `CmpOp`
-    /// rather than a `bool` means the lowerer reads the mapping off this one
-    /// match instead of re-enumerating the six with a catch-all arm.
+    /// computes them.
     pub(crate) fn as_cmp(self) -> Option<gnitz_expr::CmpOp> {
         use gnitz_expr::CmpOp;
         match self {
@@ -1243,7 +1237,7 @@ impl BinOp {
     }
 
     /// The four ordering operators, mapped to the relation a range join key
-    /// carries — [`Self::as_cmp`]'s shape and rationale.
+    /// carries.
     pub(crate) fn as_range_rel(self) -> Option<gnitz_wire::RangeRel> {
         use gnitz_wire::RangeRel;
         match self {
@@ -1256,7 +1250,7 @@ impl BinOp {
     }
 
     /// The five integer arithmetic operators, mapped to the opcode operand that
-    /// computes them — [`Self::as_cmp`]'s shape and rationale.
+    /// computes them.
     pub(crate) fn as_int_arith(self) -> Option<gnitz_expr::IntArithOp> {
         use gnitz_expr::IntArithOp;
         match self {
@@ -1283,11 +1277,31 @@ impl BinOp {
         }
     }
 
-    /// The order-reversing converse: `x OP y` ⟺ `y OP.converse() x`. Only the
-    /// four ordering operators flip; `Eq`/`Ne` are symmetric and every other
-    /// operator (where operand order is not a comparison at all) passes through
-    /// unchanged, so callers that transpose a whole expression can apply this
-    /// unconditionally.
+    /// The operator as SQL spells it, which an error names it by.
+    pub(crate) fn sql_name(self) -> &'static str {
+        match self {
+            BinOp::Add => "+",
+            BinOp::Sub => "-",
+            BinOp::Mul => "*",
+            BinOp::Div => "/",
+            BinOp::Mod => "%",
+            BinOp::Eq => "=",
+            BinOp::Ne => "<>",
+            BinOp::Gt => ">",
+            BinOp::Ge => ">=",
+            BinOp::Lt => "<",
+            BinOp::Le => "<=",
+            BinOp::And => "AND",
+            BinOp::Or => "OR",
+            BinOp::Concat => "||",
+            BinOp::Pow => "POWER",
+        }
+    }
+
+    /// The comparison's converse: `x OP y` ⟺ `y OP.converse() x` for the six
+    /// comparisons, the four ordering ones flipped. Any other operator is
+    /// returned as it is, which no transposed operand order makes equal: a
+    /// caller reads the result only as a comparison.
     pub(crate) fn converse(self) -> BinOp {
         match self {
             BinOp::Lt => BinOp::Gt,

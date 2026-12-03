@@ -157,7 +157,7 @@ fn zero_absent_counts(e: HirExpr, counts: &[ColId]) -> HirExpr {
     e.rebuild(&mut |id| {
         let col = BExpr::ColRef(*id);
         match counts.contains(id) {
-            true => BExpr::coalesce(col, BExpr::LitInt(0)),
+            true => BExpr::coalesce(col, BExpr::int(0)),
             false => col,
         }
     })

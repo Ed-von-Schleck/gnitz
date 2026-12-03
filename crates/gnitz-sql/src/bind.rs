@@ -3,8 +3,6 @@
 //! decoder ([`bind_constant`]), and the leaf over one relation's columns
 //! ([`bind_single_table`]).
 
-use std::convert::Infallible;
-
 use crate::agg::{AggArg, AggFunc};
 use crate::ast_util::{
     AggCall, CallSurface, PlainCall, classify_agg_call, col_ref_parts, peel_nested, single_part_ident,
@@ -12,9 +10,10 @@ use crate::ast_util::{
 use crate::error::{GnitzSqlError, reject_if, unsupported_clause};
 use crate::expr_lower::fold_constant;
 use crate::ir::{
-    BExpr, BOOL, BinOp, BoundExpr, FloatUnaryOp, LeafTyping, NumFunc, NumLit, STR_FUNC_NAMES, StrArg, StrFunc, TrimMode,
+    BExpr, BOOL, BinOp, BoundExpr, F64Bits, FloatUnaryOp, LeafTyping, NumFunc, STR_FUNC_NAMES, StrArg, StrFunc,
+    TrimMode,
 };
-use crate::literal::{decimal_of_number_text, invalid_literal, parse_bool, parse_temporal};
+use crate::literal::{invalid_literal, num_of_text, parse_bool, parse_temporal};
 use crate::rules::single_relation_col_idx;
 use crate::types::sql_col_type;
 use gnitz_core::Schema;
@@ -123,25 +122,19 @@ pub(crate) fn unsupported_subquery(e: &Expr) -> GnitzSqlError {
 }
 
 /// SQL literal → `BExpr`. Leaf-free (no `ColRef` produced), so it is generic
-/// over `R` without a `Clone` bound. An integer past `i64` binds to `LitWide`
-/// up to `u128::MAX`; a fraction, an exponent or a longer integer to
-/// [`BExpr::fraction`]'s DECIMAL or DOUBLE literal.
+/// over `R` without a `Clone` bound. A number binds to its exact value up to
+/// `u128::MAX` and [`gnitz_wire::MAX_DECIMAL_TEXT_SCALE`] fractional digits,
+/// and to a DOUBLE past that.
 fn bind_literal<R>(v: &Value) -> Result<BExpr<R>, GnitzSqlError> {
     match v {
         Value::Null => Ok(BExpr::LitNull),
-        Value::Number(n, _) => {
-            if let Ok(i) = n.parse::<i64>() {
-                return Ok(BExpr::LitInt(i));
-            }
-            if n.bytes().all(|b| b.is_ascii_digit())
-                && let Ok(mag) = n.parse::<u128>()
-            {
-                return Ok(BExpr::LitWide(NumLit { mag, neg: false }));
-            }
-            n.parse::<f64>()
-                .map(|v| BExpr::fraction(v, decimal_of_number_text(n)))
-                .map_err(|_| GnitzSqlError::rejected(format!("invalid number literal: {n}")))
-        }
+        Value::Number(n, _) => match num_of_text(n) {
+            Some(v) => Ok(BExpr::LitNum(v)),
+            None => n
+                .parse()
+                .map(|v| BExpr::LitFloat(F64Bits(v)))
+                .map_err(|_| GnitzSqlError::rejected(format!("invalid number literal: {n}"))),
+        },
         Value::SingleQuotedString(s) => Ok(BExpr::LitStr(s.clone())),
         Value::Boolean(b) => Ok(BExpr::LitBool(*b)),
         _ => Err(GnitzSqlError::rejected(format!(
@@ -187,7 +180,7 @@ fn bind_cast<R>(e: BExpr<R>, dt: &DataType) -> Result<BExpr<R>, GnitzSqlError> {
         BExpr::LitStr(s) if to == BOOL => {
             BExpr::LitBool(parse_bool(&s).ok_or_else(|| GnitzSqlError::rejected(invalid_literal(to, &s)))?)
         }
-        BExpr::LitInt(v) if to == BOOL => BExpr::LitBool(v != 0),
+        BExpr::LitNum(n) if to == BOOL && n.as_int().is_some() => BExpr::LitBool(n.mag != 0),
         BExpr::LitStr(s) if to.tc.is_temporal() => BExpr::LitTemporal {
             tc: to.tc,
             v: parse_temporal(to.tc, &s).ok_or_else(|| GnitzSqlError::rejected(invalid_literal(to, &s)))?,
@@ -217,14 +210,7 @@ fn bind_unary<R>(op: &UnaryOperator, inner: BExpr<R>) -> Result<BExpr<R>, GnitzS
             arg: Box::new(inner),
         })),
         (UnaryOperator::Not, inner) => Ok(BExpr::Not(Box::new(inner))),
-        (
-            UnaryOperator::Plus,
-            inner @ (BExpr::LitInt(_)
-            | BExpr::LitDec { .. }
-            | BExpr::LitFloat { .. }
-            | BExpr::LitWide(_)
-            | BExpr::LitNull),
-        ) => Ok(inner),
+        (UnaryOperator::Plus, inner @ (BExpr::LitNum(_) | BExpr::LitFloat(_) | BExpr::LitNull)) => Ok(inner),
         (o, _) => Err(GnitzSqlError::rejected(format!("unary operator {o} not supported"))),
     }
 }
@@ -290,7 +276,7 @@ pub(crate) fn bind_structural<R: Clone>(expr: &Expr, leaf: &dyn LeafBinder<R>) -
                 bind_structural(e, leaf)?,
                 match substring_from {
                     Some(f) => bind_structural(f, leaf)?,
-                    None => BExpr::LitInt(1),
+                    None => BExpr::int(1),
                 },
             ];
             if let Some(l) = substring_for {
@@ -513,14 +499,14 @@ fn literal_expr_string(e: &Expr) -> Option<String> {
 /// a WHERE operand cannot disagree on one. A cast or sign the binder does not
 /// fold to a literal is evaluated by [`fold_constant`], as the same expression
 /// over a column would be.
-pub(crate) fn bind_constant(e: &Expr) -> Result<BExpr<Infallible>, GnitzSqlError> {
+pub(crate) fn bind_constant(e: &Expr) -> Result<BoundExpr, GnitzSqlError> {
     bind_constant_into(e, None)
 }
 
 /// [`bind_constant`] of a value assigned into column `into` (a VALUES cell): a
 /// cast or sign over a literal folds to the column's value, assigned as a
 /// computed value is.
-pub(crate) fn bind_constant_into(e: &Expr, into: Option<&ColumnDef>) -> Result<BExpr<Infallible>, GnitzSqlError> {
+pub(crate) fn bind_constant_into(e: &Expr, into: Option<&ColumnDef>) -> Result<BoundExpr, GnitzSqlError> {
     let tree = constant_tree(e, e)?;
     if tree.is_literal() {
         Ok(tree)
@@ -531,7 +517,7 @@ pub(crate) fn bind_constant_into(e: &Expr, into: Option<&ColumnDef>) -> Result<B
 
 /// The bound form of `e`, a constant expression inside `whole`: literals under
 /// signs and casts.
-fn constant_tree(e: &Expr, whole: &Expr) -> Result<BExpr<Infallible>, GnitzSqlError> {
+fn constant_tree(e: &Expr, whole: &Expr) -> Result<BoundExpr, GnitzSqlError> {
     match peel_nested(e) {
         Expr::Value(v) => bind_literal(&v.value),
         Expr::TypedString(ts) => bind_typed_string(ts),
@@ -838,7 +824,7 @@ fn bind_all<R: Clone>(args: &[&Expr], leaf: &dyn LeafBinder<R>) -> Result<Vec<BE
 /// has no digits left to round at.
 fn round_scale(e: &Expr) -> Result<i8, GnitzSqlError> {
     let bad = || GnitzSqlError::rejected("ROUND: scale must be an integer literal in -15..=15");
-    let BExpr::LitInt(n) = bind_constant(e).map_err(|_| bad())? else {
+    let Some(n) = bind_constant(e).ok().and_then(|c| c.as_int()) else {
         return Err(bad());
     };
     i8::try_from(n).ok().filter(|n| (-15..=15).contains(n)).ok_or_else(bad)

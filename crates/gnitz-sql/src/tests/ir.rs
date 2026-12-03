@@ -161,34 +161,41 @@ fn each_node_types_as_the_value_it_computes() {
     }
 }
 
-/// The blend of two types, in either order: String > F64 > DECIMAL > the
-/// integers, which meet at the narrowest integer holding both, a temporal type
-/// absorbing an integer and DATE meeting TIMESTAMP at TIMESTAMP.
+/// The blend of two types, in either order: F64 > DECIMAL > the integers,
+/// which meet at the narrowest integer holding both, DATE meeting TIMESTAMP
+/// at TIMESTAMP, a temporal type absorbing an integer, and no blend across
+/// families.
 #[test]
 fn unify_blend_type_rule() {
     use TypeCode::*;
     let (t, dec) = (ColType::of, ColType::decimal);
     for (a, b, want) in [
-        (t(String), t(F64), t(String)),
-        (t(U64), t(F64), t(F64)),
-        (t(F32), t(I64), t(F64)),
-        (dec(2), dec(3), dec(3)),
-        (dec(2), t(U64), dec(2)),
-        (t(U64), t(I64), t(U64)),
-        (t(I64), t(I64), t(I64)),
-        (t(U32), t(U16), t(U32)),
-        (t(I8), t(U8), t(I16)),
-        (t(I32), t(U32), t(I64)),
-        (t(I16), t(I64), t(I64)),
-        (t(U8), t(U64), t(U64)),
-        (t(I8), t(U64), t(U64)),
-        (t(Date), t(I64), t(Date)),
-        (t(Bool), t(I64), t(Bool)),
-        (t(Bool), t(Bool), t(Bool)),
-        (t(Date), t(Date), t(Date)),
-        (t(Date), t(Timestamp), t(Timestamp)),
-        (t(Bool), t(Date), t(Bool)),
-        (t(Bool), t(Timestamp), t(Bool)),
+        (t(U64), t(F64), Some(t(F64))),
+        (t(F32), t(I64), Some(t(F64))),
+        (t(F32), t(F32), Some(t(F64))),
+        (dec(2), dec(3), Some(dec(3))),
+        (dec(2), t(U64), Some(dec(2))),
+        (t(U64), t(I64), Some(t(U64))),
+        (t(I64), t(I64), Some(t(I64))),
+        (t(U32), t(U16), Some(t(U32))),
+        (t(I8), t(U8), Some(t(I16))),
+        (t(I32), t(U32), Some(t(I64))),
+        (t(I16), t(I64), Some(t(I64))),
+        (t(U8), t(U64), Some(t(U64))),
+        (t(I8), t(U64), Some(t(U64))),
+        (t(Bool), t(Bool), Some(t(Bool))),
+        (t(Date), t(Date), Some(t(Date))),
+        (t(Date), t(Timestamp), Some(t(Timestamp))),
+        (t(Date), t(I64), Some(t(Date))),
+        (t(Date), t(U64), Some(t(Date))),
+        (t(I8), t(Timestamp), Some(t(Timestamp))),
+        (t(String), t(F64), None),
+        (t(Date), dec(2), None),
+        (t(Date), t(F64), None),
+        (dec(2), t(UUID), None),
+        (t(Blob), t(I64), None),
+        (t(Bool), t(I64), None),
+        (t(Bool), t(Date), None),
     ] {
         assert_eq!(unify_blend_type(a, b), want, "{a} with {b}");
         assert_eq!(unify_blend_type(b, a), want, "{b} with {a}");
@@ -325,6 +332,10 @@ fn never_null_follows_the_kernels_that_make_a_null() {
         ("pk IN (p, p)", false),
         ("CASE WHEN n = 1 THEN p ELSE pk END", false),
         ("GREATEST(p, pk)", true),
+        // A product past `i128` is no interval of a U64, and a DECIMAL scale
+        // past `i128`'s digits none of an `i64`: neither is proven, nor panics.
+        ("pk * pk", false),
+        ("p * p * p * p * p * p * p * p * p * p + n", false),
     ] {
         assert_eq!(never_null(sql), want, "{sql}");
         if want {

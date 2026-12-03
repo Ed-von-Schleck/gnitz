@@ -29,7 +29,6 @@ use crate::error::GnitzSqlError;
 use crate::ir::{BExpr, BinOp};
 use crate::names::column_text;
 use gnitz_core::RelDescriptor;
-use gnitz_expr::CmpOp;
 use gnitz_wire::{RelClass, SmallSide};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::rc::Rc;
@@ -106,7 +105,7 @@ fn narrows(p: &HirExpr, name: &impl Fn(ColId) -> Option<String>) -> (Narrows, Op
     let is_const = |e: &HirExpr| !e.any_ref(|_| true);
     // A float beyond the finite ones has no spelling.
     let spelled = |e: &HirExpr| match e {
-        BExpr::LitFloat { v, dec: None } if !v.0.is_finite() => None,
+        BExpr::LitFloat(v) if !v.0.is_finite() => None,
         e => e.is_literal().then(|| e.literal_text()),
     };
     // `c > a` as `a < c`.
@@ -122,14 +121,7 @@ fn narrows(p: &HirExpr, name: &impl Fn(ColId) -> Option<String>) -> (Narrows, Op
         BExpr::BinOp(a, op, b) if is_const(a) => (&**b, op.converse(), &**a),
         _ => return (Narrows::Share(OTHER), None),
     };
-    let symbol = op.as_cmp().map(|c| match c {
-        CmpOp::Eq => "=",
-        CmpOp::Ne => "<>",
-        CmpOp::Lt => "<",
-        CmpOp::Le => "<=",
-        CmpOp::Gt => ">",
-        CmpOp::Ge => ">=",
-    });
+    let symbol = op.as_cmp().map(|_| op.sql_name());
     let condition = match (e.as_col().and_then(name), symbol, spelled(value)) {
         (Some(col), Some(op), Some(value)) => Some(format!("{col} {op} {value}")),
         _ => None,

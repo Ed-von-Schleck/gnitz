@@ -97,7 +97,7 @@ pub(super) fn emit_keyed(cb: &mut Circuit, rel: &Rc<RelExpr>, leaves: &[Leaf]) -
         // reindex packs each column at its own type, and a wider key leaves every
         // key kernel's narrow path.
         None => {
-            let packs = out.iter().all(|c| c.def.ty.tc.packs_at(c.def.ty.tc));
+            let packs = out.iter().all(|c| c.def.ty.tc.is_pk_eligible());
             let natural = Frame::new(out.iter().map(HirCol::slot), out.len()).ok();
             match natural.filter(|f| packs && f.schema.layout().pk_stride() <= NARROW_PK_MAX_BYTES) {
                 Some(frame) => (ElementKey::Natural, frame),

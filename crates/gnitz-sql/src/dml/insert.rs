@@ -3,8 +3,6 @@
 //! rows their keys hold. `DO UPDATE SET` runs the SET list `UPDATE` runs, so it
 //! behaves exactly like an `UPDATE ... SET`.
 
-use std::convert::Infallible;
-
 use super::colwrite::{check_not_null, native_value, write_value_cell};
 use super::set::{SetClause, SetCol, apply_set, bind_set_list};
 use super::write::{Write, WritePlan};
@@ -14,7 +12,7 @@ use crate::catalog::Catalog;
 use crate::error::{GnitzSqlError, reject_if, unsupported_clause};
 use crate::exec::client_map::ClientMap;
 use crate::hir::RowsReply;
-use crate::ir::BExpr;
+use crate::ir::{BExpr, BoundExpr};
 use crate::names::extract_object_name;
 use crate::rules::{ClassWant, column_names, require_class, require_column};
 use crate::validate::{QueryEnvelope, reject_unhonored_query_clauses};
@@ -275,9 +273,9 @@ fn values_batch(
         )));
     }
     // What a column the list left out reads as.
-    let null: BExpr<Infallible> = BExpr::LitNull;
+    let null: BoundExpr = BExpr::LitNull;
     // One bound cell per VALUES slot, reused across rows.
-    let mut cells: Vec<BExpr<Infallible>> = Vec::new();
+    let mut cells: Vec<BoundExpr> = Vec::new();
     let mut rows = ZSetBatch::with_capacity(schema, values.len());
 
     for row in values {

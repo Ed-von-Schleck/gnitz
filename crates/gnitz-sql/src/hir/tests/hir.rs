@@ -10,6 +10,7 @@ fn set_op_common_type_admits_what_a_column_copy_widens() {
     for (l, r, want) in [
         // Identical types are their own common type, even where no join key could be.
         (t(T::F64), t(T::F64), Some(t(T::F64))),
+        (t(T::F32), t(T::F32), Some(t(T::F32))),
         (dec(2), dec(2), Some(dec(2))),
         (t(T::U32), t(T::I32), Some(t(T::I64))),
         (t(T::I32), t(T::I64), Some(t(T::I64))),
@@ -29,6 +30,8 @@ fn set_op_common_type_admits_what_a_column_copy_widens() {
         (dec(2), dec(3), Some(dec(3))),
         (dec(0), t(T::I64), Some(dec(0))),
         (t(T::U64), dec(2), Some(dec(2))),
+        // A UUID is no number.
+        (dec(2), t(T::UUID), None),
     ] {
         assert_eq!(set_op_common_type(l, r), want, "{l} {r}");
     }
