@@ -6,8 +6,9 @@ use std::rc::Rc;
 
 use crate::algebra::{int_cell, zeroed};
 use crate::repr::{Batch, DirectWriter, MemBatch, vec_bytes};
+use crate::schema::SchemaDescriptor;
 use gnitz_expr::ColumnLocator;
-use gnitz_wire::{AggFunc, FixedInt, ScalarKind, ValueForm, WideForm, for_each_fixed_int};
+use gnitz_wire::{AggDescriptor, AggFunc, FixedInt, ScalarKind, ValueForm, WideForm, for_each_fixed_int};
 use gnitz_wire::{RowSource, TypeCode};
 
 use crate::algebra::order_image::{ImageCol, scalar_image, scalar_native_of_image, wide_native, wide_native_of_image};
@@ -28,7 +29,7 @@ pub struct Agg {
 
 /// Check that each narrowed sum in `aggs` follows the wide sum it derives
 /// from (a [`StepKind::Narrow`] reads it by position).
-pub fn check_narrow_sums(aggs: &[Agg]) -> Result<(), String> {
+pub(crate) fn check_narrow_sums(aggs: &[Agg]) -> Result<(), String> {
     for (k, agg) in aggs.iter().enumerate() {
         if matches!(agg.kind, StepKind::Narrow)
             && !matches!(k.checked_sub(1).map(|p| aggs[p].kind), Some(StepKind::WideSum(_)))
@@ -512,11 +513,18 @@ impl Agg {
         }
     }
 
-    /// `op` over rows that are its own partials, each read and written at `out`: one
-    /// group's values from several reduces, merged as a reduce merges its own output.
-    /// A list of them is held to [`check_narrow_sums`].
-    pub fn merging(op: AggFunc, out: ColumnLocator) -> Self {
-        Agg::new(op.merge_op(), out, out)
+    /// The aggregates merging the partials of a reduce over `aggs`, rows in `partials`
+    /// whose aggregate columns trail the payload: each read and written at its own
+    /// column, one group's values from several reduces merged as a reduce merges its
+    /// own output.
+    pub fn merging(aggs: &[AggDescriptor], partials: &SchemaDescriptor) -> Result<Box<[Agg]>, String> {
+        let locs = partials.payload_locators();
+        let first = (locs.len().checked_sub(aggs.len())).ok_or("a partial holds a column per aggregate")?;
+        let merged: Box<[Agg]> = (aggs.iter().zip(&locs[first..]))
+            .map(|(d, &out)| Agg::new(d.agg_op.merge_op(), out, out))
+            .collect();
+        check_narrow_sums(&merged)?;
+        Ok(merged)
     }
 
     #[inline(always)]

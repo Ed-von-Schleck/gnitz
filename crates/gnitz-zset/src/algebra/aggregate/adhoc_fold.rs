@@ -14,13 +14,15 @@
 //! a grouped fold emits one partial per present group, a global fold its one
 //! row even over no input, and neither needs a COUNT(*) emission gate.
 
+use std::rc::Rc;
+
 use gnitz_wire::GroupAggs;
 
-use super::agg::{AggValues, FoldGroups};
+use super::agg::{Agg, AggValues, FoldGroups};
 use super::shape::ReduceShape;
 use crate::algebra::copy::copy_rows_into;
-use crate::algebra::group_key::{GroupNumbers, GroupOutKey, IdentityLoop, ground_pk};
-use crate::repr::{Batch, MemBatch};
+use crate::algebra::group_key::{GroupNumbers, GroupOutKey, IdentityLoop, ground_pk, pk_firsts};
+use crate::repr::{Batch, MemBatch, range_rows};
 use crate::schema::SchemaDescriptor;
 
 /// The request-scoped fold state.
@@ -66,15 +68,14 @@ impl AdhocFold {
 
     /// Fold the surviving `[start, end)` row ranges of one source chunk into the
     /// group state. `Err` past the per-worker group cap.
-    pub(crate) fn fold_ranges(&mut self, chunk: &Batch, ranges: &[(usize, usize)]) -> Result<(), String> {
-        let mb = chunk.as_mem_batch();
+    pub(crate) fn fold_ranges(&mut self, mb: &MemBatch, ranges: &[(usize, usize)]) -> Result<(), String> {
         debug_assert!(
             ranges.iter().flat_map(|&(s, e)| s..e).all(|r| mb.get_weight(r) > 0),
             "adhoc fold: scan cursor must deliver positive weights"
         );
         if self.shape.key.is_global() {
             for k in 0..self.shape.aggs.len() {
-                self.vals.fold(k, &mb, ranges, FoldGroups::One(0));
+                self.vals.fold(k, mb, ranges, FoldGroups::One(0));
             }
             return Ok(());
         }
@@ -86,13 +87,13 @@ impl AdhocFold {
             numbers: &mut self.numbers,
             ord: &mut self.ord,
             group_cap: self.group_cap,
-            mb: &mb,
+            mb,
             ranges,
         };
-        self.shape.key.key().with_identity(&mb, ranges, assign)?;
+        self.shape.key.key().with_identity(mb, ranges, assign)?;
         self.vals.resize(self.groups.len());
         for k in 0..self.shape.aggs.len() {
-            self.vals.fold(k, &mb, ranges, &self.ord[..]);
+            self.vals.fold(k, mb, ranges, &self.ord[..]);
         }
         Ok(())
     }
@@ -108,11 +109,31 @@ impl AdhocFold {
 }
 
 /// `agg` folded over every row of `rows`, which hold positive weights: one row
-/// per group, sorted by key.
-pub fn fold_all(rows: &Batch, agg: &GroupAggs) -> Result<Batch, String> {
+/// per group, in group-discovery order.
+pub fn fold_all(rows: &MemBatch, agg: &GroupAggs) -> Result<Batch, String> {
     let mut fold = AdhocFold::new(rows.schema(), agg, usize::MAX)?;
     fold.fold_ranges(rows, &[(0, rows.len())])?;
-    Ok(fold.finish().into_consolidated())
+    Ok(fold.finish())
+}
+
+/// `partials`, rows of one reduce at weight 1 from several workers, merged by `aggs`
+/// ([`Agg::merging`]) to one row per group: a group's first row, its values merged with
+/// every later row of the group in row order. An integer wraps mod 2^64 as the reduce's
+/// accumulator does; a float adds in row order. `None` where no group repeats, so
+/// `partials` is that already.
+pub fn merge_partials(partials: &MemBatch, aggs: &[Agg]) -> Option<Batch> {
+    debug_assert!(partials.weights().all(|w| w == 1), "a fold partial is one reduce row");
+    let firsts = pk_firsts(partials);
+    if !firsts.repeats() {
+        return None;
+    }
+    let n = range_rows(&firsts.keep);
+    let mut vals = AggValues::new(&Rc::from(aggs), n);
+    vals.fold_stored_rows(partials, &firsts.groups);
+    let mut out = Batch::with_capacity(partials.schema(), n);
+    out.append_ranges(partials, &firsts.keep);
+    out.rewrite(|w| vals.emit_at(w, (0..n).map(|g| (g, g))));
+    Some(out)
 }
 
 /// One chunk's surviving rows, each assigned its group's ordinal; a group met

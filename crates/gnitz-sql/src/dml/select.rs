@@ -185,7 +185,7 @@ pub(crate) fn plan_read(query: &Query, cat: &dyn Catalog) -> Result<ReadPlan, Gn
             // global ground row. One row sorts to itself, so its order is dropped.
             let mut ground_row = ZSetBatch::with_capacity(&src, 1);
             ground_row.builder().begin_row(gnitz_wire::global_group_key(), 1);
-            let row = ClientMap::new(program, src, Arc::clone(&schema))?.apply(ground_row)?;
+            let row = ClientMap::new(program, &src, Arc::clone(&schema))?.apply(ground_row)?;
             return Ok(ReadPlan {
                 cut: ResultCut::new(&schema, &[], slice)?,
                 schema,
@@ -226,8 +226,7 @@ pub(crate) fn plan_read(query: &Query, cat: &dyn Catalog) -> Result<ReadPlan, Gn
                 finalize: RowsReply { src, schema, program, order, .. },
             } = *pieces;
             // Compiled here rather than at finish, so every rejection is pre-dispatch.
-            let finalize = ClientMap::new(program, src, Arc::clone(&schema))?;
-            let finish = FoldFinish::new(&agg, sets, &having, finalize)?;
+            let finish = FoldFinish::new(&agg, sets, &having, src, program, Arc::clone(&schema))?;
             let mut maps = maps.into_iter();
             let sink = ReadSink {
                 map: maps.next(),

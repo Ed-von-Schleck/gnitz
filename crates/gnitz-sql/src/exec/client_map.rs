@@ -15,7 +15,6 @@ use crate::error::GnitzSqlError;
 /// anywhere.
 #[derive(Clone)]
 pub(crate) struct ClientMap {
-    src: Arc<Schema>,
     out_schema: Arc<Schema>,
     /// `None` when the plan shipped no program: the output is the source's own regions.
     plan: Option<MapPlan>,
@@ -26,7 +25,7 @@ impl ClientMap {
     /// runs it over its source.
     pub(crate) fn new(
         program: Option<LogicalProgram>,
-        src: Arc<Schema>,
+        src: &Schema,
         out_schema: Arc<Schema>,
     ) -> Result<Self, GnitzSqlError> {
         debug_assert!(
@@ -43,12 +42,7 @@ impl ClientMap {
             plan.iter().flat_map(MapPlan::copies).all(|c| c.src.size() == c.width),
             "a client map copies each column at its own width"
         );
-        Ok(ClientMap { src, out_schema, plan })
-    }
-
-    /// The schema of the batches the map reads.
-    pub(crate) fn src(&self) -> &Arc<Schema> {
-        &self.src
+        Ok(ClientMap { out_schema, plan })
     }
 
     /// The map over every row of `src`, each row keeping its PK and weight;

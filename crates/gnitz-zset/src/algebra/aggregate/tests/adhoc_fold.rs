@@ -44,7 +44,7 @@ proptest! {
             let spec = GroupAggs { group_cols: group_cols.to_vec(), aggs: aggs.clone() };
             let mut fold = AdhocFold::new(&schema(), &spec, 1 << 16).unwrap();
             for c in &chunks {
-                fold.fold_ranges(c, &[(0, c.len())]).unwrap();
+                fold.fold_ranges(&c.as_mem_batch(), &[(0, c.len())]).unwrap();
             }
             let want = finish_by_row(&fold);
             let out_schema = fold.shape.output_schema;

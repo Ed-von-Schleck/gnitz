@@ -34,7 +34,7 @@ pub(super) fn map_of(src: &Schema, sql: &[&str]) -> ClientMap {
     let (items, cols): (Vec<_>, Vec<_>) = key.chain(items).unzip();
     let out = Schema::from_parts(cols, gnitz_expr::leading_pk(src.pk_cols().len())).unwrap();
     let program = crate::project::payload_program(&items, &out, src).unwrap();
-    ClientMap::new(Some(program), Arc::new(src.clone()), Arc::new(out)).unwrap()
+    ClientMap::new(Some(program), src, Arc::new(out)).unwrap()
 }
 
 /// Every row keeps its key and weight. A PK copy is the key's native value — the OPK sign

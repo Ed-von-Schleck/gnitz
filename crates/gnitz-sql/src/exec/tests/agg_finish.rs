@@ -52,8 +52,7 @@ pub(super) fn plan(sql: &str, rel: &Arc<RelDescriptor>) -> FoldFinish {
         panic!("{sql}: not a fold");
     };
     let crate::hir::RowsReply { src, schema, program, .. } = pieces.finalize;
-    let finalize = ClientMap::new(program, src, schema).unwrap();
-    FoldFinish::new(&pieces.agg, pieces.sets, &pieces.having, finalize).unwrap()
+    FoldFinish::new(&pieces.agg, pieces.sets, &pieces.having, src, program, schema).unwrap()
 }
 
 type Rows<'a> = &'a [(&'a [u128], &'a [Cell<'a>])];

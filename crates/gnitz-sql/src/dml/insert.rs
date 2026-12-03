@@ -163,7 +163,7 @@ pub(super) fn plan_insert(insert: &Insert, cat: &dyn Catalog, in_txn: bool) -> R
                 .map(|items| {
                     let RowsReply { src, schema, program, .. } =
                         crate::hir::bind_returning(items, &target, table_name.spelled_name())?;
-                    Ok::<_, GnitzSqlError>(Box::new(ClientMap::new(program, src, schema)?))
+                    Ok::<_, GnitzSqlError>(Box::new(ClientMap::new(program, &src, schema)?))
                 })
                 .transpose()?,
             rows,

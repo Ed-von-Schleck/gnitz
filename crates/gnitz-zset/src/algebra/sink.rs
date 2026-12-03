@@ -143,7 +143,8 @@ impl SinkPlan {
     /// fold's group cap.
     pub fn push(&mut self, chunk: Cow<'_, Batch>, filter: &mut RowFilter) -> Result<bool, String> {
         let SinkPlan { maps, kind } = self;
-        let ranges = filter.ranges(&chunk.as_mem_batch());
+        let mb = chunk.as_mem_batch();
+        let ranges = filter.ranges(&mb);
         let map = maps.first_mut();
         match kind {
             Kind::Rows(keeper) => {
@@ -151,7 +152,6 @@ impl SinkPlan {
                 Ok(false)
             }
             Kind::Prefix { keeper, left } => {
-                let mb = chunk.as_mem_batch();
                 // Cut at the row whose weight reaches the window: a range, or a
                 // hydrated group, can run far past it.
                 let mut taken = ranges.len();
@@ -190,14 +190,14 @@ impl SinkPlan {
             }
             Kind::Fold { mapped, fold } => {
                 if maps.is_empty() {
-                    fold.fold_ranges(&chunk, ranges)?;
+                    fold.fold_ranges(&mb, ranges)?;
                 }
                 for plan in maps {
                     mapped.clear();
-                    plan.append_map_ranges(&chunk.as_mem_batch(), mapped, ranges);
+                    plan.append_map_ranges(&mb, mapped, ranges);
                     // The map already dropped the non-survivors, so every row
                     // of `mapped` folds.
-                    fold.fold_ranges(mapped, &[(0, mapped.len())])?;
+                    fold.fold_ranges(&mapped.as_mem_batch(), &[(0, mapped.len())])?;
                 }
                 Ok(false)
             }

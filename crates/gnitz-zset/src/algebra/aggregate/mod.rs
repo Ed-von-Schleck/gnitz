@@ -10,6 +10,6 @@ mod agg;
 mod shape;
 
 pub(crate) use adhoc_fold::AdhocFold;
-pub use adhoc_fold::fold_all;
-pub use agg::{Agg, AggValues, FoldGroups, Groups, check_narrow_sums};
+pub use adhoc_fold::{fold_all, merge_partials};
+pub use agg::{Agg, AggValues, FoldGroups, Groups};
 pub use shape::{ReduceShape, resolve_aggs};

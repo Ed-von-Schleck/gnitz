@@ -24,7 +24,7 @@ fn instructions(
     let fold = || {
         let mut fold = AdhocFold::new(schema, spec, GROUP_CAP).unwrap();
         for c in chunks {
-            fold.fold_ranges(c, ranges).unwrap();
+            fold.fold_ranges(&c.as_mem_batch(), ranges).unwrap();
         }
         fold.finish()
     };
@@ -363,7 +363,7 @@ fn adhoc_fold_finish_bench() {
             let folded = || {
                 let mut fold = AdhocFold::new(&schema, &spec, GROUP_CAP).unwrap();
                 for c in &chunks {
-                    fold.fold_ranges(c, &[(0, CHUNK as usize)]).unwrap();
+                    fold.fold_ranges(&c.as_mem_batch(), &[(0, CHUNK as usize)]).unwrap();
                 }
                 fold
             };
