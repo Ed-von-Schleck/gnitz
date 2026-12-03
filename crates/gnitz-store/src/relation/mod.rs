@@ -9,7 +9,7 @@ use rustc_hash::FxHashMap;
 use gnitz_zset::algebra::{KeySpec, index_entries};
 use gnitz_zset::schema::SchemaDescriptor;
 
-pub use crate::storage::{Cut, StoreSize};
+pub use crate::storage::{Cut, StoreSize, upkeep_ns};
 use crate::storage::{RecoverySource, Table};
 use gnitz_trace::runs::{PkSetGather, ReadCursor, StorageError, StoredRow};
 use gnitz_wire::{PkColList, PkKeys, ViewBudget};

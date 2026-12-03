@@ -723,7 +723,7 @@ once the new one is durable, so a crash at any point leaves one complete set.
 make bench                              # every scenario, 4 workers
 make bench SCENARIO=join,fanout         # knobs: SCENARIO, FAMILY, REGIME, ROWS, WORKERS, LABEL
 make bench-compare A=<dir> B=<dir>      # what moved between two results directories
-make bench-profile SCENARIO=join        # the same scenario, explained: flamegraphs, syscalls, syncs, mallocs
+make bench-profile SCENARIO=join        # the same scenario, explained: flamegraphs, syscalls, syncs, mallocs, tick waits
 ```
 
 `make help` lists the rest. Results land in the gitignored `benchmarks/results/`,

@@ -42,7 +42,7 @@ pub(super) fn worker_over(
         .pop()
         .unwrap();
     let (w2m, budget) = (writers.pop().unwrap(), gnitz_wire::MAX_FRAME_PAYLOAD);
-    let wp = WorkerProcess::new(catalog, sal.reader(0), w2m, budget, mesh, false);
+    let wp = WorkerProcess::new(catalog, sal.reader(0), w2m, budget, mesh, false, false);
     (wp, sal, receiver)
 }
 

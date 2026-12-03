@@ -16,8 +16,8 @@ pub(crate) use manifest::VERSION as MANIFEST_VERSION;
 pub(crate) use manifest::{
     RecoverySource, link_stores, manifest_path, read_at, read_intact, retire_stores, shard_files,
 };
-pub use table::StoreSize;
 pub(crate) use table::{DEFAULT_RAM_TIER_BYTES, Table, flush_barrier};
+pub use table::{StoreSize, upkeep_ns};
 
 /// Which time-prefix of a store's ingests a read sees. A store's runs are its
 /// history in order, so a prefix of them is the Z-set the store held then.

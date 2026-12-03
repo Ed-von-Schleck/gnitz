@@ -7,6 +7,12 @@ record: each layer perturbs what it observes.
     kernel   syscalls, io_uring operations and syncs, by count and by time
     malloc   allocations by count, bytes and call site
     writes   every shard byte each store wrote, and the part a manifest published
+    ticks    where the workers' time went, tick by tick: computing, in
+             exchange waits, outside its own part of a tick, and no tick at all;
+             the least a slower worker accounts for; and store upkeep
+
+`ticks` reads the record each worker logs of every tick under
+`GNITZ_TICK_RECORD`.
 
 `cpu` reads its stacks off frame pointers, so it wants the server and the
 extension built with them (`make bench-profile`). `kernel` and `malloc` run
@@ -33,7 +39,7 @@ import gnitz
 
 from .shards import store_of
 
-LAYERS = ("cpu", "kernel", "malloc", "writes")
+LAYERS = ("cpu", "kernel", "malloc", "writes", "ticks")
 LIBC = "/lib64/libc.so.6"
 TOP = 12
 
@@ -355,11 +361,89 @@ _FRAME = re.compile(r"^\s+([0-9a-f]+)\s+(.+) \(([^()]*)\)$")
 _SWITCH = re.compile(r":(\d+) \[\d+\] (\S+) ==> .*:(\d+) \[\d+\]$")
 
 
+def percentile(ordered, q):
+    return ordered[min(int(len(ordered) * q), len(ordered) - 1)]
+
+
+def phase_finder(phases):
+    """The name of the phase of `phases` a CLOCK_MONOTONIC time in seconds
+    falls in, or None between phases."""
+    starts = [p["t0"] for p in phases]
+
+    def phase_at(t):
+        i = bisect.bisect_right(starts, t) - 1
+        return phases[i]["name"] if i >= 0 and t <= phases[i]["t1"] else None
+    return phase_at
+
+
+_TICK = re.compile(r"tick (\d+) began (\d+) ended (\d+) waited (\d+) upkeep (\d+)$")
+
+
+def tick_records(worker_logs):
+    """Every tick one boot's `worker_logs` record, as each worker's
+    `[began, ended, waited, upkeep]` of it."""
+    by_round = defaultdict(list)
+    for text in worker_logs:
+        for line in text.splitlines():
+            if m := _TICK.search(line):
+                rnd, *ns = map(int, m.groups())
+                by_round[rnd].append(ns)
+    return list(by_round.values())
+
+
+def tick_report(ticks, phases):
+    """Per phase, where the workers' time went. A tick spans its first
+    worker's start to its last worker's end. Within it a worker computes for
+    its own part less its time in exchange waits, and is outside its part
+    before that part starts and after it ends. Of the time not computed, at
+    least the difference to the slowest worker's compute is spent on a slower
+    worker: the tick's whole compute, not each exchange's, so a different
+    worker slowest at each exchange hides some."""
+    phase_at, by_name = phase_finder(phases), defaultdict(list)
+    for t in ticks:
+        by_name[phase_at(min(r[0] for r in t) / 1e9)].append(t)
+    by_phase, data = {}, {}
+    for p in phases:
+        if not (ticks := by_name[p["name"]]):
+            continue
+        workers = max(len(t) for t in ticks)
+        whole = workers * p["wall_s"] * 1e9
+        computing = waited = outside = slower = slower_bare = upkeep = 0
+        spans = []
+        for t in ticks:
+            span = max(r[1] for r in t) - min(r[0] for r in t)
+            c = [ended - began - w for began, ended, w, _ in t]
+            bare = [ci - r[3] for ci, r in zip(c, t)]
+            spans.append(span)
+            computing += sum(c)
+            waited += sum(r[2] for r in t)
+            outside += sum(span - (r[1] - r[0]) for r in t)
+            slower += len(t) * max(c) - sum(c)
+            slower_bare += len(t) * max(bare) - sum(bare)
+            upkeep += sum(r[3] for r in t)
+        spans.sort()
+        share = {"computing": computing / whole, "in exchange waits": waited / whole,
+                 "outside its part": outside / whole,
+                 "no tick": workers * (p["wall_s"] * 1e9 - sum(spans)) / whole}
+        by_phase[p["name"]] = [
+            f"ticks: {len(ticks):,}, {p['rows'] / len(ticks):,.0f} rows each; span p50 {percentile(spans, 0.5) / 1e6:.2f} ms, "
+            f"p99 {percentile(spans, 0.99) / 1e6:.2f} ms, max {spans[-1] / 1e6:.2f} ms",
+            "worker time: " + ", ".join(f"{k} {v:.0%}" for k, v in share.items())
+            + f"; on a slower worker at least {slower / whole:.0%}",
+            f"store upkeep: {upkeep / whole:.0%} of worker time; without it, a slower worker would account "
+            f"for at least {slower_bare / whole:.0%}",
+        ]
+        data[p["name"]] = {"ticks": len(ticks), **share, "slower worker": slower / whole,
+                           "upkeep": upkeep / whole, "slower worker without upkeep": slower_bare / whole}
+    return {"by_phase": by_phase, "data": data, "files": []}
+
+
 class Layers:
     """The layers `names` over one run; with no name, every method does nothing."""
 
-    def __init__(self, names, out_dir: Path):
-        self.names, self.out = names, out_dir
+    def __init__(self, names, out_dir: Path, server):
+        self.names, self.out, self.server = names, out_dir, server
+        self._ticks = []
         self.groups = {os.getpid(): "client"}       # pid -> group, over every boot
         self.workers = {}                           # a worker's pid -> its own name, over every boot
         self.maps = {}
@@ -368,6 +452,10 @@ class Layers:
         self._trace = None
         self._perf = None
         self._bpf = {}
+
+    def server_env(self):
+        """What the server's environment needs for these layers."""
+        return {"GNITZ_TICK_RECORD": "1"} if "ticks" in self.names else {}
 
     def start(self):
         names, out_dir = self.names, self.out
@@ -413,6 +501,9 @@ class Layers:
     def server_stopped(self, reading=None):
         """Every server process has exited; `reading` names the disk reading
         taken of what they left."""
+        if "ticks" in self.names:
+            # Read now: a boot starts its workers' logs afresh.
+            self._ticks += tick_records(self.server.worker_log_texts())
         if self._trace:
             written, published = self._trace.by_store()
             for k, v in written.items():
@@ -442,6 +533,9 @@ class Layers:
             out["kernel"] = self._kernel(self._bpf["kernel"].maps(), names)
         if "malloc" in self._bpf:
             out["malloc"] = self._malloc(self._bpf["malloc"].maps(), names, phases)
+        if "ticks" in self.names:
+            out["ticks"] = (tick_report(self._ticks, phases) if self._ticks else
+                            {"by_phase": {p["name"]: ["ticks: no tick record was read"] for p in phases}})
         if "writes" in self.names:
             # `{reading: {"<relation> <store>": [written, published]}}`, each up to its reading.
             out["writes"] = {"readings": self._readings}
@@ -519,11 +613,7 @@ class Layers:
         """One pass over `perf script`: every sample goes to the phase its time
         falls in and the group its pid belongs to."""
         spans = [(p["t0"], p["t1"], p["name"]) for p in phases]
-        starts = [s[0] for s in spans]
-
-        def phase_at(t):
-            i = bisect.bisect_right(starts, t) - 1
-            return spans[i][2] if i >= 0 and t <= spans[i][1] else None
+        phase_at = phase_finder(phases)
 
         on = defaultdict(lambda: defaultdict(int))          # (phase, group) -> folded stack -> cycles
         on_worker = defaultdict(lambda: defaultdict(int))   # (phase, worker) -> folded stack -> cycles

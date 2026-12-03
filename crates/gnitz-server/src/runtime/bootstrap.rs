@@ -197,7 +197,7 @@ fn run_worker_child(
     master_pid: i32,
     catalog: &mut CatalogEngine,
     tail: &CommittedTail,
-    (mut w2m_writer, frame_budget, mesh): (W2mWriter, usize, Mesh),
+    (mut w2m_writer, frame_budget, mesh, records_ticks): (W2mWriter, usize, Mesh, bool),
     pinning: Option<&affinity::Pinning>,
 ) -> ! {
     let w = slot.rank as usize;
@@ -230,7 +230,16 @@ fn run_worker_child(
     let sal_reader = tail.reader(slot.rank);
     // The boot ACK: the recovery above has flushed what it replayed.
     w2m_writer.applied(sal_reader.position());
-    WorkerProcess::new(catalog, sal_reader, w2m_writer, frame_budget, mesh, pinning.is_some()).run()
+    WorkerProcess::new(
+        catalog,
+        sal_reader,
+        w2m_writer,
+        frame_budget,
+        mesh,
+        pinning.is_some(),
+        records_ticks,
+    )
+    .run()
 }
 
 /// Raise the `RLIMIT_NOFILE` soft limit towards `target`, capped by the hard
@@ -302,6 +311,7 @@ pub(crate) fn server_main(args: ServerArgs, tls: Option<ResolvedTls>) -> Result<
     let meshes =
         mesh::create(mesh::outbox_bytes(), parks).map_err(|e| format!("failed to map the exchange mesh: {e}"))?;
     let frame_budget = worker::frame_budget();
+    let records_ticks = worker::records_ticks();
 
     let mut catalog = master_pre_fork_recovery(data_dir, num_workers, StoreConfig::from_env("GNITZ_"), &mut tail)?;
 
@@ -324,7 +334,7 @@ pub(crate) fn server_main(args: ServerArgs, tls: Option<ResolvedTls>) -> Result<
                 master_pid,
                 &mut catalog,
                 &tail,
-                (writer, frame_budget, mesh),
+                (writer, frame_budget, mesh, records_ticks),
                 pinning.as_ref(),
             ),
             pid => workers

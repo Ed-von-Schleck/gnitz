@@ -31,6 +31,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::Instant;
 
 use super::Cut;
 use super::manifest::{FlushWork, RecoverySource, StoreDir};
@@ -46,6 +47,17 @@ use gnitz_zset::schema::{group_band, probe_key, range_band, span_band};
 
 /// Ingest runs fold into the RAM tier once they pass this.
 pub(super) const MEMTABLE_BYTES: usize = 192 << 10;
+
+thread_local! {
+    static UPKEEP_NS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The nanoseconds this thread's stores have spent on the upkeep their ingests
+/// pay for: folding a full memtable into the RAM tier, spilling the tier, and
+/// the disk tier's compaction.
+pub fn upkeep_ns() -> u64 {
+    UPKEEP_NS.get()
+}
 
 /// The RAM-tier ceiling a registry's stores open with unless its `StoreConfig`
 /// overrides it: it bounds that one tier, not the table's heap. The ceiling trades
@@ -293,16 +305,23 @@ impl Table {
     }
 
     /// Fold a full memtable into the RAM tier, then pay the disk tier's
-    /// [upkeep](ShardIndex::upkeep) for `ingested` bytes.
+    /// [upkeep](ShardIndex::upkeep) for `ingested` bytes, timed into
+    /// [`upkeep_ns`]. Most calls owe nothing and read no clock.
     fn upkeep(&mut self, ingested: usize) -> Result<(), StorageError> {
-        if self.memtable.is_full() {
-            self.fold_to_ram()?;
-        }
-        // A read replica of another process's directory must not write into it.
-        if self.held_in_ram {
+        let fold = self.memtable.is_full();
+        // A read replica of another process's directory must not write into
+        // it. A fold may leave the disk tier owing, so a fold always pays.
+        let pays = !self.held_in_ram && (fold || self.shard_index.owed());
+        if !fold && !pays {
             return Ok(());
         }
-        self.shard_index.upkeep(ingested)
+        let start = Instant::now();
+        let mut paid = if fold { self.fold_to_ram() } else { Ok(()) };
+        if pays && paid.is_ok() {
+            paid = self.shard_index.upkeep(ingested);
+        }
+        UPKEEP_NS.set(UPKEEP_NS.get() + start.elapsed().as_nanos() as u64);
+        paid
     }
 
     /// Fold the memtable into the RAM tier, spilling the tier to an unsynced L0

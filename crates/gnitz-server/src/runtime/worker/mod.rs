@@ -20,8 +20,9 @@ use crate::runtime::mesh::Mesh;
 use crate::runtime::sal::{Apply, Inbound, Ingest, Read, SalReader};
 use crate::runtime::w2m::W2mWriter;
 use gnitz_foundation::fault::Switch;
-use gnitz_foundation::gnitz_debug;
-use gnitz_store::relation::{IndexClaim, RelationRegistry, Snapshot};
+use gnitz_foundation::posix_io::monotonic_ns;
+use gnitz_foundation::{gnitz_debug, gnitz_note};
+use gnitz_store::relation::{IndexClaim, RelationRegistry, Snapshot, upkeep_ns};
 use gnitz_wire::{PkKeys, WireFault};
 use gnitz_zset::repr::Batch;
 use reply::{Replies, Rows};
@@ -47,6 +48,16 @@ pub(super) struct WorkerProcess<'c> {
     /// How many polls an exchange wait spends on its part before it parks: zero
     /// unless this worker has a core of its own, where a spin holds off no peer.
     spins: u32,
+    /// `Some` when every `Tick` group logs a record of itself: the
+    /// nanoseconds this worker has spent in exchange waits, less its stores'
+    /// upkeep there.
+    waited_ns: Option<u64>,
+}
+
+/// `GNITZ_TICK_RECORD` (default off): every worker logs a record of each
+/// `Tick` group it runs, the line a benchmark's `ticks` layer reads.
+pub(crate) fn records_ticks() -> bool {
+    gnitz_foundation::env::env_flag("GNITZ_TICK_RECORD", false)
 }
 
 /// `GNITZ_INJECT_KEY_SPANS_ERROR`: fail every `KeySpans` request, after its claim.
@@ -55,7 +66,7 @@ static KEY_SPANS_ERROR: Switch = Switch::new("GNITZ_INJECT_KEY_SPANS_ERROR");
 impl<'c> WorkerProcess<'c> {
     /// `pinned`: this worker runs on a core of its own, so an exchange wait
     /// spins before it parks. Its reply trains are cut into frames of
-    /// `frame_budget` bytes.
+    /// `frame_budget` bytes. `records_ticks`: it logs a record of every tick.
     pub(super) fn new(
         catalog: &'c mut CatalogEngine,
         sal_reader: SalReader,
@@ -63,6 +74,7 @@ impl<'c> WorkerProcess<'c> {
         frame_budget: usize,
         mesh: Mesh,
         pinned: bool,
+        records_ticks: bool,
     ) -> Self {
         WorkerProcess {
             catalog,
@@ -72,6 +84,7 @@ impl<'c> WorkerProcess<'c> {
             snapshots: FxHashMap::default(),
             seals_ahead: false,
             spins: if pinned { SPINS_BEFORE_PARK } else { 0 },
+            waited_ns: records_ticks.then_some(0),
         }
     }
 
@@ -121,6 +134,27 @@ impl<'c> WorkerProcess<'c> {
         while serves && self.serve_next() && !part_ready(self) {
             self.replies.emit_frame();
         }
+    }
+
+    /// Run a `Tick` group: each source's tick, in the group's order. A
+    /// recorded group then logs when it ran on this worker, how long it spent
+    /// in exchange waits apart from upkeep, and how long its stores' upkeep
+    /// took.
+    fn tick_group(&mut self, first_round: u64, tids: &[u64]) -> Result<(), String> {
+        let start = self.waited_ns.map(|waited| (monotonic_ns(), waited, upkeep_ns()));
+        let ran = (0..tids.len()).try_for_each(|i| {
+            self.seals_ahead = i + 1 < tids.len();
+            crate::query::tick(self, tids[i], first_round + i as u64)
+        });
+        if let (Some((began, waited, upkept)), Some(now_waited)) = (start, self.waited_ns) {
+            gnitz_note!(
+                "tick {first_round} began {began} ended {} waited {} upkeep {}",
+                monotonic_ns(),
+                now_waited - waited,
+                upkeep_ns() - upkept,
+            );
+        }
+        ran
     }
 
     /// Read the next SAL group this worker acts on and run it: the one place
@@ -187,10 +221,7 @@ impl<'c> WorkerProcess<'c> {
                 let ran = match apply {
                     Apply::Flush => self.catalog.registry.checkpoint_base(),
                     Apply::FlushEph { generation } => self.catalog.flush_ephemeral_round(generation),
-                    Apply::Tick { first_round, ref tids } => (0..tids.len()).try_for_each(|i| {
-                        self.seals_ahead = i + 1 < tids.len();
-                        crate::query::tick(self, tids[i], first_round + i as u64)
-                    }),
+                    Apply::Tick { first_round, ref tids } => self.tick_group(first_round, tids),
                     Apply::Backfill { ref views } => crate::query::backfill(self, views),
                 };
                 if let Err(e) = ran {
@@ -213,7 +244,8 @@ impl DriveHost for WorkerProcess<'_> {
 
     /// Publish `lanes` as this worker's rounds — one, or as few as hold them —
     /// and wait out every part of each, serving the SAL and sending owed reply
-    /// frames meanwhile.
+    /// frames meanwhile. A recorded wait counts its time but for the upkeep of
+    /// the pushes it served, which a tick's record counts as upkeep.
     fn exchange<'b>(
         &mut self,
         mut lanes: impl ExactSizeIterator<Item = Lane<'b>>,
@@ -224,7 +256,11 @@ impl DriveHost for WorkerProcess<'_> {
         while lanes.len() > 0 {
             let mut round = self.mesh.open(lanes.by_ref().take(max), drained);
             all &= loop {
+                let start = self.waited_ns.map(|_| monotonic_ns() - upkeep_ns());
                 self.turn();
+                if let (Some(start), Some(waited)) = (start, &mut self.waited_ns) {
+                    *waited += monotonic_ns() - upkeep_ns() - start;
+                }
                 if let Some(drained) = self.mesh.step(&mut round, gathered) {
                     break drained;
                 }

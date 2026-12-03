@@ -595,7 +595,6 @@ impl ShardIndex {
     }
 
     /// Whether the tree may owe a fold.
-    #[cfg(test)]
     pub(super) fn owed(&self) -> bool {
         self.owed
     }

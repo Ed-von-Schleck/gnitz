@@ -9,6 +9,7 @@ import asyncio
 import random
 import tempfile
 import time
+from collections import defaultdict
 from dataclasses import dataclass, replace
 
 import gnitz
@@ -17,7 +18,7 @@ from gnitz import aio
 from harness.run import bag, time_calls, time_pushes
 
 from .base import INGEST_BATCH, LOAD_BATCH, Fact, Scenario, Shape, Zipf, ops_for, scatter
-from .relational import FANOUT, FLOAT, NATIONS, SHIPMODES
+from .relational import CUSTOMERS, FANOUT, FANOUT_VIEWS, FLOAT, NATIONS, ORDERS, SHIPMODES, orders
 
 
 # ---------------------------------------------------------------------------
@@ -438,11 +439,14 @@ def _background_writes(run, widx, pushes, groups):
     rows = [gnitz.ZSetBatch(o.schema).extend([dict(pk=READER_PK_BASE * (100 + widx) + i,
                                                    cust=rng.randrange(groups) + 1, amt=1)])
             for i in range(pushes)]
-    return _background_writer, o.tid, rows
+    return _pusher, o.tid, rows, "background_push"
 
 
-def _background_writer(conn, tid, rows):
-    return {"calls": {"background_push": (time_calls(lambda i: conn.push(tid, rows[i]), len(rows)), len(rows))}}
+def _pusher(conn, tid, batches, kind="push"):
+    """Push `batches` to `tid` one after another, each once the last is
+    acknowledged: each push's milliseconds, as calls of `kind`."""
+    ms = time_calls(lambda i: conn.push(tid, batches[i]), len(batches))
+    return {"calls": {kind: (ms, sum(len(b) for b in batches))}}
 
 
 def _own_writes_reader(conn, ridx, ops, view):
@@ -485,8 +489,10 @@ class Serving(Scenario):
             assert got["stale"] == 0, f"{got['stale']} seeks of {view} missed the write before them"
 
 
-def _view_creator(conn, stmts):
-    return {"calls": {"create_view": (time_calls(lambda i: conn.execute_sql(stmts[i]), len(stmts)), 0)}}
+def _executor(conn, stmts, kind):
+    """Run `stmts` one after another, each once the last is answered: each
+    statement's milliseconds, as calls of `kind`."""
+    return {"calls": {kind: (time_calls(lambda i: conn.execute_sql(stmts[i]), len(stmts)), 0)}}
 
 
 @dataclass
@@ -513,11 +519,88 @@ class OnlineDdl(Scenario):
                  "CREATE VIEW v_cust_ext AS SELECT cust, MIN(amt) AS lo, MAX(amt) AS hi FROM o GROUP BY cust"]
         writers = [_background_writes(run, w, pushes, groups) for w in range(2)]
         with run.phase("create_under_writes") as ph:
-            ph.clients([(_view_creator, stmts)] + writers)
+            ph.clients([(_executor, stmts, "create_view")] + writers)
             run.created(*stmts)     # before the phase's drain reads them
         writers = [_background_writes(run, w, pushes, groups) for w in range(2, 4)]
         with run.phase("writes_after") as ph:
             ph.clients(writers)
+
+
+SUSTAINED_VIEWS = [*FANOUT_VIEWS, "CREATE VIEW v_large AS SELECT id, customer_id, amount FROM orders "
+                                  "WHERE amount > 90000"]
+
+
+@dataclass(frozen=True)
+class Pressure:
+    """One phase of `Sustained`: `writers` clients pushing batches of `batch`
+    orders, their customers drawn Zipfian when `zipf`, beside a client reading
+    a view back in a loop when `reader`."""
+    writers: int
+    batch: int
+    zipf: bool = False
+    reader: bool = False
+
+    @property
+    def name(self):
+        return f"w{self.writers}_b{self.batch}" + "_zipf" * self.zipf + "_read" * self.reader
+
+
+@dataclass
+class Sustained(Scenario):
+    """Orders pushed by clients that each send the next batch as soon as the
+    last is acknowledged, under the fan-out views and a filter: how much a tick
+    takes is the server's own pace, not the driver's. Each phase pushes half
+    the rows loaded, under one `Pressure`. `v_cust_sum` is held against the
+    sums of the rows pushed too: a stream's views have no backfill to be held
+    against."""
+    pressures: tuple = ()
+    stream: bool = False
+
+    def run(self, run):
+        n = run.rows
+        customers = max(n // 20, 1)
+        rng = random.Random(7)
+        _, facts = orders(1)(n, rng)
+        order = facts["orders"].make
+        run.ddl(CUSTOMERS, ORDERS + " WITH (stream = true)" * self.stream, *SUSTAINED_VIEWS)
+        sums = defaultdict(lambda: [0, 0])
+
+        def counted(row):
+            s = sums[row["customer_id"]]
+            s[0] += 1
+            s[1] += row["amount"]
+            return row
+
+        load = (run.ops("customers", map(facts["customers"].make, range(customers)), LOAD_BATCH)
+                + run.ops("orders", map(counted, map(order, range(n))), LOAD_BATCH))
+        with run.phase("load") as ph:
+            ph.replay(load, read="v_large")
+        del load        # every phase's clients fork from this process
+        zipf, at = Zipf(customers), n
+        for p in self.pressures:
+            per = max(n // 2 // p.writers // p.batch, 1)
+            rows = map(order, range(at, at + per * p.writers * p.batch))
+            at += per * p.writers * p.batch
+            if p.zipf:
+                rows = ({**row, "customer_id": zipf(rng)} for row in rows)
+            ops = run.ops("orders", map(counted, rows), p.batch)
+            clients = [(_pusher, ops[0].table.tid, [op.batch for op in ops[w::p.writers]]) for w in range(p.writers)]
+            if p.reader:
+                clients.append((_executor, ["SELECT * FROM v_cust_sum LIMIT 1"] * per, "read"))
+            with run.phase(p.name) as ph:
+                ph.clients(clients)
+        assert bag(run.scan("v_cust_sum")) == {(c, *s): 1 for c, s in sums.items()}, \
+            f"{self.name}: v_cust_sum differs from the sums of the rows pushed"
+
+
+SUSTAINED = Sustained(
+    "sustained", "concurrency",
+    "clients pushing orders as fast as they are acknowledged, under the fan-out views and a filter: one "
+    "client and four in batches of 1000, four in batches of 100 and of 10, four with Zipfian customers, "
+    "three beside a reader, and eight",
+    ("l0", "compacted"),
+    pressures=(Pressure(1, 1000), Pressure(4, 1000), Pressure(4, 100), Pressure(4, 10),
+               Pressure(4, 100, zipf=True), Pressure(3, 100, reader=True), Pressure(8, 1000)))
 
 
 # ---------------------------------------------------------------------------
@@ -806,6 +889,15 @@ SCENARIOS = [
                                       "writer to everyone else's keys, with no seek stale"),
     OnlineDdl("online_ddl", "concurrency", "three views, a join among them, created while two writers push, "
                                            "and the same writers once they exist"),
+    SUSTAINED,
+    replace(SUSTAINED, name="sustained_stream",
+            doc="the sustained scenario with orders a stream, whose pushes wait for no sync: the views alone "
+                "set the pace",
+            pressures=(Pressure(4, 1000), Pressure(4, 100), Pressure(8, 100), Pressure(4, 100, zipf=True),
+                       Pressure(3, 100, reader=True)),
+            stream=True,
+            unverified={stmt.split()[2]: "a backfill reads none of a stream's rows" for stmt in SUSTAINED_VIEWS}
+            | {"v_cust_sum": "held against the sums of the rows pushed instead"}),
     Replicated("replicated", "placement", "a replicated table against its partitioned twin: write, scan, "
                                           "backfill and maintenance of a UNION ALL view over each"),
     replace(FANOUT, name="rescale", family="placement",

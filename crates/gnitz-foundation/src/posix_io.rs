@@ -2,8 +2,8 @@
 //! the errno captured at the syscall.
 //!
 //! The idioms only the server calls — the EINTR retry, the fork-shared
-//! mapping and the memfd — are gated to Linux, where the server runs; the
-//! rest builds on any Unix, as a client does.
+//! mapping, the memfd and the monotonic clock — are gated to Linux, where the
+//! server runs; the rest builds on any Unix, as a client does.
 
 use std::fs::File;
 use std::io;
@@ -25,6 +25,16 @@ pub fn retry_eintr(mut f: impl FnMut() -> c_int) -> io::Result<c_int> {
             return Err(err);
         }
     }
+}
+
+/// `CLOCK_MONOTONIC` in nanoseconds: the clock `std::time::Instant` reads, as
+/// a number another process on the machine can hold its own readings against.
+#[cfg(target_os = "linux")]
+pub fn monotonic_ns() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `ts` is a valid out-pointer, and the clock exists on every Linux.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
 }
 
 /// `setsockopt(level, opt)` with a `c_int` value.

@@ -55,10 +55,6 @@ _VIEW = re.compile(r"CREATE VIEW (\w+)\s*(?:WITH \([^)]*\)\s*)?AS\s+(.*)", re.S 
 _TABLE = re.compile(r"CREATE TABLE (\w+)", re.I)
 
 
-def percentile(sorted_ms, q):
-    return sorted_ms[min(int(len(sorted_ms) * q), len(sorted_ms) - 1)]
-
-
 @dataclass
 class Params:
     rows: int
@@ -234,8 +230,8 @@ class Phase:
             calls = {}
             for kind, (ms, n) in self._calls.items():
                 s = sorted(ms)
-                calls[kind] = {"n": len(s), "rows": n[0], "sum_ms": sum(s), "p50_ms": percentile(s, 0.5),
-                               "p90_ms": percentile(s, 0.9), "p99_ms": percentile(s, 0.99), "max_ms": s[-1]}
+                calls[kind] = {"n": len(s), "rows": n[0], "sum_ms": sum(s), "p50_ms": profile.percentile(s, 0.5),
+                               "p90_ms": profile.percentile(s, 0.9), "p99_ms": profile.percentile(s, 0.99), "max_ms": s[-1]}
             run.phases.append({"name": self.name, "t0": self.t0, "t1": t1, "wall_s": t1 - self.t0,
                                "rows": self.rows, "calls": calls, "groups": groups, **self.extra})
         return False
@@ -259,9 +255,10 @@ class Run:
         env = self.server.extra_env
         env["GNITZ_SAL_BYTES"] = str(SAL_BYTES)
         env["GNITZ_CPU_AFFINITY"] = "1"
+        self.layers = profile.Layers(params.layers, out_dir, self.server)
         env.update(regime.env)
+        env.update(self.layers.server_env())
         env.update(params.env)
-        self.layers = profile.Layers(params.layers, out_dir)
 
     # -- server ---------------------------------------------------------------
 

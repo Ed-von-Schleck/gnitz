@@ -356,6 +356,6 @@ pyext-profiling: ## Build & install the Python extension with frame pointers and
 # phase lasts long enough to be sampled.
 bench-profile: WORKERS = 4
 bench-profile: ROWS := $(or $(ROWS),1000000)
-bench-profile: profiling-server pyext-profiling ## Profile scenarios: flamegraphs on and off CPU, syscalls, ring ops, syncs, mallocs (knobs: SCENARIO, PROFILE, ROWS)
+bench-profile: profiling-server pyext-profiling ## Profile scenarios: flamegraphs on and off CPU, syscalls, ring ops, syncs, mallocs, tick waits (knobs: SCENARIO, PROFILE, ROWS)
 	$(BENCH_RUN) $(if $(REGIME),--regime=$(REGIME)) --server=$(abspath gnitz-server-profiling) \
 		--profile=$(or $(PROFILE),all)
