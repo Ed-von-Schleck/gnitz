@@ -1396,6 +1396,10 @@ impl<'a> MemBatch<'a> {
             .iter()
             .map(|w| u64::from_le_bytes(*w))
     }
+    /// The payload slots holding a NULL in some row: every row's null word, OR-ed.
+    pub fn null_slots(&self) -> u64 {
+        self.null_words().fold(0, |a, w| a | w)
+    }
     /// Indices of the live rows — those at positive weight, the elements the
     /// batch asserts.
     pub fn live_rows(&self) -> impl Iterator<Item = usize> + use<'a> {

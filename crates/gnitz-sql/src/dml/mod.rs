@@ -18,5 +18,4 @@ mod write;
 pub(crate) use explain::explain_lines;
 pub(crate) use explain::{execute_explain, explained_query};
 pub(crate) use select::{ReadPlan, execute_select, plan_read};
-pub(crate) use truncate::{execute_truncate, plan_truncate};
 pub(crate) use write::{execute_write, plan_write};

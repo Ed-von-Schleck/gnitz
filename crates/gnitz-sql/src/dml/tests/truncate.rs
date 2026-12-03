@@ -3,11 +3,15 @@ use crate::test_support::{TestCatalog, assert_rejects, catalog, col, ncol, parse
 use gnitz_wire::{RelClass, TypeCode};
 use sqlparser::ast::Statement;
 
-fn plan(cat: &dyn Catalog, sql: &str) -> Result<TruncatePlan, GnitzSqlError> {
+/// The tids of the tables `sql` empties, in the order it empties them.
+fn plan(cat: &dyn Catalog, sql: &str) -> Result<Vec<u64>, GnitzSqlError> {
     let Statement::Truncate(t) = parse_stmt(sql) else {
         panic!("`{sql}` is not a TRUNCATE");
     };
-    plan_truncate(&t, cat)
+    let WritePlan { target, write: Write::Truncate { also } } = plan_truncate(&t, cat)? else {
+        unreachable!("a TRUNCATE plans a truncate");
+    };
+    Ok(std::iter::once(&target).chain(&also).map(|t| t.tid).collect())
 }
 
 /// | name | shape |
@@ -31,8 +35,7 @@ fn cat() -> TestCatalog {
 #[test]
 fn a_truncate_names_each_table_once() {
     let cat = cat();
-    let p = plan(&cat, "TRUNCATE TABLE u, t, ONLY u CONTINUE IDENTITY RESTRICT").expect("plans");
-    let tids: Vec<u64> = p.targets.iter().map(|t| t.tid).collect();
+    let tids = plan(&cat, "TRUNCATE TABLE u, t, ONLY u CONTINUE IDENTITY RESTRICT").expect("plans");
     assert_eq!(tids, [2, 1]);
 }
 
@@ -79,11 +82,7 @@ fn a_truncate_plans_its_referencing_tables() {
         ("c", parent(2, &[(3, "d")])),
         ("d", parent(3, &[])),
     ]);
-    let tids = |sql| -> Vec<u64> {
-        (plan(&cat, sql).expect("plans").targets.iter())
-            .map(|t| t.tid)
-            .collect()
-    };
+    let tids = |sql| plan(&cat, sql).expect("plans");
     assert_eq!(tids("TRUNCATE p CASCADE"), [1, 2, 3]);
     assert_eq!(tids("TRUNCATE d, c, p"), [3, 2, 1]);
     let sql = "TRUNCATE p, c";

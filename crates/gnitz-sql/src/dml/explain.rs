@@ -105,18 +105,10 @@ pub(crate) fn explain_lines(plan: &ReadPlan, local: bool) -> Vec<String> {
             let SinkKind::Fold { agg, .. } = &read.spec.sink.kind else {
                 unreachable!("a fold read ships a fold sink")
             };
-            // A read of DISTINCT aggregates groups by the group columns, then
-            // the DISTINCT arguments.
-            let (groups, sets) = agg
-                .group_cols
-                .split_at(finish.set_keys().unwrap_or(agg.group_cols.len()));
-            let fold = GroupAggs {
-                group_cols: groups.to_vec(),
-                aggs: agg.aggs.clone(),
-            };
+            let keys = finish.set_keys().unwrap_or(agg.group_cols.len());
             (
                 read,
-                fold_line(&fold, sets, reduce_schema, finish.has_having(), *is_distinct),
+                fold_line(agg, keys, reduce_schema, finish.has_having(), *is_distinct),
             )
         }
     };
@@ -164,7 +156,7 @@ pub(crate) fn explain_lines(plan: &ReadPlan, local: bool) -> Vec<String> {
         shape,
         order_limit,
     ];
-    if plan.locks {
+    if plan.locks() {
         lines.push("lock: the rows returned, written back at COMMIT (inside a transaction)".to_string());
     }
     lines
@@ -230,16 +222,19 @@ fn projection_line(schema: &Schema, source: Option<&Schema>) -> String {
 /// What the worker folds: the PHYSICAL aggregate list, which is why an AVG shows
 /// as its SUM and a count and why the match below is over the *wire*
 /// enum — the one carrying no `Avg` — and each value of the DISTINCT arguments
-/// `sets` beside its groups.
-fn fold_line(agg: &GroupAggs, sets: &[u32], reduce_schema: &Schema, has_having: bool, is_distinct: bool) -> String {
+/// beside its groups, the group columns after the first `keys`.
+fn fold_line(agg: &GroupAggs, keys: usize, reduce_schema: &Schema, has_having: bool, is_distinct: bool) -> String {
+    // A read of DISTINCT aggregates groups by the group columns, then the
+    // DISTINCT arguments.
+    let (groups, sets) = agg.group_cols.split_at(keys);
     // Named against the reduce input, not the source: with a pre-map the reduce
     // groups and aggregates columns the source does not have, and the hidden
     // `_preN` the pre-map minted for the written expression is the only name one
     // of those has.
-    let cols = column_names(reduce_schema.columns(), &agg.group_cols);
+    let cols = column_names(reduce_schema.columns(), groups);
     let mut line = if is_distinct {
         format!("fold: distinct on ({cols})")
-    } else if agg.group_cols.is_empty() {
+    } else if groups.is_empty() {
         "fold: global aggregate".to_string()
     } else {
         format!("fold: group by ({cols})")
@@ -269,7 +264,8 @@ fn fold_line(agg: &GroupAggs, sets: &[u32], reduce_schema: &Schema, has_having: 
             column_names(reduce_schema.columns(), sets)
         );
     }
-    if !is_distinct && !ops.is_empty() {
+    // A DISTINCT fold has no aggregates.
+    if !ops.is_empty() {
         line = format!("{line}: {}", ops.join(", "));
     }
     if !sets.is_empty() {

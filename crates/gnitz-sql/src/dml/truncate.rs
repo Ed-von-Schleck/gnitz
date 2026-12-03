@@ -5,24 +5,19 @@
 //! only beside that table: whether or not a referencing row exists, and whatever
 //! the key's ON DELETE says. `CASCADE` adds every such table, transitively.
 
-use crate::SqlResult;
+use super::write::{Write, WritePlan};
 use crate::catalog::Catalog;
 use crate::error::{GnitzSqlError, reject_if};
 use crate::names::extract_object_name;
 use crate::rules::{ClassWant, require_class};
-use gnitz_core::{GnitzClient, RelDescriptor, RelName, RmwRead, ZSetBatch};
-use gnitz_wire::ReadBound;
+use gnitz_core::{RelDescriptor, RelName};
 use sqlparser::ast::{CascadeOption, Truncate, TruncateIdentityOption};
 use std::sync::Arc;
 
 /// The tables a TRUNCATE empties, each once: those it names, in the order
 /// first named, then under CASCADE every table whose foreign key references one
 /// of them, as their descriptors name them.
-pub(crate) struct TruncatePlan {
-    targets: Vec<Arc<RelDescriptor>>,
-}
-
-pub(crate) fn plan_truncate(t: &Truncate, cat: &dyn Catalog) -> Result<TruncatePlan, GnitzSqlError> {
+pub(super) fn plan_truncate(t: &Truncate, cat: &dyn Catalog) -> Result<WritePlan, GnitzSqlError> {
     const CTX: &str = "TRUNCATE";
     let Truncate {
         table_names,
@@ -80,29 +75,12 @@ pub(crate) fn plan_truncate(t: &Truncate, cat: &dyn Catalog) -> Result<TruncateP
             targets.push((name, rel));
         }
     }
-    Ok(TruncatePlan {
-        targets: targets.into_iter().map(|(_, desc)| desc).collect(),
-    })
-}
-
-/// Run a planned TRUNCATE: one read of every table's keys and one write
-/// retracting them, buffered inside an open transaction. As PostgreSQL's
-/// TRUNCATE locks its tables, a row another client commits to one of them
-/// after the read refuses the write, whatever its key.
-pub(crate) async fn execute_truncate(client: &mut GnitzClient, plan: TruncatePlan) -> Result<SqlResult, GnitzSqlError> {
-    let reads = plan.targets.iter().map(|target| RmwRead {
+    let mut targets = targets.into_iter().map(|(_, desc)| desc);
+    let target = targets.next().expect("sqlparser parses a TRUNCATE naming a table");
+    Ok(WritePlan {
         target,
-        bound: ReadBound::None,
-        predicate: Vec::new(),
-        keys: true,
-        whole_table: true,
-    });
-    client
-        .read_modify_write_all(reads, |t, held| {
-            Ok::<_, GnitzSqlError>(ZSetBatch::key_rows(&t.schema, held.view().pk(), -1))
-        })
-        .await?;
-    Ok(SqlResult::Ddl { tag: "TRUNCATE TABLE" })
+        write: Write::Truncate { also: targets.collect() },
+    })
 }
 
 #[cfg(test)]

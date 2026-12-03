@@ -79,7 +79,7 @@ impl FoldFinish {
     /// Where an aggregate reads a DISTINCT argument's set, how many group
     /// columns the workers' fold groups by ahead of the arguments.
     pub(crate) fn set_keys(&self) -> Option<usize> {
-        self.sets.as_ref().map(|s| s.keys)
+        self.sets.as_ref().map(|s| s.fold.group_cols.len())
     }
 
     pub(crate) fn has_having(&self) -> bool {

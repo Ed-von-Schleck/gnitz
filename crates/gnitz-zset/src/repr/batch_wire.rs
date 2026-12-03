@@ -442,7 +442,7 @@ impl<'a> MemBatch<'a> {
         // A conforming batch takes only this branch-free pass, which also names
         // the slots holding a NULL anywhere; a bit past the last payload slot is
         // a bit on no nullable column.
-        let set = self.null_words().fold(0, |a, w| a | w);
+        let set = self.null_slots();
         if set & !nullable != 0 {
             let at = self.null_words().enumerate().find_map(|(row, w)| {
                 let bad = w & !nullable;

@@ -496,6 +496,25 @@ impl GnitzClient {
         ran
     }
 
+    /// Retract every row of each of `targets`, each named once, in one
+    /// [`Self::read_modify_write_all`] of their keys. As PostgreSQL's TRUNCATE
+    /// locks its tables, a row another client commits to one of them after the
+    /// read refuses the write, whatever its key.
+    pub async fn truncate<'a>(
+        &mut self,
+        targets: impl IntoIterator<Item = &'a RelDescriptor>,
+    ) -> Result<usize, ClientError> {
+        let reads = targets.into_iter().map(|target| RmwRead {
+            target,
+            bound: ReadBound::None,
+            predicate: Vec::new(),
+            keys: true,
+            whole_table: true,
+        });
+        let retract = |t: &RelDescriptor, held: ZSetBatch| Ok(ZSetBatch::key_rows(&t.schema, held.view().pk(), -1));
+        self.read_modify_write_all(reads, retract).await
+    }
+
     /// [`Self::delete_where`] inside a transaction, of a target an `ON DELETE
     /// CASCADE` key references: `read`'s rows, then a round of reads per step
     /// down the chains from the referenced values they leave behind, each

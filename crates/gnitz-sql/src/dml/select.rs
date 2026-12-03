@@ -50,10 +50,6 @@ pub(crate) struct ReadPlan {
     /// ORDER BY / OFFSET / LIMIT over the finished result; unordered for a constant row,
     /// which one row sorts to itself.
     pub(super) cut: ResultCut,
-    /// `FOR UPDATE`: inside a transaction, the rows the result holds are
-    /// locked ([`GnitzClient::txn_read_for_update`]). Only a rows read of a
-    /// table sets it.
-    pub(super) locks: bool,
 }
 
 #[derive(Clone)]
@@ -63,6 +59,10 @@ pub(super) enum ReadCase {
         read: SpecRead,
         /// [`RowsReply::copied`].
         copied: Vec<(u32, u32)>,
+        /// `FOR UPDATE`: inside a transaction, the rows the result holds are
+        /// locked ([`GnitzClient::txn_read_for_update`]). Only a read of a
+        /// table sets it.
+        locks: bool,
     },
     Fold {
         read: SpecRead,
@@ -103,9 +103,8 @@ impl ReadPlan {
     }
 
     /// Whether the read locks the rows it returns.
-    #[cfg(test)]
     pub(crate) fn locks(&self) -> bool {
-        self.locks
+        matches!(self.case, ReadCase::Rows { locks: true, .. })
     }
 
     /// The `ReadSpec` this read ships; `None` for a constant row.
@@ -119,12 +118,10 @@ impl ReadPlan {
     /// that read of a delta.
     pub(crate) fn into_subscription(self) -> Result<gnitz_core::Subscription, GnitzSqlError> {
         // The sink ships a cut for a LIMIT only; the slice counts an OFFSET too.
-        let ReadPlan { case, schema, cut, locks } = self;
-        if locks {
-            return Err(crate::error::unsupported_clause("a subscription", "FOR UPDATE"));
-        }
+        let ReadPlan { case, schema, cut } = self;
         match case {
-            ReadCase::Rows { read, copied } if cut.is_identity() => {
+            ReadCase::Rows { locks: true, .. } => Err(crate::error::unsupported_clause("a subscription", "FOR UPDATE")),
+            ReadCase::Rows { read, copied, .. } if cut.is_identity() => {
                 // An index survives where every column it lists does, under the
                 // reply's numbering.
                 let at = |c: &u32| copied.iter().find(|(src, _)| src == c).map(|&(_, to)| to);
@@ -193,7 +190,6 @@ pub(crate) fn plan_read(query: &Query, cat: &dyn Catalog) -> Result<ReadPlan, Gn
                 cut: ResultCut::new(&schema, &[], slice)?,
                 schema,
                 case: ReadCase::Constant { row },
-                locks: false,
             });
         }
     };
@@ -271,11 +267,11 @@ pub(crate) fn plan_read(query: &Query, cat: &dyn Catalog) -> Result<ReadPlan, Gn
                 map: program.map(|p| compute_map(p, &schema)),
                 kind: SinkKind::Rows { cut: worker_cut },
             };
-            (ReadCase::Rows { read: read(sink), copied }, schema, order)
+            (ReadCase::Rows { read: read(sink), copied, locks }, schema, order)
         }
     };
     let cut = ResultCut::new(&schema, &order, slice)?;
-    Ok(ReadPlan { case, schema, cut, locks })
+    Ok(ReadPlan { case, schema, cut })
 }
 
 /// Whether `query`, read in schema `schema`, locks the rows it reads (`FOR
@@ -318,9 +314,8 @@ fn locks_rows(query: &Query, schema: &str) -> Result<bool, GnitzSqlError> {
     let select = match query.body.as_ref() {
         SetExpr::Select(select) => select,
         SetExpr::SetOperation { .. } => return Err(not_allowed("UNION/INTERSECT/EXCEPT")),
-        _ => {
-            return Err(GnitzSqlError::rejected("FOR UPDATE: only a plain SELECT can lock rows"));
-        }
+        // Any other body is the binder's to refuse, as in any direct SELECT.
+        _ => return Ok(true),
     };
     if select_is_distinct(select) {
         return Err(not_allowed("DISTINCT clause"));
@@ -331,16 +326,16 @@ fn locks_rows(query: &Query, schema: &str) -> Result<bool, GnitzSqlError> {
     if select.having.is_some() {
         return Err(not_allowed("HAVING clause"));
     }
-    if select.from.is_empty() {
-        return Ok(false);
-    }
-    if query.with.is_some() {
+    if !select.from.is_empty() && query.with.is_some() {
         return Err(GnitzSqlError::rejected(
             "FOR UPDATE: a WITH query cannot be locked; name the table in FROM",
         ));
     }
+    // The relation the SELECT locks; a FROM-less one locks none, so an OF
+    // names nothing in it.
     let alias = match single_plain_relation(&select.from) {
-        Some(table) => crate::names::extract_table_ref(table, schema, "FOR UPDATE")?.alias,
+        Some(table) => Some(crate::names::extract_table_ref(table, schema, "FOR UPDATE")?.alias),
+        None if select.from.is_empty() => None,
         // A join is the binder's to refuse, as in any direct SELECT.
         None if select.from.len() > 1 || !select.from[0].joins.is_empty() => return Ok(true),
         None => {
@@ -349,15 +344,21 @@ fn locks_rows(query: &Query, schema: &str) -> Result<bool, GnitzSqlError> {
             ));
         }
     };
+    // An OF names the alias as a qualifier does, its case ignored.
+    let names_alias = |of| {
+        single_part_ident(of)
+            .zip(alias.as_deref())
+            .is_some_and(|(o, a)| o.eq_ignore_ascii_case(a))
+    };
     if let Some(of) = (query.locks.iter())
         .filter_map(|l| l.of.as_ref())
-        .find(|of| single_part_ident(of) != Some(alias.as_str()))
+        .find(|of| !names_alias(of))
     {
         return Err(GnitzSqlError::rejected(format!(
             "relation \"{of}\" in FOR UPDATE clause not found in FROM clause"
         )));
     }
-    Ok(true)
+    Ok(alias.is_some())
 }
 
 // ---------------------------------------------------------------------------
@@ -370,7 +371,7 @@ fn locks_rows(query: &Query, schema: &str) -> Result<bool, GnitzSqlError> {
 /// it wrote come back as one more partial, which the fold's finish and the
 /// result cut take with the workers'.
 pub(crate) async fn execute_select(client: &mut GnitzClient, plan: ReadPlan) -> Result<SqlResult, GnitzSqlError> {
-    let ReadPlan { case, schema, cut, locks } = plan;
+    let ReadPlan { case, schema, cut } = plan;
     if cut.keeps_nothing() {
         return Ok(SqlResult::Rows(ScanReply {
             batch: ZSetBatch::new(&schema),
@@ -382,7 +383,7 @@ pub(crate) async fn execute_select(client: &mut GnitzClient, plan: ReadPlan) -> 
         // Outside a transaction a lock would be released at once, as in
         // PostgreSQL's autocommit, so the read is a plain one. As in
         // PostgreSQL, the rows an OFFSET skips are locked too.
-        ReadCase::Rows { read, .. } if locks && client.txn_active() => {
+        ReadCase::Rows { read, locks: true, .. } if client.txn_active() => {
             let lock = |rows: &ZSetBatch| cut.cuts().then(|| cut.through_offset().apply(rows.clone()));
             let reply = client.txn_read_for_update(&read.desc, read.spec, &schema, lock).await?;
             (reply.batch, reply.lsn)

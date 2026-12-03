@@ -3,7 +3,7 @@
 //! rows their keys hold. `DO UPDATE SET` runs the SET list `UPDATE` runs, so it
 //! behaves exactly like an `UPDATE ... SET`.
 
-use super::colwrite::{check_not_null, native_value, write_value_cell};
+use super::colwrite::{native_value, not_null, write_value_cell};
 use super::set::{SetClause, SetCol, apply_set, bind_set_list};
 use super::write::{Write, WritePlan};
 use crate::ast_util::single_part_ident;
@@ -12,7 +12,7 @@ use crate::catalog::Catalog;
 use crate::error::{GnitzSqlError, reject_if, unsupported_clause};
 use crate::exec::client_map::ClientMap;
 use crate::hir::RowsReply;
-use crate::ir::{BExpr, BoundExpr};
+use crate::ir::BExpr;
 use crate::names::extract_object_name;
 use crate::rules::{ClassWant, column_names, require_class, require_column};
 use crate::validate::{QueryEnvelope, reject_unhonored_query_clauses};
@@ -85,21 +85,21 @@ pub(super) fn plan_insert(insert: &Insert, cat: &dyn Catalog, in_txn: bool) -> R
         CTX,
         "multi-table INSERT (ALL/FIRST)",
     )?;
+    let Some(source) = source else {
+        return Err(GnitzSqlError::rejected("INSERT without VALUES not supported"));
+    };
     // The `source` is a full `Query`, whose envelope an INSERT honors none of.
-    if let Some(src) = source {
-        reject_unhonored_query_clauses(src, QueryEnvelope::Bare, CTX)?;
-    }
+    let body = reject_unhonored_query_clauses(source, QueryEnvelope::Bare, CTX)?;
 
     let table_name = match table {
         TableObject::TableName(obj_name) => extract_object_name(obj_name, cat.schema_name(), CTX)?,
         _ => return Err(unsupported_clause(CTX, "a table function target")),
     };
-    let values = match source.as_deref().map(|q| &*q.body) {
-        None => return Err(GnitzSqlError::rejected("INSERT without VALUES not supported")),
+    let values = match body {
         // Inert MySQL spellings of `VALUES (…)`: `VALUES ROW(…)` and `VALUE (…)`
         // parse to the same `rows`, so the row inserted is identical.
-        Some(SetExpr::Values(Values { rows, explicit_row: _, value_keyword: _ })) => rows,
-        Some(_) => {
+        SetExpr::Values(Values { rows, explicit_row: _, value_keyword: _ }) => rows,
+        _ => {
             return Err(GnitzSqlError::rejected(
                 "INSERT only supports VALUES (not INSERT INTO ... SELECT)",
             ));
@@ -220,8 +220,8 @@ fn validate_conflict_target(target: Option<&ConflictTarget>, schema: &Schema) ->
 /// The VALUES rows as a batch of `target`, each at weight +1. `columns` names the
 /// column each value of a row lands in; without a list a row supplies every
 /// visible column but a SERIAL one, in schema order. A column no value lands in is
-/// written NULL — gnitz has no column DEFAULTs, and `check_not_null` catches the
-/// rest. A SERIAL key is planned as 0, for the keys reserved at execute to
+/// written NULL — gnitz has no column DEFAULTs, and a NOT NULL column refuses
+/// it. A SERIAL key is planned as 0, for the keys reserved at execute to
 /// replace.
 fn values_batch(
     values: &[Parens<Vec<Expr>>],
@@ -257,13 +257,6 @@ fn values_batch(
         }
     }
     let expected = slot_of.iter().flatten().count();
-    // VALUES slot → the column it is assigned into.
-    let mut col_of = vec![0; expected];
-    for (ci, slot) in slot_of.iter().enumerate() {
-        if let Some(s) = slot {
-            col_of[*s] = ci;
-        }
-    }
     // The PK columns a row writes, in PK-list order.
     let written_key: &[u32] = if serial_ci.is_some() { &[] } else { schema.pk_cols() };
     if let Some(&pi) = written_key.iter().find(|&&pi| slot_of[pi as usize].is_none()) {
@@ -272,10 +265,6 @@ fn values_batch(
             schema.columns()[pi as usize].name
         )));
     }
-    // What a column the list left out reads as.
-    let null: BoundExpr = BExpr::LitNull;
-    // One bound cell per VALUES slot, reused across rows.
-    let mut cells: Vec<BoundExpr> = Vec::new();
     let mut rows = ZSetBatch::with_capacity(schema, values.len());
 
     for row in values {
@@ -296,17 +285,23 @@ fn values_batch(
                 hint
             )));
         }
-        cells.clear();
-        for (e, &ci) in row.iter().zip(&col_of) {
-            cells.push(bind_constant_into(e, Some(&schema.columns()[ci]))?);
-        }
-        // Read off the *bound* constant, so `+NULL` is the NULL it spells.
-        let cell_of = |ci: usize| slot_of[ci].map_or(&null, |s| &cells[s]);
+        // Column `ci`'s value, bound as a constant of its type; a column the
+        // list left out reads NULL, which a NOT NULL column (every key column
+        // is one) refuses. Tested *bound*, so `+NULL` is the NULL it spells.
+        let cell = |ci: usize| {
+            let def = &schema.columns()[ci];
+            let cell = match slot_of[ci] {
+                Some(s) => bind_constant_into(&row[s], Some(def))?,
+                None => BExpr::LitNull,
+            };
+            match cell {
+                BExpr::LitNull if !def.is_nullable => Err(not_null(def)),
+                cell => Ok(cell),
+            }
+        };
         let mut natives = [0u128; gnitz_wire::MAX_PK_COLUMNS];
         for (k, &pi) in written_key.iter().enumerate() {
-            let (def, cell) = (&schema.columns()[pi as usize], cell_of(pi as usize));
-            check_not_null(def, matches!(cell, BExpr::LitNull))?;
-            natives[k] = native_value(cell, def)?;
+            natives[k] = native_value(&cell(pi as usize)?, &schema.columns()[pi as usize])?;
         }
         let mut out = rows.builder();
         out.begin_row_natives(&natives[..schema.pk_cols().len()], 1);
@@ -317,14 +312,10 @@ fn values_batch(
                 out.put_zero();
                 continue;
             }
-            let cell = cell_of(ci);
-            let is_null = matches!(cell, BExpr::LitNull);
-            check_not_null(col_def, is_null)?;
-            if is_null {
-                out.put_null();
-            } else {
-                out.put_cell(|cell_bytes, heap| write_value_cell(cell_bytes, heap, col_def, cell))?;
-            }
+            match cell(ci)? {
+                BExpr::LitNull => out.put_null(),
+                cell => out.put_cell(|cell_bytes, heap| write_value_cell(cell_bytes, heap, col_def, &cell))?,
+            };
         }
     }
     Ok(rows)

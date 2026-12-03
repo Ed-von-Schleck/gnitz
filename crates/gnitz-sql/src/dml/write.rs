@@ -1,7 +1,8 @@
 //! Every write verb as one of two primitives: a push of the VALUES rows (a
 //! plain INSERT, blind but for its key check under a savepoint, which no
 //! write depends on), or a read-modify-write — a read of the target whose rows
-//! are rewritten and pushed as an upsert (UPDATE, DELETE, INSERT … ON CONFLICT).
+//! are rewritten and pushed as an upsert (UPDATE, DELETE, INSERT … ON CONFLICT,
+//! and TRUNCATE, which reads every key of each table it empties).
 //! The read is a WHERE's or the VALUES keys'; the rewrite is fixed by whether
 //! there is a SET list:
 //!
@@ -10,13 +11,14 @@
 //! | WHERE        | DELETE: retract the held keys  | UPDATE: the held rows rewritten           |
 //! | VALUES' keys | DO NOTHING: the unheld rows    | DO UPDATE: the unheld rows + held rewritten |
 //!
-//! Planning (`plan_insert`, `plan_update`, `plan_delete`) reads only the
+//! Planning (`plan_insert`, `plan_update`, `plan_delete`, `plan_truncate`) reads only the
 //! catalog, so a refused statement issues no request and consumes no SERIAL id;
 //! [`execute_write`] runs what was planned.
 
 use super::insert::{plan_insert, resolve_conflicts, serial_keys};
 use super::mutate::{plan_delete, plan_update};
 use super::set::{SetCol, apply_set};
+use super::truncate::plan_truncate;
 use crate::SqlResult;
 use crate::catalog::Catalog;
 use crate::error::GnitzSqlError;
@@ -25,7 +27,6 @@ use crate::rules::column_names;
 use gnitz_core::{ClientError, GnitzClient, RelDescriptor, RelName, RmwRead, ScanReply, ZSetBatch};
 use gnitz_wire::{KeyClash, ReadBound, RelClass, WireConflictMode, pk_violation};
 use gnitz_zset::algebra::pk_firsts;
-use rustc_hash::FxHashSet;
 use sqlparser::ast::Statement;
 use std::sync::Arc;
 
@@ -57,16 +58,20 @@ pub(super) enum Write {
     },
     /// The keys the WHERE reads, retracted.
     Delete { bound: ReadBound, predicate: Vec<u8> },
+    /// Every row of `target` and of each of `also`, retracted
+    /// ([`GnitzClient::truncate`]).
+    Truncate { also: Vec<Arc<RelDescriptor>> },
 }
 
-/// Plan an INSERT, UPDATE or DELETE; `in_txn` when it would be buffered in an
-/// open transaction.
+/// Plan an INSERT, UPDATE, DELETE or TRUNCATE; `in_txn` when it would be
+/// buffered in an open transaction.
 pub(crate) fn plan_write(stmt: &Statement, cat: &dyn Catalog, in_txn: bool) -> Result<WritePlan, GnitzSqlError> {
     match stmt {
         Statement::Insert(insert) => plan_insert(insert, cat, in_txn),
         Statement::Update(update) => plan_update(update, cat),
         Statement::Delete(del) => plan_delete(del, cat),
-        _ => unreachable!("dispatch routes only INSERT, UPDATE and DELETE here"),
+        Statement::Truncate(t) => plan_truncate(t, cat),
+        _ => unreachable!("dispatch routes only INSERT, UPDATE, DELETE and TRUNCATE here"),
     }
 }
 
@@ -82,7 +87,8 @@ pub(crate) async fn execute_write(client: &mut GnitzClient, plan: WritePlan) -> 
         let keys = serial_keys(client.reserve_serial_ids(&target, n as u64).await?, n, schema)?;
         rows.rewrite(|w| w.pk_mut().copy_from_slice(&keys));
     }
-    let (tag, count) = match write {
+    let affected = |tag, count| SqlResult::RowsAffected { tag, count };
+    Ok(match write {
         Write::Insert { name, rows, returning } => {
             // Only a savepoint can recover from a refusal before COMMIT, so
             // only under one is the read worth its request. SERIAL keys are fresh.
@@ -102,7 +108,7 @@ pub(crate) async fn execute_write(client: &mut GnitzClient, plan: WritePlan) -> 
             let Some(mut map) = returning else {
                 let count = rows.len();
                 client.push(&*target, rows, mode).await?;
-                return Ok(SqlResult::RowsAffected { tag: "INSERT", count });
+                return Ok(affected("INSERT", count));
             };
             // Computed before the push: an evaluation error in an item refuses
             // the statement, which then writes nothing.
@@ -114,7 +120,7 @@ pub(crate) async fn execute_write(client: &mut GnitzClient, plan: WritePlan) -> 
                 Some(batch) => batch,
                 None => map.passthrough(Arc::unwrap_or_clone(rows)),
             };
-            return Ok(SqlResult::Rows(ScanReply { batch, lsn: None }));
+            SqlResult::Rows(ScanReply { batch, lsn: None })
         }
         Write::Upsert { rows, mut set } => {
             let read = RmwRead {
@@ -127,7 +133,7 @@ pub(crate) async fn execute_write(client: &mut GnitzClient, plan: WritePlan) -> 
             let count = client
                 .read_modify_write(read, |held| resolve_conflicts(rows, held, set.as_deref_mut()))
                 .await?;
-            ("INSERT", count)
+            affected("INSERT", count)
         }
         Write::Update { bound, predicate, mut set } => {
             let read = RmwRead {
@@ -140,12 +146,16 @@ pub(crate) async fn execute_write(client: &mut GnitzClient, plan: WritePlan) -> 
             let count = client
                 .read_modify_write(read, |held| apply_set(&mut set, held, None))
                 .await?;
-            ("UPDATE", count)
+            affected("UPDATE", count)
         }
         // Inside a transaction its cascades are applied here, as PostgreSQL does.
-        Write::Delete { bound, predicate } => ("DELETE", client.delete_where(&target, bound, predicate).await?),
-    };
-    Ok(SqlResult::RowsAffected { tag, count })
+        Write::Delete { bound, predicate } => affected("DELETE", client.delete_where(&target, bound, predicate).await?),
+        Write::Truncate { also } => {
+            let tables: Vec<&RelDescriptor> = std::iter::once(&target).chain(&also).map(|t| &**t).collect();
+            client.truncate(tables).await?;
+            SqlResult::Ddl { tag: "TRUNCATE TABLE" }
+        }
+    })
 }
 
 /// Refuse a plain INSERT of `rows` into `target`, named `name`, whose VALUES
@@ -174,19 +184,22 @@ async fn refuse_held_keys(
         )))
     };
     let view = rows.view();
-    let firsts = pk_firsts(&view);
-    if firsts.repeats() {
-        // The first run of first rows ends at the first repeat.
+    let keys = rows.pk_keys();
+    if keys.len() < view.len() {
+        // A key repeats; the first run of first rows ends at the first repeat.
+        let firsts = pk_firsts(&view);
         return Err(refusal(view.get_pk_bytes(firsts.keep[0].1), KeyClash::InBatch));
     }
-    let keys = || (0..view.len()).map(|row| view.get_pk_bytes(row));
-    let held = client.txn_held_keys(target, rows.pk_keys()).await?;
+    let held = client.txn_held_keys(target, keys).await?;
     if held.is_empty() {
         return Ok(());
     }
-    let stride = schema.layout().pk_stride();
-    let held: FxHashSet<&[u8]> = held.view().pk().chunks_exact(stride).collect();
-    match keys().find(|pk| held.contains(pk)) {
+    // The key refused is the first held in VALUES order.
+    let held = held.pk_keys();
+    match (0..view.len())
+        .map(|row| view.get_pk_bytes(row))
+        .find(|pk| held.contains(pk))
+    {
         Some(pk) => Err(refusal(pk, KeyClash::Committed)),
         None => Ok(()),
     }

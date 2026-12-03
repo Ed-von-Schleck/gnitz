@@ -151,9 +151,6 @@ pub(crate) struct FoldPieces {
 pub(crate) struct SetFolds {
     /// The workers' partial reply.
     pub(crate) reply: Arc<Schema>,
-    /// The group columns the workers' fold groups by, ahead of the DISTINCT
-    /// arguments.
-    pub(crate) keys: usize,
     /// The fold of the merged partials onto the groups.
     pub(crate) fold: GroupAggs,
 }
@@ -421,7 +418,7 @@ fn set_fold(src: &Frame, pre: &[ProjEntry], groups: &[ColId], aggs: &[AggCol]) -
         reduce_schema: input.schema,
         maps,
         agg,
-        sets: Some(SetFolds { reply: reply.schema, keys, fold }),
+        sets: Some(SetFolds { reply: reply.schema, fold }),
         groups: partial,
     })
 }

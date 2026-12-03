@@ -665,6 +665,9 @@ fn for_update_plans_the_read_it_locks() {
             "SELECT * FROM t AS a ORDER BY w LIMIT 2",
         ),
         ("SELECT w FROM t FOR UPDATE OF t FOR UPDATE", "SELECT w FROM t"),
+        // An OF names its relation as a qualifier does, ignoring case.
+        ("SELECT w FROM T FOR UPDATE OF t", "SELECT w FROM t"),
+        ("SELECT w FROM t AS A FOR UPDATE OF a", "SELECT w FROM t"),
     ] {
         let locking = read(&cat, sql).unwrap_or_else(|e| panic!("`{sql}`: {e:?}"));
         let plain = read(&cat, plain).unwrap_or_else(|e| panic!("`{plain}`: {e:?}"));
@@ -772,6 +775,10 @@ fn a_read_the_planner_rejects_names_its_rule() {
         (
             "SELECT id FROM t AS a FOR UPDATE OF t",
             "relation \"t\" in FOR UPDATE clause not found in FROM clause",
+        ),
+        (
+            "SELECT 1 AS one FOR UPDATE OF u",
+            "relation \"u\" in FOR UPDATE clause not found in FROM clause",
         ),
         (
             "SELECT id FROM t FOR UPDATE OF sn.t",

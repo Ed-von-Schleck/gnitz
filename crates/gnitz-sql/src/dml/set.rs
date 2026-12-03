@@ -201,24 +201,17 @@ pub(super) fn apply_set(
                     if def.ty.tc.is_german_string() && matches!(scope, Scope::Excluded) {
                         w.rebase_string_col(pi, Heap::Plain(b.blob()), StringDest::Placed(None));
                     }
-                    w.set_null_bits(pi, (0..w.rows()).map(|r| (r, null_word_get(b.get_null_word(r), *src))));
+                    w.set_null_bits(pi, b.null_words().map(|n| null_word_get(n, *src)).enumerate());
                 });
             }
             SetRhs::Expr { scope, ev, src } => new.rewrite(|w| {
-                w.col_mut(pi).fill(0);
                 w.set_null_bits(pi, (0..w.rows()).map(|r| (r, false)));
                 ev.write_slot(&scoped(*scope).view(), w, pi, def.ty.tc)
                     .map_err(|r| refused(def, *src, r))
             })?,
         }
     }
-    // Bit `pi` set where some rewritten row is NULL in column `pi`.
-    let any_null = new.view().null_words().fold(0, |acc, w| acc | w);
-    for (pi, ci, def) in schema.payload_columns() {
-        if set.iter().any(|a| a.ci == ci) {
-            check_not_null(def, null_word_get(any_null, pi))?;
-        }
-    }
+    check_not_null(&new)?;
     if set.iter().any(|a| (schema.columns()[a.ci].ty.tc).is_german_string()) {
         new = ZSetBatch::of(schema, new.into_batch().trimmed());
     }
