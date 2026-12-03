@@ -29,8 +29,9 @@ use gnitz_fuzz::seed::{Frame, SEEDS_ENV, Seed, Seeds};
 use gnitz_store::read::Probe;
 use gnitz_store::relation::{RelationKind, Snapshot};
 use gnitz_wire::multi_frame::{PushTxnItem, ScanItem, decode_scan_multi, encode_ddl_txn, encode_push_txn};
-use gnitz_wire::{ControlHeader, PkKeys, ReadSpec, append_frame};
+use gnitz_wire::{ControlHeader, ReadSpec, append_frame};
 use gnitz_zset::repr::{Batch, BatchBuilder, MemBatch};
+use gnitz_zset::schema::pk_keys;
 
 #[test]
 fn traffic_fuzz() {
@@ -144,7 +145,8 @@ impl Session {
             ClientVerb::AllocIds => drop(self.cat.reserve_catalog_ids(ctrl.hdr.arg0, &mut |_, _| Ok(()))),
             // One process is both the master and its worker: an origin
             // publishes every store, so its one pin holds what both would.
-            ClientVerb::SnapshotOpen => {
+            // A follower's bootstrap pins as a snapshot does.
+            ClientVerb::SnapshotOpen | ClientVerb::ReplOpen => {
                 self.last_snapshot += 1;
                 self.snapshots.insert(self.last_snapshot, self.cat.registry.pin());
             }
@@ -161,7 +163,11 @@ impl Session {
             | ClientVerb::AllocSerialRange
             | ClientVerb::DeltaPoll
             | ClientVerb::SyncPushed
-            | ClientVerb::Backup => {}
+            | ClientVerb::Backup
+            | ClientVerb::ReplPoll
+            | ClientVerb::ReplStatus => {}
+            // A server that follows no primary refuses it.
+            ClientVerb::Promote => {}
         }
     }
 
@@ -217,14 +223,13 @@ impl Session {
             return false;
         }
         let stride = batches[0].schema().pk_stride();
-        let mut keys: Vec<&[u8]> = batches.iter().flat_map(|b| b.pk().chunks(stride)).collect();
-        keys.sort_unstable();
-        if keys.windows(2).any(|w| w[0] == w[1]) {
+        let keys = pk_keys(stride, batches.iter().flat_map(|b| b.pk().chunks_exact(stride)));
+        if keys.len() < batches.iter().map(MemBatch::len).sum() {
             return false;
         }
         self.cat
             .registry
-            .probe(tid, Probe::Pk { read: 0 }, PkKeys::from_sorted(stride, keys.concat()))
+            .probe(tid, Probe::Pk { read: 0 }, keys)
             .is_ok_and(|held| held.is_empty())
     }
 
