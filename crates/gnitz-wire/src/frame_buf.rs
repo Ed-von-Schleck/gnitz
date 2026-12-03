@@ -23,25 +23,23 @@ use std::sync::{Mutex, PoisonError};
 use crate::MAX_FRAME_PAYLOAD;
 
 /// The smallest buffer the pool takes back or hands out.
-pub const POOL_MIN_BYTES: usize = 1 << 20;
+pub(crate) const POOL_MIN_BYTES: usize = 1 << 20;
 
-/// Capacity the pool holds while no one uses it: two of the largest frame
-/// payload, the frames of a two-frame reply or a request's frame and its
-/// reply's. Taking a buffer back that would pass it drops the oldest held first.
-pub const POOL_BYTES: usize = 2 * MAX_FRAME_PAYLOAD;
+/// The most capacity the pool holds: two of the largest frame payload, the
+/// frames of a two-frame reply or a request's frame and its reply's. Taking a
+/// buffer back that would pass it drops the oldest held first.
+pub(crate) const POOL_BYTES: usize = 2 * MAX_FRAME_PAYLOAD;
 
 struct Pool {
     /// Oldest first.
     bufs: Vec<Vec<u8>>,
-    /// The capacities of `bufs`, summed.
-    bytes: usize,
     /// The live [`Use`]s; the pool holds nothing while there are none.
     users: usize,
 }
 
 impl Pool {
     const fn new() -> Self {
-        Pool { bufs: Vec::new(), bytes: 0, users: 0 }
+        Pool { bufs: Vec::new(), users: 0 }
     }
 
     /// The smallest held buffer that [`fits`] `need`.
@@ -49,29 +47,28 @@ impl Pool {
         let (i, _) = (self.bufs.iter().enumerate())
             .filter(|(_, b)| fits(b.capacity(), need))
             .min_by_key(|(_, b)| b.capacity())?;
-        let buf = self.bufs.remove(i);
-        self.bytes -= buf.capacity();
-        Some(buf)
+        Some(self.bufs.remove(i))
     }
 
     /// Add `buf`, emptied, of a capacity in `POOL_MIN_BYTES..=POOL_BYTES`,
-    /// returning what to free: the oldest held past [`POOL_BYTES`], or `buf`
-    /// itself while the pool has no users.
+    /// returning what [`Self::shed`] then lets go of.
     fn hold(&mut self, mut buf: Vec<u8>) -> Vec<Vec<u8>> {
-        if self.users == 0 {
-            return vec![buf];
-        }
-        let cap = buf.capacity();
         buf.clear();
-        let mut evict = 0;
-        while self.bytes + cap > POOL_BYTES {
-            self.bytes -= self.bufs[evict].capacity();
-            evict += 1;
-        }
-        let evicted = self.bufs.drain(..evict).collect();
         self.bufs.push(buf);
-        self.bytes += cap;
-        evicted
+        self.shed()
+    }
+
+    /// The oldest held, taken out until the rest is within [`POOL_BYTES`],
+    /// or all of them while the pool has no users: what to free.
+    fn shed(&mut self) -> Vec<Vec<u8>> {
+        let bound = if self.users == 0 { 0 } else { POOL_BYTES };
+        let mut held: usize = self.bufs.iter().map(Vec::capacity).sum();
+        let mut n = 0;
+        while held > bound {
+            held -= self.bufs[n].capacity();
+            n += 1;
+        }
+        self.bufs.drain(..n).collect()
     }
 }
 
@@ -91,7 +88,7 @@ fn fits(capacity: usize, need: usize) -> bool {
 /// on, `len` rounded up past the next eighth of its power of two, so it has
 /// room for at least a sixteenth more; never more than [`MAX_FRAME_PAYLOAD`]
 /// unless `len` is. Below the pool's floor, `len` itself.
-pub fn size_class(len: usize) -> usize {
+pub(crate) fn size_class(len: usize) -> usize {
     if len < POOL_MIN_BYTES {
         return len;
     }
@@ -147,7 +144,7 @@ fn grow(out: &mut Vec<u8>, additional: usize) {
 /// Give `buf` back. One under [`POOL_MIN_BYTES`] or over [`POOL_BYTES`] is
 /// freed instead.
 #[inline]
-pub fn recycle(buf: Vec<u8>) {
+fn recycle(buf: Vec<u8>) {
     if (POOL_MIN_BYTES..=POOL_BYTES).contains(&buf.capacity()) {
         let freed = pool().hold(buf);
         // Unmapped outside the lock.
@@ -178,19 +175,14 @@ impl Drop for Use {
     fn drop(&mut self) {
         let mut pool = pool();
         pool.users -= 1;
-        let freed = if pool.users == 0 {
-            pool.bytes = 0;
-            std::mem::take(&mut pool.bufs)
-        } else {
-            Vec::new()
-        };
+        let freed = pool.shed();
         drop(pool);
         drop(freed);
     }
 }
 
 /// A received frame's payload, its buffer given back to the pool on drop.
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct FrameBuf(Vec<u8>);
 
 /// One whole frame payload as the [`Deframer`] hands it out: borrowed where

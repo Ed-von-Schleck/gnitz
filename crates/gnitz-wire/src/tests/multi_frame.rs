@@ -68,7 +68,7 @@ fn sub(id: u64) -> SubId {
 
 /// The items of a `DELTA_POLL` body under a prologue keeping none.
 fn delta_items(body: &[u8]) -> Result<Vec<DeltaPollItem<'_>>, String> {
-    decode_delta_poll(body, &ControlHeader::naming(ClientVerb::DeltaPoll, 0.into(), 0)).map(|p| p.items)
+    decode_delta_poll(body, &ControlHeader::prologue(ClientVerb::DeltaPoll, 0)).map(|(items, _)| items)
 }
 
 /// Peek `frame`'s prologue — it carries only its verb, and its body starts right
@@ -187,16 +187,14 @@ fn a_kept_delta_poll_carries_its_first_id_in_the_prologue() {
     let frame = encoded(|out| encode_delta_poll(out, &views, Some(sub(1_500))));
     let ctrl = peek_control_block(&frame).unwrap();
     assert_eq!(ctrl.client_verb(), Ok(ClientVerb::DeltaPoll));
-    assert_eq!(ctrl.hdr, ControlHeader::naming(ClientVerb::DeltaPoll, 0.into(), 1_500));
+    assert_eq!(ctrl.hdr, ControlHeader::prologue(ClientVerb::DeltaPoll, 1_500));
     let poll = decode_delta_poll(&frame[ctrl.body.clone()], &ctrl.hdr).unwrap();
-    assert_eq!(poll.items, views.to_vec());
-    let kept = poll.kept().expect("a kept poll");
-    assert_eq!(kept.collect::<Vec<_>>(), [sub(1_500), sub(1_501)]);
+    assert_eq!(poll, (views.to_vec(), Some(sub(1_500))));
 
     let unkept = encoded(|out| encode_delta_poll(out, &views, None));
     let ctrl = peek_control_block(&unkept).unwrap();
     let poll = decode_delta_poll(&unkept[ctrl.body.clone()], &ctrl.hdr).unwrap();
-    assert!(poll.kept().is_none());
+    assert_eq!(poll, (views.to_vec(), None));
 }
 
 /// A kept poll whose last id would run past `u64::MAX` is refused; one ending
@@ -207,8 +205,9 @@ fn a_kept_delta_poll_refuses_ids_past_the_last() {
         let views: Vec<_> = (1..=n).map(|v| item(v, 0, 1)).collect();
         let frame = encoded(|out| encode_delta_poll(out, &views, Some(sub(first))));
         let ctrl = peek_control_block(&frame).unwrap();
-        let poll = decode_delta_poll(&frame[ctrl.body.clone()], &ctrl.hdr)?;
-        Ok::<_, String>(poll.kept().expect("a kept poll").collect::<Vec<_>>())
+        let (items, keep) = decode_delta_poll(&frame[ctrl.body.clone()], &ctrl.hdr)?;
+        let first = keep.expect("a kept poll");
+        Ok::<_, String>((0..items.len()).map(|i| kept_as(first, i)).collect::<Vec<_>>())
     };
     assert_eq!(decode(1, u64::MAX), Ok(vec![sub(u64::MAX)]));
     let err = decode(2, u64::MAX).unwrap_err();

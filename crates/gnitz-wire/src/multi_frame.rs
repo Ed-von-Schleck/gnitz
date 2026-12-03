@@ -4,7 +4,7 @@
 //! A frame is a prologue header naming the verb (`target_id = 0`), then items to
 //! the end of the frame, each a control frame of that verb. A `DELTA_POLL`'s
 //! prologue `arg0` is the first subscription id its items are kept under
-//! ([`DeltaPoll::keep`]), and a `PUSH_TXN` spanning several frames sets
+//! ([`kept_as`]), and a `PUSH_TXN` spanning several frames sets
 //! `continuation` on each prologue but its last; every other prologue field is
 //! zero, which [`DecodedControl::client_verb`] checks. The sections each verb's items
 //! carry are [`decode_items`]'s to check.
@@ -30,7 +30,7 @@
 use crate::control::{frame_head, read_control};
 use crate::region::Regions;
 use crate::{
-    CTRL_HEADER_SIZE, ClientVerb, ControlHeader, DecodedControl, Reader, SysFamily, Target, WireConflictMode, Writer,
+    CTRL_HEADER_SIZE, ClientVerb, ControlHeader, DecodedControl, Reader, SysFamily, Target, WireConflictMode,
     append_frame,
 };
 use std::fmt;
@@ -80,16 +80,10 @@ pub struct PushTxnItem<'a> {
     pub data: Regions<'a>,
 }
 
-/// Append the prologue of a multi-item `verb` frame to `out`: `arg0` as given,
-/// every other field zero.
-fn prologue(out: &mut Vec<u8>, verb: ClientVerb, arg0: u64) {
-    append_frame(out, &ControlHeader::naming(verb, Target::from(0), arg0), &[], None);
-}
-
 /// Append a `PUSH_TXN` frame of one frame to `out`, without the 4-byte frame
 /// length prefix.
 pub fn encode_push_txn(out: &mut Vec<u8>, items: &[PushTxnItem<'_>]) {
-    prologue(out, ClientVerb::PushTxn, 0);
+    append_frame(out, &ControlHeader::prologue(ClientVerb::PushTxn, 0), &[], None);
     for it in items {
         let mut hdr = ControlHeader::naming(ClientVerb::PushTxn, it.target, 0);
         hdr.flags.conflict_mode = it.conflict_mode;
@@ -101,7 +95,7 @@ pub fn encode_push_txn(out: &mut Vec<u8>, items: &[PushTxnItem<'_>]) {
 /// Append a `DDL_TXN` frame to `out`: one item per system family, named by its
 /// table id alone, its block in `rows`.
 pub fn encode_ddl_txn<'a>(out: &mut Vec<u8>, families: impl IntoIterator<Item = (SysFamily, Regions<'a>)>) {
-    prologue(out, ClientVerb::DdlTxn, 0);
+    append_frame(out, &ControlHeader::prologue(ClientVerb::DdlTxn, 0), &[], None);
     for (family, data) in families {
         let hdr = ControlHeader::naming(ClientVerb::DdlTxn, family.into(), 0);
         append_frame(out, &hdr, &[], Some(&data[..]));
@@ -137,6 +131,7 @@ pub struct Items<'a> {
 impl Iterator for Items<'_> {
     type Item = Result<DecodedControl, String>;
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         if self.r.remaining() == 0 {
             return None;
@@ -170,7 +165,7 @@ pub struct ScanItem<'a> {
 /// Append a `SCAN_MULTI` frame to `out`, without the 4-byte frame length
 /// prefix.
 pub fn encode_scan_multi(out: &mut Vec<u8>, scans: &[ScanItem<'_>]) {
-    prologue(out, ClientVerb::ScanMulti, 0);
+    append_frame(out, &ControlHeader::prologue(ClientVerb::ScanMulti, 0), &[], None);
     for s in scans {
         let hdr = ControlHeader::naming(ClientVerb::ScanMulti, s.target, s.reply_layout);
         append_frame(out, &hdr, s.spec, None);
@@ -189,9 +184,6 @@ pub fn decode_scan_multi(body: &[u8]) -> Result<Vec<ScanItem<'_>>, String> {
         })
         .collect()
 }
-
-/// Bytes [`DeltaCursor::write_opt`] writes: two words.
-const DELTA_CURSOR_BYTES: usize = 16;
 
 /// A delta-feed position, held by the client alone: the boot, relation and
 /// spec its rounds belong to (`tag`), and the last round of the view it covers
@@ -213,14 +205,14 @@ impl DeltaCursor {
         (self.tag, self.tick.get())
     }
 
-    /// Write `cursor` as the words it is carried in: its tag, then its tick,
-    /// both zero for none.
-    pub fn write_opt(w: &mut Writer, cursor: Option<Self>) {
+    /// `cursor` as the words it is carried in: its tag, then its tick, both
+    /// zero for none.
+    pub fn to_words(cursor: Option<Self>) -> [u8; 16] {
         let (tag, tick) = cursor.map_or((0, 0), Self::pair);
-        w.u64(tag).u64(tick);
+        (u128::from(tick) << 64 | u128::from(tag)).to_le_bytes()
     }
 
-    /// [`Self::write_opt`]'s inverse.
+    /// [`Self::to_words`]'s inverse.
     pub fn read_opt(r: &mut Reader) -> Result<Option<Self>, String> {
         let (tag, tick) = (r.u64()?, r.u64()?);
         Ok(Self::from_pair(tag, tick))
@@ -274,16 +266,16 @@ impl fmt::Display for SubId {
 /// Append a `DELTA_POLL` frame to `out`, without the 4-byte frame length
 /// prefix. Item `i` is kept as the subscription [`kept_as`]`(keep, i)`.
 pub fn encode_delta_poll(out: &mut Vec<u8>, views: &[DeltaPollItem<'_>], keep: Option<SubId>) {
-    prologue(out, ClientVerb::DeltaPoll, keep.map_or(0, SubId::get));
+    let head = ControlHeader::prologue(ClientVerb::DeltaPoll, keep.map_or(0, SubId::get));
+    append_frame(out, &head, &[], None);
     for v in views {
         // The blob is the cursor's two words, then the spec.
-        let blob_len = DELTA_CURSOR_BYTES + v.spec.len();
+        let from = DeltaCursor::to_words(v.from);
+        let blob_len = from.len() + v.spec.len();
         crate::frame_buf::reserve(out, CTRL_HEADER_SIZE + blob_len);
         let hdr = ControlHeader::naming(ClientVerb::DeltaPoll, v.view, v.reply_layout);
         out.extend_from_slice(&frame_head(&hdr, blob_len, false));
-        let (tag, tick) = v.from.map_or((0, 0), DeltaCursor::pair);
-        out.extend_from_slice(&tag.to_le_bytes());
-        out.extend_from_slice(&tick.to_le_bytes());
+        out.extend_from_slice(&from);
         out.extend_from_slice(v.spec);
     }
 }
@@ -308,28 +300,14 @@ pub fn decode_held(blob: &[u8]) -> Result<Vec<SubId>, String> {
         .collect()
 }
 
-/// A decoded `DELTA_POLL`: its items, and the first subscription id it keeps
-/// them under.
-#[derive(Debug)]
-pub struct DeltaPoll<'a> {
-    pub items: Vec<DeltaPollItem<'a>>,
-    /// The prologue's `arg0`; `None` for a poll that keeps none.
-    pub keep: Option<SubId>,
-}
-
-impl DeltaPoll<'_> {
-    /// The subscription id each item is kept as, in item order; `None` for a
-    /// poll that keeps none.
-    pub fn kept(&self) -> Option<impl Iterator<Item = SubId> + use<>> {
-        let n = self.items.len();
-        self.keep.map(|first| (0..n).map(move |i| kept_as(first, i)))
-    }
-}
-
-/// Decode the item list `body` of a `DELTA_POLL` frame under `prologue`. View
-/// id `0` is refused: it is the id of a fault ending the request. So is a poll
-/// whose kept ids would run past `u64::MAX`.
-pub fn decode_delta_poll<'a>(body: &'a [u8], prologue: &ControlHeader) -> Result<DeltaPoll<'a>, String> {
+/// Decode the item list `body` of a `DELTA_POLL` frame under `prologue`: what
+/// [`encode_delta_poll`] was given, its items and the first subscription id
+/// they are kept under. View id `0` is refused: it is the id of a fault ending
+/// the request. So is a poll whose kept ids would run past `u64::MAX`.
+pub fn decode_delta_poll<'a>(
+    body: &'a [u8],
+    prologue: &ControlHeader,
+) -> Result<(Vec<DeltaPollItem<'a>>, Option<SubId>), String> {
     let items = decode_items(body, 0..body.len(), ClientVerb::DeltaPoll)?
         .map(|c| {
             let c = c?;
@@ -357,7 +335,7 @@ pub fn decode_delta_poll<'a>(body: &'a [u8], prologue: &ControlHeader) -> Result
             items.len()
         ));
     }
-    Ok(DeltaPoll { items, keep })
+    Ok((items, keep))
 }
 
 #[cfg(test)]

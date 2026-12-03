@@ -51,6 +51,6 @@ fn request_codec_bench() {
     run("scan x1", &|out| encode_scan_multi(out, &scans[..1]), &scan);
     run("scan x4", &|out| encode_scan_multi(out, &scans), &scan);
     run("delta x4", &|out| encode_delta_poll(out, &polls, None), &|b, h| {
-        decode_delta_poll(b, h).unwrap().items.len()
+        decode_delta_poll(b, h).unwrap().0.len()
     });
 }

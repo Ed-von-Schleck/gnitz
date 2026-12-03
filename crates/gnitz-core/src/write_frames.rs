@@ -140,9 +140,9 @@ impl SpanningWrite {
         let start = out.len();
         let txn = self.verb == ClientVerb::PushTxn;
         if txn {
-            let mut prologue = ControlHeader::naming(ClientVerb::PushTxn, Target::from(0), 0);
-            prologue.flags.continuation = more;
-            append_frame(out, &prologue, &[], None);
+            let mut head = ControlHeader::prologue(ClientVerb::PushTxn, 0);
+            head.flags.continuation = more;
+            append_frame(out, &head, &[], None);
         }
         for chunk in &self.chunks[first..end] {
             let f = &self.families[chunk.family];

@@ -123,8 +123,7 @@ impl Drop for Charge {
 
 /// One complete inbound frame payload, charged to the inbound [`Budget`] for as
 /// long as it lives. The charge is the payload's length; its buffer, from
-/// [`gnitz_wire::frame_buf`]'s pool, may be up to twice that, and the pool's
-/// own bound caps the difference.
+/// [`gnitz_wire::frame_buf`]'s pool, is at most twice that.
 pub(crate) struct RecvBuf {
     buf: FrameBuf,
     charge: Charge,

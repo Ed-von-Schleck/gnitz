@@ -216,7 +216,7 @@ fn walk_frame(root: &[u8], frame: &[u8], ctrl: DecodedControl, anatomy: &mut Ana
         }
         ClientVerb::DeltaPoll => {
             let poll = attempt(root, anatomy, || {
-                multi_frame::decode_delta_poll(body, &ctrl.hdr).map(|p| p.items)
+                multi_frame::decode_delta_poll(body, &ctrl.hdr).map(|(items, _)| items)
             });
             for p in poll.unwrap_or_default() {
                 attempt(root, anatomy, || ReadSpec::decode(p.spec));

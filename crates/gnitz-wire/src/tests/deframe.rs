@@ -1,10 +1,12 @@
 use super::*;
 
-/// One `feed` over `src`: the payload, borrowed where it was handed out in place.
-fn feed_one<'s>(d: &mut Deframer, src: &mut &'s [u8]) -> Option<FrameBytes<'s>> {
-    d.feed(src, |_| Ok::<_, FrameLenError>(()))
-        .expect("no refusal")
-        .map(|(b, ())| b)
+/// One `feed` over `src`, admitting each frame at its length: the payload,
+/// borrowed where it was handed out in place, checked to come back with its own
+/// admission.
+fn feed_one<'s>(d: &mut Deframer<usize>, src: &mut &'s [u8]) -> Option<FrameBytes<'s>> {
+    let (p, admitted) = d.feed(src, Ok::<_, FrameLenError>).expect("no refusal")?;
+    assert_eq!(admitted, p.len(), "a frame comes back with its own admission");
+    Some(p)
 }
 
 /// A pipelined run split at every byte offset yields each frame exactly once,
@@ -38,12 +40,12 @@ fn a_pipelined_run_split_anywhere_yields_each_frame_once() {
             }
         }
         assert_eq!(got, payloads, "split={split}");
-        // Whole in the half that completed its prefix: the split falls neither
-        // between prefix and payload nor inside the payload.
+        // Whole in the half that completed its prefix: the split falls outside
+        // the payload's bytes.
         let whole: Vec<bool> = payloads
             .iter()
             .zip(&boundaries)
-            .map(|(p, &end)| split < end - p.len() || split >= end)
+            .map(|(p, &end)| !(end - p.len()..end).contains(&split))
             .collect();
         assert_eq!(borrowed, whole, "split={split}");
         assert!(!d.is_mid_frame(), "split={split}: nothing left buffered");
@@ -77,59 +79,27 @@ fn a_prefix_is_bounded_before_allocating() {
 
 const CARRY_BYTES: usize = 32 * 1024;
 
-/// A `Deframer` beside its carry, and the window it last handed out, driven one
-/// simulated read at a time.
-struct Feeder {
-    deframer: Deframer,
-    carry: Box<[MaybeUninit<u8>]>,
-    window: (*mut u8, usize),
-    frames: Vec<Vec<u8>>,
-}
-
-impl Feeder {
-    fn new() -> Feeder {
-        let mut f = Feeder {
-            deframer: Deframer::default(),
-            carry: Box::new_uninit_slice(CARRY_BYTES),
-            window: (std::ptr::null_mut(), 0),
-            frames: Vec::new(),
-        };
-        f.take_window();
-        f
-    }
-
-    /// Keep the next window's address and length, as an armed read does.
-    fn take_window(&mut self) {
-        let w = self.deframer.window(&mut self.carry);
-        self.window = (w.as_mut_ptr().cast(), w.len());
-    }
-
-    /// One read: hand the window as many of `bytes` as it takes. Returns how many.
-    fn read(&mut self, bytes: &[u8]) -> usize {
-        assert!(self.window.1 > 0, "a window is never zero-length");
-        let n = bytes.len().min(self.window.1);
-        // SAFETY: the window is `self.window.1 >= n` writable bytes the
-        // deframer handed out and nothing else holds.
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.window.0, n) };
+/// `wire` fed as whole reads, each into the window the deframer hands out over
+/// a carry: the frames, and the read count. Leaves nothing buffered.
+fn read_through_windows(mut wire: &[u8]) -> (Vec<Vec<u8>>, usize) {
+    let mut d = Deframer::default();
+    let mut carry = Box::new_uninit_slice(CARRY_BYTES);
+    let (mut frames, mut reads) = (Vec::new(), 0);
+    while !wire.is_empty() {
+        let w = d.window(&mut carry);
+        assert!(!w.is_empty(), "a window is never zero-length");
+        let n = wire.len().min(w.len());
+        w[..n].write_copy_of_slice(&wire[..n]);
+        wire = &wire[n..];
+        reads += 1;
         // SAFETY: `n` bytes were just written at the head of the window.
-        let mut src = unsafe { self.deframer.landed(&self.carry, n) };
-        while let Some(p) = feed_one(&mut self.deframer, &mut src) {
-            self.frames.push(p.to_vec());
+        let mut src = unsafe { d.landed(&carry, n) };
+        while let Some(p) = feed_one(&mut d, &mut src) {
+            frames.push(p.to_vec());
         }
-        self.take_window();
-        n
     }
-
-    /// Feed `wire` as whole reads until it is exhausted; returns the read count.
-    fn feed(&mut self, mut wire: &[u8]) -> usize {
-        let mut reads = 0;
-        while !wire.is_empty() {
-            let n = self.read(wire);
-            wire = &wire[n..];
-            reads += 1;
-        }
-        reads
-    }
+    assert!(!d.is_mid_frame());
+    (frames, reads)
 }
 
 /// A run of frames fed as whole reads costs the reads named, yields every frame
@@ -156,15 +126,12 @@ fn a_run_of_frames_costs_the_reads_it_needs() {
     for (payloads, reads) in cases {
         let at = payloads.iter().map(Vec::len).collect::<Vec<_>>();
         let wire: Vec<u8> = payloads.iter().flat_map(|p| framed(p)).collect();
-        let mut f = Feeder::new();
-        assert_eq!(f.feed(&wire), reads, "{at:?}");
-        assert_eq!(f.frames, payloads, "{at:?}");
-        assert!(!f.deframer.is_mid_frame(), "{at:?}");
+        assert_eq!(read_through_windows(&wire), (payloads, reads), "{at:?}");
     }
 }
 
 /// Opens a payload longer than the carry, so the next window lies in it.
-fn mid_large_payload() -> Deframer {
+fn mid_large_payload() -> Deframer<usize> {
     let mut d = Deframer::default();
     let prefix = frame_len_prefix(4 * CARRY_BYTES);
     assert!(feed_one(&mut d, &mut &prefix[..]).is_none());

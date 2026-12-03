@@ -181,15 +181,11 @@ impl Peer {
         let frame = self.expect_frame(what);
         let ctrl = peek_control_block(&frame).expect("a control header");
         assert_eq!(ctrl.hdr.flags.verb, Some(gnitz_wire::ClientVerb::DeltaPoll), "{what}");
-        let poll =
+        let (items, keep) =
             gnitz_wire::multi_frame::decode_delta_poll(&frame[ctrl.body.clone()], &ctrl.hdr).expect("a delta poll");
-        let kept = poll
-            .kept()
-            .unwrap_or_else(|| panic!("{what}: a poll keeping its views"));
-        poll.items
-            .iter()
-            .zip(kept)
-            .map(|(item, id)| (item.view.tid, id))
+        let first = keep.unwrap_or_else(|| panic!("{what}: a poll keeping its views"));
+        (items.iter().enumerate())
+            .map(|(i, item)| (item.view.tid, gnitz_wire::multi_frame::kept_as(first, i)))
             .collect()
     }
 

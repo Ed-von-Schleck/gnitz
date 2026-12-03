@@ -70,6 +70,12 @@ impl ControlHeader {
         }
     }
 
+    /// The prologue of a multi-item `verb` frame: `arg0` as given, every
+    /// other field zero.
+    pub fn prologue(verb: ClientVerb, arg0: u64) -> Self {
+        Self::naming(verb, Target::from(0), arg0)
+    }
+
     /// The relation a [`Self::naming`] header names.
     pub fn target(&self) -> Target {
         Target { tid: self.target_id, token: self.arg1 }

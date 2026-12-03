@@ -37,10 +37,7 @@ fn a_held_buffer_serves_requests_it_fits() {
         pool.take(2 * POOL_MIN_BYTES).map(|b| b.capacity()),
         Some(3 * POOL_MIN_BYTES)
     );
-    assert_eq!(
-        (held(&pool), pool.bytes),
-        (vec![4 * POOL_MIN_BYTES], 4 * POOL_MIN_BYTES)
-    );
+    assert_eq!(held(&pool), [4 * POOL_MIN_BYTES]);
 }
 
 /// Past its bound the pool frees the oldest it holds; with no users it holds
@@ -51,7 +48,6 @@ fn the_pool_holds_at_most_its_bound_and_only_while_used() {
     let big = POOL_BYTES / 2;
     hold_all(&mut pool, &[POOL_MIN_BYTES, big, big, 2 * POOL_MIN_BYTES]);
     assert_eq!(held(&pool), [big, 2 * POOL_MIN_BYTES]);
-    assert_eq!(pool.bytes, big + 2 * POOL_MIN_BYTES);
     let mut idle = Pool::new();
     let freed = idle.hold(Vec::with_capacity(POOL_MIN_BYTES));
     assert_eq!((freed.len(), held(&idle)), (1, vec![]));

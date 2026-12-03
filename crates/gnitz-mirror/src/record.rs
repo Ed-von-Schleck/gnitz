@@ -46,8 +46,8 @@ impl MirrorRecord {
     pub(crate) fn encode(&self) -> Vec<u8> {
         // Round 0 is no cursor here as on the wire, where it asks for a bootstrap.
         let mut w = Writer::new();
-        DeltaCursor::write_opt(&mut w, self.feed.cursor());
-        w.bytes32(self.name.schema().as_bytes())
+        w.raw(&DeltaCursor::to_words(self.feed.cursor()))
+            .bytes32(self.name.schema().as_bytes())
             .bytes32(self.name.name().as_bytes())
             .bytes32(&self.schema)
             .bool(self.pk_repeats)

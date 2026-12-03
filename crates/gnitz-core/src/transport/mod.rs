@@ -343,7 +343,6 @@ impl ClientTransport {
                     write.encode(at, &mut payload);
                     tap.note(Direction::Sent, &payload);
                 }
-                gnitz_wire::frame_buf::recycle(payload);
             }
             self.owed.push_back(Owed { write, next, behind: Vec::new() });
         }

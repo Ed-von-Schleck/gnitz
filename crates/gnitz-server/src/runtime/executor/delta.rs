@@ -22,7 +22,7 @@ use crate::runtime::master::MasterDispatcher;
 use crate::runtime::reactor::{Peer, PeerGone, SendBody, Train, TrainLease};
 use crate::runtime::sal::Read;
 use crate::runtime::sync::{ReadGuard, chan, oneshot, select2};
-use gnitz_wire::multi_frame::{DeltaCursor, DeltaPollItem, SubId, decode_delta_poll};
+use gnitz_wire::multi_frame::{DeltaCursor, DeltaPollItem, SubId, decode_delta_poll, kept_as};
 use gnitz_wire::{ControlHeader, Target, WireFault, WireStatus};
 
 /// Delta reads at one SAL cut: the ceiling on the trains a DELTA_POLL or a
@@ -145,10 +145,8 @@ pub(super) async fn handle_delta_poll(
     prologue: &ControlHeader,
     body: &[u8],
 ) -> Result<(), WireFault> {
-    let poll = decode_delta_poll(body, prologue).map_err(decode_fault)?;
-    let views = &poll.items;
+    let (views, keep) = decode_delta_poll(body, prologue).map_err(decode_fault)?;
     let disp = &shared.dispatcher;
-    let mut kept = poll.kept();
     // The poll drained once, for this lock; a later slice takes the lock alone.
     let mut first_lock = Some(
         fresh_read_lock(
@@ -159,6 +157,14 @@ pub(super) async fn handle_delta_poll(
         .await?,
     );
 
+    // A kept id the connection already holds ends that subscription.
+    if let Some(first) = keep {
+        let last = kept_as(first, views.len() - 1);
+        subs.leave(&shared.feeds, |id| (first..=last).contains(&id));
+    }
+
+    // The poll's position of the item at hand.
+    let mut at = 0;
     // One slice at a time: one catalog lock and — for however many of its views
     // moved — one broadcast. A view read whole is a slice of its own: a cut holds
     // the workers until its last train is taken, and that train is a view long.
@@ -201,12 +207,12 @@ pub(super) async fn handle_delta_poll(
                 },
             };
             let tid = item.view.tid;
-            if let Some(id) = kept.as_mut().and_then(Iterator::next) {
-                subs.leave(&shared.feeds, |kept| kept == id);
-                if let Ok((round, tag)) = result {
-                    subs.join(&shared.feeds, id, item, round, tag);
-                }
+            if let Some(first) = keep
+                && let Ok((round, tag)) = result
+            {
+                subs.join(&shared.feeds, kept_as(first, at), item, round, tag);
             }
+            at += 1;
             match result {
                 Ok((round, tag)) => cork_msg(peer, terminal(tid, round, tag)),
                 Err(fault) => cork_fault(peer, tid, &fault),

@@ -98,7 +98,7 @@ fn wire_layout_samples() -> Vec<u8> {
     }
 
     // A frame of a write spanning several.
-    let mut more = ControlHeader::naming(ClientVerb::PushTxn, Target::from(0), 0);
+    let mut more = ControlHeader::prologue(ClientVerb::PushTxn, 0);
     more.flags.continuation = true;
     append_frame(&mut out, &more, &[], None);
 

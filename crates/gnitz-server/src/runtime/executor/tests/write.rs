@@ -130,7 +130,7 @@ fn an_open_write_past_the_shared_limit_releases_every_frame() {
         assert!(why.text.contains(want), "{}", why.text);
     }
     let mut w = open(push_frame(1, true), &spans);
-    let txn = frame_of(1, ControlHeader::naming(ClientVerb::PushTxn, 0.into(), 0));
+    let txn = frame_of(1, ControlHeader::prologue(ClientVerb::PushTxn, 0));
     assert_eq!(w.take(txn, &spans), None, "another verb breaks the write off");
 }
 
