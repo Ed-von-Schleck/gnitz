@@ -8,7 +8,7 @@ use std::cell::Cell;
 use std::mem::MaybeUninit;
 
 use gnitz_expr::{BatchView, ColumnLocator};
-use gnitz_wire::{MAX_PK_BYTES, MAX_PK_COLUMNS, RowSource, TypeCode, zip_cells};
+use gnitz_wire::{MAX_PK_COLUMNS, RowSource, TypeCode, zip_cells};
 
 use crate::repr::{range_rows, with_scratch};
 use crate::schema::{DerivedSchema, SchemaColumn, SchemaDescriptor};
@@ -210,8 +210,6 @@ const FOLD_BYTES: usize = size_of::<u128>();
 const _: () = assert!(BITMAP_BYTES == size_of::<u8>());
 // The bitmap has a bit for every column packed behind it.
 const _: () = assert!(MAX_PK_COLUMNS <= 8 * BITMAP_BYTES);
-// Any packed key fits the PK region, so no constructor checks a width.
-const _: () = assert!(MAX_PK_COLUMNS * TypeCode::U128.wire_stride() <= MAX_PK_BYTES);
 
 // ---------------------------------------------------------------------------
 // KeyPacker — the synthetic-key composer

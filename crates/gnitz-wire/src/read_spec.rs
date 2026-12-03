@@ -7,7 +7,7 @@ use std::ops::Range;
 
 use crate::codec::{Reader, Wire, Writer, decode_all};
 use crate::operator::{ComputeMap, GroupAggs, MAX_ORDER_KEYS, OrderKey};
-use crate::pk::PkKeys;
+use crate::pk::{PkBytes, PkKeys, strictly_ascending};
 use crate::range::KeyRange;
 use crate::{MAX_COLUMNS, MAX_PK_BYTES};
 
@@ -296,7 +296,10 @@ impl Wire for PkKeys {
     /// Keys out of order are an `Err`.
     fn read(r: &mut Reader) -> Result<Self, String> {
         let (stride, bytes) = read_pk_set(r)?;
-        PkKeys::checked(stride, bytes).map_err(|e| format!("PkSet {e}"))
+        if !strictly_ascending(bytes, stride) {
+            return Err("PkSet keys are not strictly ascending".into());
+        }
+        Ok(PkKeys::from_sorted(stride, PkBytes::from_slice(bytes)))
     }
 }
 

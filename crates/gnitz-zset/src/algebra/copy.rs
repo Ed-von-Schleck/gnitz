@@ -226,22 +226,25 @@ pub(super) fn copy_rows_into(
 #[inline(never)]
 fn gather_column(src: &MemBatch, c: &ColCopy, rows: impl Iterator<Item = usize>, out: &mut DirectWriter<'_>) {
     debug_assert_eq!(c.width, c.src.size(), "a gathered column keeps its width");
-    let ColumnLocator::Payload { slot, size, type_code } = c.src else {
-        let mut scratch = [0u8; 16];
-        for (cell, row) in out.col_mut(c.slot).chunks_exact_mut(c.width).zip(rows) {
-            cell.copy_from_slice(c.src.native_le_bytes(src, row, &mut scratch));
-        }
-        return;
-    };
-    let col = src.col_data(slot as usize);
-    gnitz_wire::by_cell_width!(size as usize, |T| {
+    let dst = out.col_mut(c.slot);
+    gnitz_wire::by_cell_width!(c.width, |T| {
         const N: usize = size_of::<T>();
-        let cells = col.as_chunks::<N>().0;
-        for (cell, row) in out.col_mut(c.slot).as_chunks_mut::<N>().0.iter_mut().zip(rows) {
-            *cell = cells[row];
+        let cells = dst.as_chunks_mut::<N>().0.iter_mut().zip(rows);
+        match c.src {
+            ColumnLocator::Payload { slot, .. } => {
+                let col = src.col_data(slot as usize).as_chunks::<N>().0;
+                cells.for_each(|(cell, row)| *cell = col[row]);
+            }
+            ColumnLocator::Pk { byte_off, type_code, .. } => {
+                let (pk, stride, signed) = (src.pk(), src.pk_stride(), type_code.is_signed_int());
+                cells.for_each(|(cell, row)| {
+                    let at = row * stride + byte_off as usize;
+                    gnitz_wire::decode_pk_cell(&pk[at..at + N], signed, cell)
+                });
+            }
         }
     });
-    if type_code.is_german_string() {
+    if c.src.type_code().is_german_string() {
         out.rebase_string_col(c.slot, src.heap(), StringDest::Placed(None));
     }
 }

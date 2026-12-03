@@ -69,7 +69,9 @@ pub fn group_band(first: &[u8], last: &[u8], stride: usize) -> Option<(PkBuf, Op
 /// The least `stride`-wide key beginning with `group`: the group zero-padded.
 #[inline(always)]
 pub fn group_floor(group: &[u8], stride: usize) -> PkBuf {
-    PkBuf::from_bytes(group).widened(stride)
+    let mut k = PkBuf::zeroed(stride);
+    k.pk_bytes_mut()[..group.len()].copy_from_slice(group);
+    k
 }
 
 /// The least `stride`-wide key above every key beginning with `group`: the group
@@ -77,9 +79,9 @@ pub fn group_floor(group: &[u8], stride: usize) -> PkBuf {
 /// for an all-`0xFF` or empty group, which no key lies above.
 pub fn key_above(group: &[u8], stride: usize) -> Option<PkBuf> {
     let i = group.iter().rposition(|&b| b != 0xFF)?;
-    let mut k = PkBuf::from_bytes(&group[..=i]);
+    let mut k = group_floor(&group[..=i], stride);
     k.pk_bytes_mut()[i] += 1;
-    Some(k.widened(stride))
+    Some(k)
 }
 
 /// The half-open key range `[start, end)`, `end == None` running to the top of

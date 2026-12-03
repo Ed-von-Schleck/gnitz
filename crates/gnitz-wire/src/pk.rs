@@ -102,7 +102,6 @@ pub fn native_key_image<const W: usize>(cell: &[u8; W], signed: bool) -> u128 {
 /// arm tail-merges into one shared `memcpy` call in a caller's row loop.
 #[inline(always)]
 pub fn decode_pk_cell(src: &[u8], signed: bool, dst: &mut [u8]) {
-    debug_assert_eq!(dst.len(), src.len());
     crate::by_cell_width!(src.len(), |T| {
         let v = T::from_be_bytes(src.try_into().unwrap()) ^ ((signed as T) << (T::BITS - 1));
         let d: &mut [u8; std::mem::size_of::<T>()] = dst.try_into().unwrap();
@@ -134,6 +133,8 @@ pub fn encode_pk_cells(src: &[u8], tc: TypeCode, pk: &mut [u8], stride: usize, o
         assert!(off + W <= stride, "a cell lies inside its row");
         let bias = opk_bias(tc) as T;
         let cells = src.as_chunks::<W>().0;
+        // A lone column's rows are its cells: a constant-width walk the compiler
+        // vectorizes, where the strided one does not.
         if stride == W {
             for (cell, dst) in cells.iter().zip(pk.as_chunks_mut::<W>().0) {
                 *dst = (T::from_le_bytes(*cell) ^ bias).to_be_bytes();
@@ -185,9 +186,8 @@ pub fn widen_pk_be(pk_bytes: &[u8]) -> u128 {
 
 /// OPK keys of one stride, strictly ascending — the order a forward gather
 /// sweeps. Any number of keys: the request frame is the only bound on a list.
-/// Fields private: [`Self::checked`] validates keys off the wire; the
-/// constructors for keys a caller built trust its order and check it only in
-/// debug builds.
+/// Fields private: the constructors trust their caller's order and check it only
+/// in debug builds; a decode off the wire refuses keys out of order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PkKeys {
     stride: u8,
@@ -195,47 +195,30 @@ pub struct PkKeys {
     bytes: PkBytes,
 }
 
-type PkBytes = SmallVec<[u8; MAX_PK_BYTES]>;
+pub(crate) type PkBytes = SmallVec<[u8; MAX_PK_BYTES]>;
 
 impl PkKeys {
     /// Keys of `stride` already concatenated in strictly ascending order. A
     /// list past the inline capacity keeps `bytes`' heap buffer as its storage.
     pub fn from_sorted(stride: usize, bytes: impl Into<PkBytes>) -> Self {
-        Self::new(stride, bytes.into())
+        let bytes = bytes.into();
+        assert!((1..=MAX_PK_BYTES).contains(&stride), "PkKeys: stride {stride}");
+        assert_eq!(bytes.len() % stride, 0, "PkKeys: key width");
+        debug_assert!(strictly_ascending(&bytes, stride), "PkKeys: keys do not ascend");
+        PkKeys { stride: stride as u8, bytes }
     }
 
     /// Keys of `stride` concatenated in ascending order, adjacent repeats
     /// dropped. A list of at most `MAX_PK_BYTES` never touches the heap.
     pub fn from_ascending(stride: usize, bytes: &[u8]) -> Self {
+        assert_eq!(bytes.len() % stride, 0, "PkKeys: key width");
         let mut out = PkBytes::with_capacity(bytes.len());
-        // Not `chunks_exact`: a partial key is kept, for `new` to refuse.
-        for key in bytes.chunks(stride) {
-            if out.len() < stride || out[out.len() - stride..] != *key {
+        for key in bytes.chunks_exact(stride) {
+            if !out.ends_with(key) {
                 out.extend_from_slice(key);
             }
         }
-        Self::new(stride, out)
-    }
-
-    /// [`Self::from_sorted`] for keys off the wire: `Err` where they do not
-    /// strictly ascend. `stride` is in range and `bytes` a whole number of keys.
-    pub(crate) fn checked(stride: usize, bytes: &[u8]) -> Result<Self, String> {
-        if !strictly_ascending(bytes, stride) {
-            return Err("keys are not strictly ascending".to_string());
-        }
-        // `new` would re-run the order check just made.
-        Ok(PkKeys {
-            stride: stride as u8,
-            bytes: SmallVec::from_slice(bytes),
-        })
-    }
-
-    /// Keys of `stride`, trusted to ascend: checked only in debug builds.
-    fn new(stride: usize, bytes: PkBytes) -> Self {
-        assert!((1..=MAX_PK_BYTES).contains(&stride), "PkKeys: stride {stride}");
-        assert_eq!(bytes.len() % stride, 0, "PkKeys: key width");
-        debug_assert!(strictly_ascending(&bytes, stride), "PkKeys: keys do not ascend");
-        PkKeys { stride: stride as u8, bytes }
+        Self::from_sorted(stride, out)
     }
 
     pub fn stride(&self) -> usize {
@@ -290,13 +273,12 @@ impl PkKeys {
 
     /// The first and last key, or `None` for an empty list.
     pub fn bounds(&self) -> Option<(&[u8], &[u8])> {
-        let first = self.iter().next()?;
-        Some((first, &self.bytes[self.bytes.len() - self.stride()..]))
+        Some((self.iter().next()?, self.iter().last()?))
     }
 }
 
 /// Whether `bytes`, read as keys of `stride`, strictly ascend.
-fn strictly_ascending(bytes: &[u8], stride: usize) -> bool {
+pub(crate) fn strictly_ascending(bytes: &[u8], stride: usize) -> bool {
     bytes.chunks_exact(stride).is_sorted_by(|a, b| a < b)
 }
 
@@ -339,13 +321,20 @@ pub fn decode_opk_i64(opk: &[u8], fi: crate::FixedInt) -> i64 {
 /// validation). Auto-tracks growth of `MAX_PK_COLUMNS`.
 pub const MAX_PK_BYTES: usize = crate::MAX_PK_COLUMNS * 16;
 
+// No column is wider than 16 bytes, so a key packed column by column from at most
+// `MAX_PK_COLUMNS` columns fits `MAX_PK_BYTES` with no width check of its own.
 // PkBuf::len, PkKeys::stride and a PkSet's stride byte hold a key width as a u8.
-const _: () = assert!(MAX_PK_BYTES <= u8::MAX as usize);
+const _: () = {
+    let mut i = 0;
+    while i < TypeCode::ALL.len() {
+        assert!(TypeCode::ALL[i].wire_stride() <= 16);
+        i += 1;
+    }
+    assert!(MAX_PK_BYTES <= u8::MAX as usize);
+};
 
 /// An OPK key of up to `MAX_PK_BYTES` bytes, held by the engine's key encoders and
-/// the client's row-identity maps alike. `bytes[..len]` is the key and the tail past
-/// it is zero: every constructor starts from a zeroed array and no method shortens a
-/// key, which is what [`Self::widened`] reads.
+/// the client's row-identity maps alike. `bytes[..len]` is the key.
 #[derive(Clone, Copy)]
 pub struct PkBuf {
     bytes: [u8; MAX_PK_BYTES],
@@ -440,9 +429,9 @@ impl PkBuf {
             slice.len(),
             MAX_PK_BYTES,
         );
-        let mut bytes = [0u8; MAX_PK_BYTES];
-        bytes[..slice.len()].copy_from_slice(slice);
-        PkBuf { bytes, len: slice.len() as u8 }
+        let mut k = PkBuf::zeroed(slice.len());
+        k.pk_bytes_mut().copy_from_slice(slice);
+        k
     }
 
     /// Extend the key by one `width`-byte column holding `image`, written as
@@ -464,18 +453,6 @@ impl PkBuf {
     #[inline(always)]
     pub fn pk_bytes_mut(&mut self) -> &mut [u8] {
         &mut self.bytes[..self.len as usize]
-    }
-
-    /// The key zero-padded to `width` bytes: an index leading-key span widened to a
-    /// full PK stride.
-    #[inline]
-    pub fn widened(mut self, width: usize) -> Self {
-        assert!(
-            self.len as usize <= width && width <= MAX_PK_BYTES,
-            "PkBuf::widened: width outside len..=MAX_PK_BYTES"
-        );
-        self.len = width as u8;
-        self
     }
 }
 

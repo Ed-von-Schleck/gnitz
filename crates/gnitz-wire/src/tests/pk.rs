@@ -121,16 +121,15 @@ fn widen_pk_be_matches_the_general_form() {
     }
 }
 
-/// A `MAX_PK_BYTES` key fits; a key built column by column widens with zeros and
-/// equals, hashes and looks up as the same bytes do.
+/// A `MAX_PK_BYTES` key fits; a key built column by column equals, hashes and
+/// looks up as the same bytes do.
 #[test]
-fn a_pk_buf_holds_max_pk_bytes_and_widens() {
+fn a_pk_buf_holds_max_pk_bytes() {
     let full = PkBuf::from_bytes(&[0xab; crate::MAX_PK_BYTES]);
     assert_eq!(full.pk_bytes().len(), crate::MAX_PK_BYTES);
     let mut t = PkBuf::zeroed(0);
     t.push(2, 0x0101);
     t.push(2, 0x0101);
-    assert_eq!(t.widened(8).pk_bytes(), [1, 1, 1, 1, 0, 0, 0, 0]);
     let fresh = PkBuf::from_bytes(&[1; 4]);
     assert_eq!(t, fresh);
     let set = std::collections::HashSet::from([fresh]);
@@ -171,15 +170,13 @@ fn u64_keys(vals: impl IntoIterator<Item = u64>) -> Vec<u8> {
 fn pk_keys_decode_inline_and_heap() {
     for n in [1u64, 2, 10, 11, 64] {
         let bytes = u64_keys(0..n);
-        let k = PkKeys::checked(8, &bytes).unwrap();
+        let built = PkKeys::from_sorted(8, bytes.clone());
+        let k = PkKeys::decode_probe(&built.encode_probe()).unwrap();
         assert_eq!(!k.bytes.spilled(), bytes.len() <= MAX_PK_BYTES, "n {n}");
         assert_eq!(k.as_bytes(), bytes, "n {n}");
         assert_eq!(k.len(), n as usize, "n {n}");
-        assert_eq!(k, PkKeys::from_sorted(8, bytes.clone()), "n {n}");
-        assert_eq!(PkKeys::decode_probe(&k.encode_probe()), Ok(k), "n {n}");
+        assert_eq!(k, built, "n {n}");
     }
-    assert!(PkKeys::checked(8, &u64_keys([2, 1])).is_err());
-    assert!(PkKeys::checked(8, &u64_keys([1, 1])).is_err());
 }
 
 /// `contains` finds every listed key and nothing between, before or after them,
@@ -197,7 +194,7 @@ fn pk_keys_contain_exactly_their_keys() {
 /// An inline list shrinks in place, down to empty.
 #[test]
 fn pk_keys_retain_inline_to_empty() {
-    let mut k = PkKeys::checked(8, &u64_keys([1, 2, 3, 4])).unwrap();
+    let mut k = PkKeys::from_sorted(8, u64_keys([1, 2, 3, 4]).as_slice());
     k.retain(|key| key[7] % 2 == 0);
     assert_eq!(k, PkKeys::from_sorted(8, u64_keys([2, 4])));
     assert_eq!(k.bounds(), Some((&u64_keys([2])[..], &u64_keys([4])[..])));

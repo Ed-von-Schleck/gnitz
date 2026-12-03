@@ -734,10 +734,9 @@ fn plan_fk_existence(
             let fold = b.get(parent_tid).map(|t| &t.fold);
             let presence = caches.fk_presence.borrow();
             let cache = presence.get(&parent_tid);
-            let mut key = [0u8; 16];
             values.retain(|&v, _| {
-                gnitz_wire::store_opk(&mut key[..span], v);
-                match fold.and_then(|f| f.get(&key[..span])).map(|e| e.last) {
+                let key = v.to_be_bytes();
+                match fold.and_then(|f| f.get(&key[16 - span..])).map(|e| e.last) {
                     // The parent's delta adds it.
                     Some(FoldOp::Inserted(..)) => false,
                     // The parent's delta retires it: kept for the verdict to refuse.

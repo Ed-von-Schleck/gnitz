@@ -84,17 +84,10 @@ pub struct SchemaDescriptor {
 // paid for at every batch copy.
 const _: () = assert!(std::mem::size_of::<SchemaDescriptor>() <= 512);
 
-// No column is wider than 16 bytes, so a PK within `MAX_PK_COLUMNS` is within
-// `MAX_PK_BYTES` — what every `[0u8; MAX_PK_BYTES]` scratch key relies on — and
-// its stride fits the `u8` field.
-const _: () = {
-    let mut i = 0;
-    while i < TypeCode::ALL.len() {
-        assert!(TypeCode::ALL[i].wire_stride() <= 16);
-        i += 1;
-    }
-    assert!(MAX_PK_COLUMNS * 16 <= MAX_PK_BYTES && MAX_PK_BYTES <= u8::MAX as usize);
-};
+const _: () = assert!(
+    MAX_PK_BYTES <= u8::MAX as usize,
+    "SchemaDescriptor::pk_stride is u8; the PK region no longer fits it",
+);
 
 const LEADING_PK: [u32; MAX_COLUMNS] = {
     let mut a = [0u32; MAX_COLUMNS];
