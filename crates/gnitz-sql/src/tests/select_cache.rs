@@ -11,14 +11,19 @@ fn u(name: &str) -> gnitz_wire::ColumnDef {
 }
 
 #[test]
-fn a_relation_that_resolves_anew_is_planned_anew() {
+fn a_relation_that_resolves_to_another_value_is_planned_anew() {
     let cat = catalog(vec![("t", table(1, vec![u("pk"), u("a")], vec![0]))]);
     let select = cached("SELECT * FROM t");
     select.plan(&cat).unwrap();
 
-    // An equal descriptor that is another one is still a new answer.
+    // An equal descriptor that is another one, as another client holds it,
+    // repeats the answer.
     cat.insert(&in_sn("t"), table(1, vec![u("pk"), u("a")], vec![0]));
-    assert!(select.repeated(&cat).is_none());
+    assert!(select.repeated(&cat).is_some());
+    let kept = select.plan.lock().unwrap();
+    let held = kept.as_ref().unwrap().answers[0].1.as_ref().unwrap();
+    assert!(Arc::ptr_eq(held, &cat.probe(&in_sn("t")).unwrap()));
+    drop(kept);
 
     cat.insert(&in_sn("t"), table(2, vec![u("pk"), u("a"), u("b")], vec![0]));
     let plan = select.plan(&cat).unwrap();
@@ -65,19 +70,42 @@ fn a_cycle_through_one_more_script_than_kept_mostly_hits() {
     let scripts: Vec<String> = (0..=CAPACITY)
         .map(|i| format!("SELECT * FROM t WHERE pk = {i}"))
         .collect();
-    let parsed: Vec<Query> = scripts.iter().map(|sql| parse_query(sql)).collect();
     let mut hits = 0;
     let rounds = 20;
     for round in 0..rounds + 2 {
-        for (sql, query) in scripts.iter().zip(&parsed) {
-            if lookup(sql).is_some() {
-                hits += usize::from(round >= 2);
-            } else if ran_before(sql) {
-                insert(sql, query.clone());
-            }
+        for sql in &scripts {
+            hits += usize::from(round >= 2 && lookup(sql).is_some());
+            parse(sql).unwrap();
         }
         assert!(SELECTS.with(|s| s.borrow().kept.len()) <= CAPACITY);
     }
     let runs = rounds * scripts.len();
     assert!(hits * 4 >= runs * 3, "{hits} of {runs} runs hit");
+}
+
+/// A catalog read with another schema as the session's.
+struct InSchema<'a>(&'a dyn Catalog, &'a str);
+
+impl Catalog for InSchema<'_> {
+    fn schema_name(&self) -> &str {
+        self.1
+    }
+
+    fn probe(&self, name: &RelName) -> Option<Arc<RelDescriptor>> {
+        self.0.probe(name)
+    }
+}
+
+#[test]
+fn a_plan_made_in_one_schema_is_not_reused_in_another() {
+    let cat = catalog(vec![("t", table(1, vec![u("pk"), u("a")], vec![0]))]);
+    cat.insert(
+        &RelName::new("o", "t").unwrap(),
+        table(2, vec![u("pk"), u("b")], vec![0]),
+    );
+    let select = cached("SELECT * FROM t");
+    select.plan(&cat).unwrap();
+    let plan = select.plan(&InSchema(&cat, "o")).unwrap();
+    let names: Vec<_> = plan.reply_schema().columns().iter().map(|c| &*c.name).collect();
+    assert_eq!(names, ["pk", "b"]);
 }

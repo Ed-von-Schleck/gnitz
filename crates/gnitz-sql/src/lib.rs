@@ -104,10 +104,9 @@ pub enum SqlResult {
 /// that refusal and write nothing. A BEGIN inside a transaction, and a COMMIT or ROLLBACK
 /// outside one, succeeds and does nothing.
 ///
-/// A script of one `SELECT` run again on its thread is parsed no more. A rows
-/// read also keeps its plan, made again only when the session's schema name
-/// changes or a relation it reads resolves to another descriptor; any other
-/// read is planned on every run.
+/// A script of one `SELECT` run again on its thread is parsed no more, and
+/// keeps its plan, made again only when the session's schema name changes or
+/// a relation it reads resolves differently.
 pub async fn execute(client: &mut GnitzClient, schema_name: &str, sql: &str) -> Result<Vec<SqlResult>, GnitzSqlError> {
     // A script that does not parse fails inside an open transaction too.
     let script = select_cache::parse(sql).inspect_err(|_| client.txn_abort())?;

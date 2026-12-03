@@ -1,9 +1,9 @@
 //! The scripts of one `SELECT` a thread runs more than once, each kept parsed
 //! and its plan with it. A plan is a function of its query, the session's
 //! schema and what the catalog answers for each name the planner probes, so a
-//! plan made from answers a later run's probes repeat — the same descriptor, by
-//! identity, or the same absence — is the plan that run would make. Each kept
-//! answer holds its descriptor, so no other one can take its address.
+//! plan made from answers a later run's probes repeat — an equal descriptor,
+//! whichever client holds it, or the same absence — is the plan that run would
+//! make.
 //!
 //! A script is kept from its second run, so a script run once — one whose
 //! literals change every run — evicts none that runs again.
@@ -20,12 +20,12 @@ use std::cell::RefCell;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, PoisonError};
 
-/// Scripts a thread keeps; the next one past this many takes the place of one
-/// picked at random. A random pick keeps most of a working set a little larger
+/// Scripts a thread keeps; the next one past this many takes the place of the
+/// one at a rotating position in the map's order, which follows the scripts'
+/// hashes: in effect a random pick, which keeps most of a working set a little larger
 /// than this hitting, where evicting the oldest misses on every run of a cycle
 /// through one more script than this.
 const CAPACITY: usize = 64;
-const _: () = assert!(CAPACITY.is_power_of_two());
 
 /// Scripts a thread remembers having run once; the next one past this many
 /// forgets them all.
@@ -40,8 +40,8 @@ struct Selects {
     /// Hashes of the scripts run once. A collision only keeps a script a run
     /// early.
     seen: FxHashSet<u64>,
-    /// Scripts evicted from `kept`, the seed of the next pick.
-    evicted: u64,
+    /// Scripts evicted from `kept`, the position of the next pick.
+    evicted: usize,
 }
 
 thread_local! {
@@ -113,10 +113,7 @@ fn insert(sql: &str, query: Query) -> Arc<CachedSelect> {
     SELECTS.with(|s| {
         let s = &mut *s.borrow_mut();
         if s.kept.len() >= CAPACITY {
-            // Fibonacci hashing of the count onto CAPACITY's bits: consecutive
-            // picks land far apart in the map's iteration order.
-            let bits = CAPACITY.trailing_zeros();
-            let pick = (s.evicted.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - bits)) as usize;
+            let pick = s.evicted % CAPACITY;
             s.evicted += 1;
             let victim = s
                 .kept
@@ -151,17 +148,19 @@ impl CachedSelect {
     /// A copy of the kept plan, if `cat` answers each name it was made from as
     /// it was answered then. Probes in the planner's order, so a run that
     /// diverges has probed what the planner would have before diverging.
+    #[inline(always)]
     fn repeated(&self, cat: &dyn Catalog) -> Option<ReadPlan> {
-        let kept = self.plan.lock().unwrap_or_else(PoisonError::into_inner);
-        let kept = kept.as_ref().filter(|kept| *kept.schema_name == *cat.schema_name())?;
-        for (name, answer) in &kept.answers {
-            let same = match (cat.probe(name), answer) {
-                (Some(now), Some(then)) => Arc::ptr_eq(&now, then),
-                (now, then) => now.is_none() && then.is_none(),
-            };
-            if !same {
+        let mut kept = self.plan.lock().unwrap_or_else(PoisonError::into_inner);
+        let kept = kept.as_mut().filter(|kept| *kept.schema_name == *cat.schema_name())?;
+        // `Arc`'s `==` over an `Eq` type compares the pointers first. Each
+        // matching answer takes the place of the one kept, so the next run
+        // against the same catalog compares no descriptor's value.
+        for (name, answer) in &mut kept.answers {
+            let now = cat.probe(name);
+            if now != *answer {
                 return None;
             }
+            *answer = now;
         }
         Some(kept.plan.clone())
     }

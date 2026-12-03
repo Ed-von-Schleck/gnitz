@@ -61,7 +61,7 @@ pub(crate) struct SnapshotPage {
 }
 
 /// One relation, as a RESOLVE describes it.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct RelDescriptor {
     pub tid: u64,
     pub class: RelClass,
