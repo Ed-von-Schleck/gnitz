@@ -12,6 +12,7 @@ use std::time::Duration;
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyList};
 
 use gnitz_core::{BoxFut, ClientError, GnitzClient, MirrorReads, RelName, SavepointId, Sent, TableDef, ZSetBatch};
@@ -79,7 +80,7 @@ impl PyClient {
     pub(crate) fn blocking_slot(&self) -> PyResult<MutexGuard<'_, Option<Box<GnitzClient>>>> {
         let Mode::Blocking(slot) = &self.mode else {
             return Err(PyTypeError::new_err(
-                "this client lives on an event loop; await its verbs",
+                "this client lives on an event loop: use `async with`, not `with`",
             ));
         };
         match slot.try_lock() {
@@ -142,16 +143,16 @@ impl PyClient {
     }
 
     /// The schema a relation named without one is in.
-    fn schema_name(slf: &Bound<'_, Self>) -> Arc<str> {
-        Arc::clone(&lock(&slf.get().schema))
+    fn schema_name(&self) -> Arc<str> {
+        Arc::clone(&lock(&self.schema))
     }
 
     /// The relation a verb's `name` or `schema.name` argument names, split at
     /// its first `.`; a bare name is in the client's current schema.
-    fn relation(slf: &Bound<'_, Self>, text: &str) -> PyResult<RelName> {
+    fn relation(&self, text: &str) -> PyResult<RelName> {
         match text.split_once('.') {
             Some((schema, name)) => RelName::new(schema, name),
-            None => RelName::unqualified(&lock(&slf.get().schema), text),
+            None => RelName::unqualified(&lock(&self.schema), text),
         }
         .map_err(|e| client_err(e.into()))
     }
@@ -169,7 +170,7 @@ fn value<T>(_: Python<'_>, v: T) -> PyResult<T> {
 }
 
 /// `None`, whatever the verb answered.
-pub(crate) fn none<T>(py: Python<'_>, _: T) -> PyResult<Py<PyAny>> {
+fn none<T>(py: Python<'_>, _: T) -> PyResult<Py<PyAny>> {
     Ok(py.None())
 }
 
@@ -192,8 +193,8 @@ fn delta_args(cursor: Option<(u64, u64)>, spec: Option<Vec<u8>>) -> PyResult<(Op
 #[pymethods]
 impl PyClient {
     #[getter]
-    fn schema(slf: &Bound<'_, Self>) -> String {
-        lock(&slf.get().schema).to_string()
+    fn schema(&self) -> String {
+        self.schema_name().to_string()
     }
 
     #[setter]
@@ -213,7 +214,7 @@ impl PyClient {
     /// create_table(table_name, schema). Partitioned, default distribution; no
     /// inline UNIQUE surface.
     fn create_table(slf: &Bound<'_, Self>, table_name: String, schema: PySchema) -> PyResult<Py<PyAny>> {
-        let table = Self::relation(slf, &table_name)?;
+        let table = slf.get().relation(&table_name)?;
         Self::run(
             slf,
             whole!(|c| c.create_table(&TableDef::new(table, (*schema.rust).clone())).await?),
@@ -235,7 +236,7 @@ impl PyClient {
         let mode: WireConflictMode = mode.parse().map_err(|e: String| PyValueError::new_err(e))?;
         let rows = Arc::clone(&batch.batch);
         drop(batch);
-        Self::run(slf, single!(|c| c.push(target_id, Arc::clone(&rows), mode)), value)
+        Self::run(slf, single!(|c| c.push(target_id, rows, mode)), value)
     }
 
     /// delete(target_id, schema, pks) — `pks` is a sequence where each element
@@ -272,7 +273,7 @@ impl PyClient {
     fn transaction(slf: &Bound<'_, Self>) -> PyTxn {
         PyTxn {
             client: slf.clone().unbind(),
-            savepoint: Arc::default(),
+            blocks: Mutex::default(),
         }
     }
 
@@ -280,7 +281,7 @@ impl PyClient {
 
     /// resolve_table(table_name) -> (tid: int, schema: Schema)
     fn resolve_table(slf: &Bound<'_, Self>, table_name: String) -> PyResult<Py<PyAny>> {
-        let table = Self::relation(slf, &table_name)?;
+        let table = slf.get().relation(&table_name)?;
         Self::run(slf, whole!(|c| c.resolve_relation(&table).await?), |_, rel| {
             Ok((rel.tid, PySchema { rust: Arc::clone(&rel.schema) }))
         })
@@ -369,7 +370,7 @@ impl PyClient {
     /// planned and answered against the local copy; every other statement, and
     /// every read of a relation the copy does not hold, runs on the connection.
     fn execute_sql(slf: &Bound<'_, Self>, sql: String) -> PyResult<Py<PyAny>> {
-        let sn = Self::schema_name(slf);
+        let sn = slf.get().schema_name();
         Self::run(slf, whole!(|c| gnitz_sql::execute(c, &sn, &sql).await?), sql_results)
     }
 
@@ -383,7 +384,7 @@ impl PyClient {
     /// spec to pass. The view's key rides along, hidden where the `SELECT` does
     /// not name it. An aggregate, `DISTINCT`, `ORDER BY` and `LIMIT` are refused.
     fn subscription(slf: &Bound<'_, Self>, sql: String) -> PyResult<Py<PyAny>> {
-        let sn = Self::schema_name(slf);
+        let sn = slf.get().schema_name();
         Self::run(
             slf,
             whole!(|c| gnitz_sql::plan_subscription(c, &sn, &sql).await?),
@@ -461,10 +462,9 @@ impl PyClient {
     /// the sync held, and a sync whose task is cancelled loses nothing: the
     /// next sync brings it.
     ///
-    /// A subscription that ended and a view that failed carry the exception
-    /// in their entry's `error`; on a poisoned store every mirrored view's is
-    /// a `GnitzMirrorPoisonedError`. The call raises only for a
-    /// `KeyboardInterrupt`.
+    /// A subscription that ended and a view that failed raise nothing: each
+    /// carries its exception in its entry's `error`, and on a poisoned store
+    /// every mirrored view's is a `GnitzMirrorPoisonedError`.
     #[pyo3(signature = (wait = 0.0))]
     fn sync(slf: &Bound<'_, Self>, wait: f64) -> PyResult<Py<PyAny>> {
         let wait = wait_secs(wait)?;
@@ -501,14 +501,15 @@ impl PyClient {
 
     /// mirror_view(name) -> PollResult
     ///
-    /// Register the view and bring its copy up to date; idempotent, and the
-    /// result says whether this was a first registration or a reopen. Only a
-    /// view created `WITH (delta = '<size>')` can be mirrored.
+    /// Register the view and bring its copy up to date; idempotent. The copy
+    /// advances from its cursor or is read whole, which the result's
+    /// `reseeded` tells. Only a view created `WITH (delta = '<size>')` can be
+    /// mirrored.
     ///
     /// A mirrored read answers at the last poll, not at what the server holds
     /// now.
     fn mirror_view(slf: &Bound<'_, Self>, name: String) -> PyResult<Py<PyAny>> {
-        let view = Self::relation(slf, &name)?;
+        let view = slf.get().relation(&name)?;
         Self::run(slf, whole!(|c| c.mirror_view(&view).await?), |py, o| {
             Ok(PyPollResult::new(py, o))
         })
@@ -527,7 +528,7 @@ impl PyClient {
     /// one view. `sync` advances an alias with the mirrored views, and may
     /// plan `sql` again.
     fn mirror_subscription(slf: &Bound<'_, Self>, alias: String, sql: String) -> PyResult<Py<PyAny>> {
-        let sn = Self::schema_name(slf);
+        let sn = slf.get().schema_name();
         Self::run(
             slf,
             whole!(|c| gnitz_sql::mirror_subscription(c, &sn, &alias, &sql).await?),
@@ -557,11 +558,7 @@ impl PyClient {
     #[pyo3(signature = (at = 0, wait = 0.0))]
     fn replication_status(slf: &Bound<'_, Self>, at: u64, wait: f64) -> PyResult<Py<PyAny>> {
         let wait = wait_secs(wait)?;
-        Self::run(
-            slf,
-            whole!(|c| c.repl_status(at, wait).await?),
-            |_, (history, position)| Ok((history, position)),
-        )
+        Self::run(slf, whole!(|c| c.repl_status(at, wait).await?), value)
     }
 
     /// promote() — stop following the primary: the server takes writes from
@@ -576,7 +573,7 @@ impl PyClient {
     /// checkpoint rather than letting the destructor swallow it. The connection
     /// stays open and `mirror_at` may be called again. It is also the only
     /// recovery from a poisoned copy.
-    fn close_mirror(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
+    pub(crate) fn close_mirror(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
         Self::run(slf, whole!(|c| c.close_mirror().await?), none)
     }
 
@@ -633,24 +630,24 @@ pub(crate) fn resolve_target(target: Option<String>) -> PyResult<String> {
 #[pyclass(name = "Txn", frozen, generic, module = "gnitz._native")]
 pub struct PyTxn {
     client: Py<PyClient>,
-    /// The savepoint the block is entered as, if it is one.
-    savepoint: Arc<Mutex<Option<SavepointId>>>,
+    /// What each block this object is entered as and has not ended began,
+    /// innermost last: the transaction (`None`) or a savepoint. Pushed and
+    /// popped by the client's own calls, so in the order they run on it.
+    blocks: Mutex<Vec<Option<SavepointId>>>,
 }
 
 #[pymethods]
 impl PyTxn {
     fn __enter__(&self, py: Python<'_>) -> PyResult<Py<PyClient>> {
-        let savepoint = self.client.get().blocking(|c| begin_txn(c).map_err(client_err))?;
-        *lock(&self.savepoint) = savepoint;
+        self.client.get().blocking(|c| self.begin(c).map_err(client_err))?;
         Ok(self.client.clone_ref(py))
     }
 
     /// Ends the transaction or savepoint and lets the block's exception through.
     fn __exit__(&self, py: Python<'_>, exc_type: Py<PyAny>, _exc_val: Py<PyAny>, _exc_tb: Py<PyAny>) -> PyResult<bool> {
         let clean = exc_type.is_none(py);
-        let savepoint = lock(&self.savepoint).take();
         match self.client.get().blocking_slot()?.as_deref_mut() {
-            Some(client) => blocking::call(client, py, async |c| end_txn(c, savepoint, clean).await)?,
+            Some(client) => blocking::call(client, py, async |c| self.end(c, clean).await)?,
             // The block's own exception outranks a client it closed, whose
             // transaction closed with it.
             None if !clean => {}
@@ -659,66 +656,75 @@ impl PyTxn {
         Ok(false)
     }
 
-    fn __aenter__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let entered = self.client.clone_ref(py);
-        let cell = Arc::clone(&self.savepoint);
-        self.client
-            .get()
-            .on_loop()?
-            .submit(py, whole!(|c| begin_txn(c)?), move |_, savepoint| {
-                *lock(&cell) = savepoint;
-                Ok(entered)
-            })
+    /// `gnitz.aio._entered` over the entry's future.
+    fn __aenter__(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
+        let (py, client) = (slf.py(), &slf.get().client);
+        let (entered, txn) = (client.clone_ref(py), slf.clone().unbind());
+        let began = (client.get().on_loop()?).submit(py, whole!(|c| txn.get().begin(c)?), move |_, ()| Ok(entered))?;
+        static ENTERED: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+        Ok(ENTERED
+            .import(py, "gnitz.aio", "_entered")?
+            .call1((began, slf))?
+            .unbind())
     }
 
     /// As `__exit__`, awaited.
     fn __aexit__(
-        &self,
-        py: Python<'_>,
+        slf: &Bound<'_, Self>,
         exc_type: Py<PyAny>,
         _exc_val: Py<PyAny>,
         _exc_tb: Py<PyAny>,
     ) -> PyResult<Py<PyAny>> {
-        let core = self.client.get().on_loop()?;
+        let (py, core) = (slf.py(), slf.get().client.get().on_loop()?);
         let clean = exc_type.is_none(py);
         // The block's own exception outranks a client it closed, whose
         // transaction closed with it.
         if !clean && core.closing() {
-            return core.settled(py, false);
+            return core.settled(py, false.into_py_any(py));
         }
-        let savepoint = lock(&self.savepoint).take();
-        core.submit(py, whole!(|c| end_txn(c, savepoint, clean).await?), |_, ()| Ok(false))
+        let txn = slf.clone().unbind();
+        core.submit(py, whole!(|c| txn.get().end(c, clean).await?), |_, ()| Ok(false))
     }
 }
 
-/// How a transaction block begins: it opens the transaction, or a savepoint
-/// in the one already open, which it answers.
-fn begin_txn(c: &mut GnitzClient) -> Result<Option<SavepointId>, ClientError> {
-    if c.txn_active() {
-        return c.txn_savepoint(None).map(Some);
+impl PyTxn {
+    /// How a block begins: it opens the transaction, or a savepoint in the one
+    /// already open.
+    fn begin(&self, c: &mut GnitzClient) -> Result<(), ClientError> {
+        let began = match c.txn_active() {
+            true => Some(c.txn_savepoint(None)?),
+            false => {
+                c.txn_begin()?;
+                None
+            }
+        };
+        lock(&self.blocks).push(began);
+        Ok(())
     }
-    c.txn_begin()?;
-    Ok(None)
-}
 
-/// How a transaction block ends. A clean exit commits the transaction, or
-/// releases the block's savepoint. An exception discards whatever transaction
-/// is still open, or rolls it back to the savepoint, which it then releases.
-/// Where the block itself ended that savepoint, which no later one shares, the
-/// block's own exception outranks the failure to find it.
-async fn end_txn(c: &mut GnitzClient, savepoint: Option<SavepointId>, clean: bool) -> Result<(), ClientError> {
-    match (savepoint, clean) {
-        (None, true) => {
-            c.txn_commit().await?;
+    /// How a block ends; nothing where no entry began one. A clean exit
+    /// commits the transaction, or releases the block's savepoint. An
+    /// exception discards whatever transaction is still open, or the block's
+    /// savepoint's writes. Where the block itself ended that savepoint, which
+    /// no later one shares, the block's own exception outranks the failure to
+    /// find it.
+    async fn end(&self, c: &mut GnitzClient, clean: bool) -> Result<(), ClientError> {
+        let Some(savepoint) = lock(&self.blocks).pop() else {
+            return Ok(());
+        };
+        match (savepoint, clean) {
+            (None, true) => {
+                c.txn_commit().await?;
+            }
+            (None, false) if c.txn_active() => c.txn_rollback()?,
+            (None, false) => {}
+            (Some(at), true) => c.txn_end_savepoint(at, true)?,
+            (Some(at), false) => {
+                let _ = c.txn_end_savepoint(at, false);
+            }
         }
-        (None, false) if c.txn_active() => c.txn_rollback()?,
-        (None, false) => {}
-        (Some(at), true) => c.txn_release(at)?,
-        (Some(at), false) => {
-            let _ = c.txn_rollback_to(at).and_then(|()| c.txn_release(at));
-        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// A verb's request: runs on the client and yields the verb's answer.

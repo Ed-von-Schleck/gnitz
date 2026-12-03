@@ -449,3 +449,18 @@ def test_a_nested_block_is_a_savepoint(client):
                 raise RuntimeError("boom")
         assert bag(scanned(client, "t")) == {(1, 10): 1}, "a read sees no buffered write"
     assert bag(scanned(client, "t")) == {(1, 10): 1, (2, 20): 1, (3, 30): 1}
+
+
+def test_one_block_object_entered_inside_itself_ends_each_block(client):
+    """A `transaction()` object entered again inside its own block is a
+    savepoint of it, and each exit ends the block its entry began: the outer
+    exit releases its own savepoint, not the transaction around it."""
+    tid = client.create_table("t", KV)
+    txn = client.transaction()
+    with client.transaction():
+        with txn:
+            client.push(tid, kv((1, 10)))
+            with txn:
+                client.push(tid, kv((2, 20)))
+        assert bag(scanned(client, "t")) == {}, "still buffered"
+    assert bag(scanned(client, "t")) == {(1, 10): 1, (2, 20): 1}

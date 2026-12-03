@@ -24,7 +24,7 @@ use pyo3::sync::PyOnceLock;
 
 use gnitz_core::{BoxFut, ClientError, Delivery, GnitzClient, Host, Interest, Job, Op, serve};
 
-use crate::client::{Mode, PyClient, VerbOp, none, resolve_target, whole};
+use crate::client::{Mode, PyClient, VerbOp, resolve_target, whole};
 use crate::reply::PySynced;
 use crate::{client_err, sql_err};
 use gnitz_foundation::sync::lock;
@@ -398,9 +398,9 @@ impl LoopCore {
     }
 
     /// A loop future already resolved to `value`.
-    pub(crate) fn settled(&self, py: Python<'_>, value: impl for<'py> IntoPyObject<'py>) -> PyResult<Py<PyAny>> {
+    pub(crate) fn settled(&self, py: Python<'_>, value: PyResult<Py<PyAny>>) -> PyResult<Py<PyAny>> {
         let future = self.shared.event_loop.call_method0(py, intern!(py, "create_future"))?;
-        settle(py, &future, value.into_py_any(py));
+        settle(py, &future, value);
         Ok(future)
     }
 
@@ -414,7 +414,6 @@ impl LoopCore {
     /// Queue the call `build` makes of the loop future it owes, and hand that
     /// future back.
     fn queue(&self, py: Python<'_>, build: impl FnOnce(Owed) -> Op) -> PyResult<Py<PyAny>> {
-        let future = self.shared.event_loop.call_method0(py, intern!(py, "create_future"))?;
         let (closed, idle, first) = {
             let st = lock(&self.shared.state);
             let idle = st.owed == 0;
@@ -423,9 +422,9 @@ impl LoopCore {
             (st.closed.clone(), idle, !idle && st.queue.is_empty())
         };
         if let Some(why) = closed {
-            settle(py, &future, Err(client_err(why)));
-            return Ok(future);
+            return self.settled(py, Err(client_err(why)));
         }
+        let future = self.shared.event_loop.call_method0(py, intern!(py, "create_future"))?;
         if first {
             self.shared.flush_soon(py)?;
         }
@@ -570,13 +569,13 @@ impl PyAsyncClient {
 
     /// Checkpoint and release the mirror store behind every call already
     /// made, then close the connection, whether or not that checkpoint failed.
-    /// Awaits to `None`; idempotent.
+    /// Awaits to `None`, and raises if that checkpoint failed; idempotent.
     fn aclose(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
         let (core, py) = (slf.as_super().get().on_loop()?, slf.py());
         if core.closing() {
-            return core.settled(py, py.None());
+            return core.settled(py, Ok(py.None()));
         }
-        let closed = core.submit(py, whole!(|c| c.close_mirror().await?), none)?;
+        let closed = PyClient::close_mirror(slf.as_super())?;
         core.release(py);
         Ok(closed)
     }

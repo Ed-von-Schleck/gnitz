@@ -116,6 +116,16 @@ impl GnitzClient {
         self.txn_mut()?.release_savepoint(at)
     }
 
+    /// End savepoint `at`, releasing it: with its writes when `keep`, after
+    /// returning the transaction to it otherwise. Errors as
+    /// [`Self::txn_rollback_to`] and [`Self::txn_release`] do.
+    pub fn txn_end_savepoint(&mut self, at: SavepointId, keep: bool) -> Result<(), ClientError> {
+        if !keep {
+            self.txn_rollback_to(at)?;
+        }
+        self.txn_release(at)
+    }
+
     /// The open transaction's buffer; errors when none is open.
     fn txn_mut(&mut self) -> Result<&mut TxnBuffer, ClientError> {
         self.txn.as_mut().ok_or_else(no_transaction)
@@ -480,10 +490,7 @@ impl GnitzClient {
         // again after a stale descriptor reads every row afresh.
         let start = self.txn_savepoint(None)?;
         let ran = self.txn_cascade(read).await;
-        if ran.is_err() {
-            self.txn_rollback_to(start)?;
-        }
-        self.txn_release(start)?;
+        self.txn_end_savepoint(start, ran.is_ok())?;
         ran
     }
 

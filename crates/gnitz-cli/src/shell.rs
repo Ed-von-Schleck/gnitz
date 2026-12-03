@@ -232,16 +232,12 @@ impl Shell {
     /// with it. Each fails harmlessly once the transaction, or a statement
     /// moving the savepoints, has ended `at`.
     fn end_statement_savepoint(&mut self, at: SavepointId, result: &Result<Vec<SqlResult>, GnitzSqlError>) {
-        match result {
-            Err(_) => {
-                let _ = self.client.txn_rollback_to(at);
-                let _ = self.client.txn_release(at);
-            }
-            Ok(results) if results.iter().any(|r| matches!(r, SqlResult::Savepoint { .. })) => {}
-            Ok(_) => {
-                let _ = self.client.txn_release(at);
-            }
+        if let Ok(results) = result
+            && results.iter().any(|r| matches!(r, SqlResult::Savepoint { .. }))
+        {
+            return;
         }
+        let _ = self.client.txn_end_savepoint(at, result.is_ok());
     }
 
     fn show(&mut self, result: SqlResult) {

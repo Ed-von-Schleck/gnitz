@@ -1,7 +1,8 @@
 """`gnitz.aio` — what a client on an event loop owes of its own.
 
 Submit-on-call, pipelining, reply correlation across mixed verb kinds, error
-propagation out of a gather, a held sync and its cancellation, and the loop's
+propagation out of a gather, a held sync and its cancellation, a cancelled
+transaction block's entry, and the loop's
 own costs. The decode is shared with the sync client (`scan_result`), so a
 value- or row-level claim belongs to the coordinate that owns it —
 `mutation_pattern`, `value_domain`, `read_verb` — not here.
@@ -299,6 +300,45 @@ async def test_a_cancelled_sync_loses_nothing(client, aconn):
     with pytest.raises(asyncio.CancelledError):
         await task
     await next_sync_brings(range(10, 20))
+
+
+async def test_a_task_cancelled_entering_a_block_leaves_no_transaction(client, aconn, table):
+    """The block's entry runs whether or not its task is still waiting, so a
+    task cancelled while it waits, or once the entry is answered but before
+    the task resumes, ends the block the entry began."""
+
+    async def enter():
+        async with aconn.transaction():
+            pytest.fail("the block's body runs")
+
+    async def no_transaction_is_open(key):
+        assert await aconn.push(table, kv((key, 10))) > 0, "written at once"
+
+    def entering():
+        # Queued behind a scan, the entry is answered only after its task waits.
+        busy = aconn.scan(table, KV)
+        return busy, asyncio.ensure_future(enter())
+
+    busy, task = entering()
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await busy
+    await no_transaction_is_open(1)
+
+    _, task = entering()
+    await asyncio.sleep(0)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 20
+    while not task._fut_waiter.done():
+        assert loop.time() < deadline, "the entry was never answered"
+        await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await no_transaction_is_open(2)
+    assert bag(client.scan(table, KV)) == {(1, 10): 1, (2, 10): 1}
 
 
 # ---------------------------------------------------------------------------

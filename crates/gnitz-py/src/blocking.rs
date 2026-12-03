@@ -49,7 +49,7 @@ impl PyGnitzClient {
         // Bound first, so the slot's lock is down before the checkpoint runs.
         let taken = slf.as_super().get().blocking_slot()?.take();
         match taken {
-            Some(mut client) => call(&mut client, slf.py(), async |c| c.close_mirror().await),
+            Some(mut client) => call(&mut client, slf.py(), GnitzClient::close_mirror),
             None => Ok(()),
         }
     }

@@ -207,6 +207,11 @@ async with aio.connect(target) as conn:
     await conn.execute_sql("SELECT * FROM revenue")
 ```
 
+A [transaction](#transactions) belongs to the client, not to a task: while
+`async with conn.transaction()` is open, every task's writes on the client join
+it. Keep a block's calls in one task, or give each concurrent transaction a
+client of its own.
+
 ## Testing
 
 `pytest_plugins = ["gnitz.testing"]` in a `conftest.py` provides the fixtures

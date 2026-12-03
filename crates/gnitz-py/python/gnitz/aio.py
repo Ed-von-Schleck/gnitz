@@ -54,6 +54,19 @@ async def _claimed(delivery: "asyncio.Future[Any]") -> Synced:
     return taken
 
 
+async def _entered(began: "asyncio.Future[Any]", txn: Any) -> Any:
+    """What `Txn.__aenter__` returns. A task cancelled while it waits never
+    runs the block's `__aexit__`, so this queues it in its place: behind the
+    entry, it ends what the entry began, and nothing if it began nothing."""
+    try:
+        return await began
+    except asyncio.CancelledError:
+        # Retrieved here, as nobody awaits it: a client closed meanwhile fails it.
+        ended = txn.__aexit__(asyncio.CancelledError, None, None)
+        ended.add_done_callback(lambda f: f.cancelled() or f.exception())
+        raise
+
+
 def connect(target: str | None = None, schema: str = "public") -> AsyncGnitzClient:
     """A client of the gnitz server at `target`, ``GNITZ_TARGET`` where it is
     not given, with unqualified relation names resolving in `schema`;
