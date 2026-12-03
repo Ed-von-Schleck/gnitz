@@ -60,7 +60,7 @@ pub(super) enum ReadCase {
         /// [`RowsReply::copied`].
         copied: Vec<(u32, u32)>,
         /// `FOR UPDATE`: inside a transaction, the rows the result holds are
-        /// locked ([`GnitzClient::txn_read_for_update`]). Only a read of a
+        /// locked ([`GnitzClient::txn_lock_rows`]). Only a read of a
         /// table sets it.
         locks: bool,
     },
@@ -380,16 +380,15 @@ pub(crate) async fn execute_select(client: &mut GnitzClient, plan: ReadPlan) -> 
     }
     let (batch, lsn) = match case {
         ReadCase::Constant { row } => (row, None),
-        // Outside a transaction a lock would be released at once, as in
-        // PostgreSQL's autocommit, so the read is a plain one. As in
-        // PostgreSQL, the rows an OFFSET skips are locked too.
-        ReadCase::Rows { read, locks: true, .. } if client.txn_active() => {
-            let lock = |rows: &ZSetBatch| cut.cuts().then(|| cut.through_offset().apply(rows.clone()));
-            let reply = client.txn_read_for_update(&read.desc, read.spec, &schema, lock).await?;
-            (reply.batch, reply.lsn)
-        }
-        ReadCase::Rows { read, .. } => {
-            let reply = client.txn_scan_spec(&read.desc, read.spec, &schema).await?;
+        ReadCase::Rows { read, locks, .. } => {
+            let mut reply = client.txn_scan_spec(&read.desc, read.spec, &schema).await?;
+            // Outside a transaction a lock would be released at once, as in
+            // PostgreSQL's autocommit, so the read is a plain one. As in
+            // PostgreSQL, the rows an OFFSET skips are locked too.
+            if locks && client.txn_active() {
+                reply.batch = cut.through_end(reply.batch);
+                client.txn_lock_rows(&read.desc, &reply).await?;
+            }
             (reply.batch, reply.lsn)
         }
         ReadCase::Fold { read, mut finish, .. } => {

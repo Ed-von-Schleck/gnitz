@@ -4,7 +4,7 @@
 use gnitz_core::{Schema, ZSetBatch};
 use gnitz_wire::{OrderKey, WeightSlots};
 use gnitz_zset::algebra::{OrderCol, RowRanking, order_cols};
-use gnitz_zset::repr::{Pick, materialize_carrying};
+use gnitz_zset::repr::{MemBatch, Pick, materialize_carrying};
 
 use crate::error::GnitzSqlError;
 
@@ -50,16 +50,6 @@ impl ResultCut {
         self.slice.keep == 0
     }
 
-    /// This cut with no OFFSET: every row up to the slice's end, under the same
-    /// order, so it holds every row [`Self::apply`] keeps.
-    pub(crate) fn through_offset(&self) -> ResultCut {
-        let keep = self.slice.end().unwrap_or(u64::MAX);
-        ResultCut {
-            keys: self.keys.clone(),
-            slice: WeightSlots { skip: 0, keep },
-        }
-    }
-
     /// `batch` sorted and cut to the slice, counting logical rows by weight.
     pub(crate) fn apply(&self, batch: ZSetBatch) -> ZSetBatch {
         if self.is_identity() {
@@ -70,16 +60,7 @@ impl ResultCut {
             view.weights().all(|w| w > 0),
             "client cut: non-positive weight violates the bag invariant"
         );
-        let as_usize = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
-        let end = self.slice.end().map_or(usize::MAX, as_usize);
-        let rows: Vec<u32> = if self.keys.is_empty() {
-            // Every entry holds at least one logical row, so the first `end` entries cover the slice.
-            (0..view.len().min(end) as u32).collect()
-        } else {
-            let mut ranking = RowRanking::new(&self.keys, &view);
-            ranking.keep_smallest(end);
-            ranking.sorted()
-        };
+        let rows = self.ranked(&view);
         if !self.cuts() {
             return batch.gather(&rows);
         }
@@ -98,6 +79,34 @@ impl ResultCut {
         }
         ZSetBatch::of(batch.schema(), materialize_carrying(&[view], view.schema(), &picks))
     }
+
+    /// The rows of `batch` through the slice's end, ranked: a superset of the rows
+    /// [`Self::apply`] keeps and of those its OFFSET skips, so `apply` of them is
+    /// `apply` of `batch`. `batch` itself where the slice has no end.
+    pub(crate) fn through_end(&self, batch: ZSetBatch) -> ZSetBatch {
+        if self.slice.end().is_none() {
+            return batch;
+        }
+        let rows = self.ranked(&batch.view());
+        batch.gather(&rows)
+    }
+
+    /// The rows of `view` through the slice's end, in order: the first entries up to its
+    /// end, which cover it, each holding at least one logical row.
+    fn ranked(&self, view: &MemBatch) -> Vec<u32> {
+        let end = self.slice.end().map_or(usize::MAX, as_usize);
+        if self.keys.is_empty() {
+            return (0..view.len().min(end) as u32).collect();
+        }
+        let mut ranking = RowRanking::new(&self.keys, view);
+        ranking.keep_smallest(end);
+        ranking.sorted()
+    }
+}
+
+/// A count of logical rows as a count of entries, saturated.
+fn as_usize(n: u64) -> usize {
+    usize::try_from(n).unwrap_or(usize::MAX)
 }
 
 #[cfg(test)]

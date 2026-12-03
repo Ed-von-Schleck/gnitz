@@ -76,6 +76,9 @@ _KV_WRITES = [
     "SELECT grp, COUNT(*) AS n, SUM(val) AS s, MIN(val) AS lo, MAX(val) AS hi FROM {r} GROUP BY grp",
     "SELECT grp, MAX(val) AS hi FROM {r} WHERE pk < 62 GROUP BY grp ORDER BY grp LIMIT 2",
     "SELECT COUNT(*) AS n FROM {r} WHERE pk BETWEEN 1 AND 4",
+    # Every key the bound names is deleted in the transaction: no server is
+    # asked, and the global fold still answers its one row.
+    "SELECT COUNT(*) AS n, SUM(val) AS s FROM {r} WHERE pk IN (1, 59)",
     "SELECT DISTINCT grp FROM {r} WHERE pk IN (1, 4, 60, 70)",
 ])
 def test_a_select_in_a_transaction_reads_its_writes(client, query):

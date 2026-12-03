@@ -284,61 +284,52 @@ impl GnitzClient {
         Ok(count)
     }
 
-    /// A read of table `target` that locks rows (SELECT … FOR UPDATE), inside
-    /// the open transaction: `spec`'s rows, replied in `reply`, a layout
-    /// keeping the table's key region. `lock` picks, from those rows, the ones
-    /// whose keys it locks; `None` locks every row. Each row of those keys is
+    /// Lock the rows of `read`, a read of table `target` by
+    /// [`Self::txn_scan_spec`] in the open transaction under a layout keeping
+    /// the table's key region (SELECT … FOR UPDATE). Each row of its keys is
     /// read again whole, by key, and written back unchanged, a read-modify-write
-    /// of that row whose basis is the first read: a commit to one of its keys
-    /// after that read refuses the transaction's COMMIT — refused at once
-    /// `TxnConflict` where it deleted the row before the second read — and the
-    /// COMMIT refuses another transaction whose read of one of them it follows.
-    /// A row the transaction wrote itself is not written again. Refused outside
-    /// a transaction, while it is aborted, and where [`Self::txn_scan_spec`]
-    /// refuses the read.
-    pub async fn txn_read_for_update(
-        &mut self,
-        target: &RelDescriptor,
-        spec: ReadSpec,
-        reply: &Arc<Schema>,
-        lock: impl FnOnce(&ZSetBatch) -> Option<ZSetBatch>,
-    ) -> Result<ScanReply, ClientError> {
+    /// of that row whose basis is `read`: a commit to one of its keys after that
+    /// read refuses the transaction's COMMIT — refused at once `TxnConflict`
+    /// where it deleted the row before the second read — and the COMMIT refuses
+    /// another transaction whose read of one of them it follows. A row the
+    /// transaction wrote itself is not written again. Refused outside a
+    /// transaction and while it is aborted.
+    pub async fn txn_lock_rows(&mut self, target: &RelDescriptor, read: &ScanReply) -> Result<(), ClientError> {
         self.txn_mut()?.refuse_aborted()?;
         let schema = &target.schema;
         debug_assert!(
-            reply.layout().same_key_types(schema.layout()),
+            read.batch.schema().layout().same_key_types(schema.layout()),
             "a locking read keeps its table's key"
         );
         // A table's read is the server's, so it carries an LSN where it asked
         // the server at all.
-        let ScanReply { batch, lsn } = self.txn_scan_spec(target, spec, reply).await?;
-        let Some(lsn) = lsn else {
+        let Some(lsn) = read.lsn else {
             // Every row is the transaction's own: there is nothing to lock.
-            return Ok(ScanReply { batch, lsn: None });
+            return Ok(());
         };
-        let mut keys = lock(&batch).as_ref().unwrap_or(&batch).pk_keys();
+        let mut keys = read.batch.pk_keys();
         if let Some(t) = self.txn.as_mut().expect("checked above").table_mut(target.tid) {
             let (_, index) = t.indexed();
             keys.retain(|k| !index.last_op.contains_key(k));
         }
-        if !keys.is_empty() {
-            let asked = keys.len();
-            let whole = ReadSpec::all_rows(ReadBound::PkSet(keys));
-            let rows = self.scan_served(target, &whole, schema).await?.batch;
-            if rows.len() != asked {
-                return Err(conflict(format!(
-                    "a row of relation {} this read locks was deleted since it was read",
-                    target.tid
-                )));
-            }
-            // In key order, the order a worker's unique-key rule cancels a row
-            // written back unchanged in.
-            let locked = ZSetBatch::of(schema, rows.into_batch().into_consolidated());
-            let basis = Some(ReadBasis { lsn, whole_table: false });
-            let txn = self.txn.as_mut().expect("checked above");
-            txn.push(target, locked, WireConflictMode::Update, basis)?;
+        if keys.is_empty() {
+            return Ok(());
         }
-        Ok(ScanReply { batch, lsn: Some(lsn) })
+        let asked = keys.len();
+        let whole = ReadSpec::all_rows(ReadBound::PkSet(keys));
+        let rows = self.scan_served(target, &whole, schema).await?.batch;
+        if rows.len() != asked {
+            return Err(conflict(format!(
+                "a row of relation {} this read locks was deleted since it was read",
+                target.tid
+            )));
+        }
+        // In key order, the order a worker's unique-key rule cancels a row
+        // written back unchanged in.
+        let locked = ZSetBatch::of(schema, rows.into_batch().into_consolidated());
+        let basis = Some(ReadBasis { lsn, whole_table: false });
+        let txn = self.txn.as_mut().expect("checked above");
+        txn.push(target, locked, WireConflictMode::Update, basis)
     }
 
     /// [`Self::scan_spec`] as the open transaction sees it: the server's rows
@@ -659,9 +650,6 @@ fn split_read(
             true
         }
     };
-    if picks.is_empty() {
-        return Ok((asked.then_some(spec), ZSetBatch::new(reply)));
-    }
     // The gather's sources are the families picked from alone, so a read
     // costs no more for every family the table holds; they all share its
     // layout.

@@ -1,9 +1,9 @@
-//! [`GnitzClient::txn_read_for_update`] against a real server: two connections
+//! [`GnitzClient::txn_lock_rows`] against a real server: two connections
 //! on one table `t(pk, val)` holding `(1, 10)` and `(2, 20)`, `a` locking rows
 //! inside a transaction while `b` commits around it.
 
 use super::*;
-use crate::{RelDescriptor, RmwRead};
+use crate::{RelDescriptor, RmwRead, ScanReply};
 use gnitz_wire::{ReadSink, WireStatus};
 
 struct Fixture {
@@ -40,15 +40,16 @@ fn lock(f: &mut Fixture, keep: &'static [u64]) -> Result<Vec<u64>, ClientError> 
         predicate: Vec::new(),
         sink: ReadSink::all_rows(),
     };
-    let kept = |rows: &ZSetBatch| {
-        let kept: Vec<u32> = (0..rows.len() as u32)
-            .filter(|&r| keep.contains(&(rows.pk(r as usize) as u64)))
-            .collect();
-        rows.gathered(&kept)
+    let rows = block_on(f.a.txn_scan_spec(&f.target, spec, &f.target.schema))?;
+    let kept: Vec<u32> = (0..rows.batch.len() as u32)
+        .filter(|&r| keep.contains(&(rows.batch.pk(r as usize) as u64)))
+        .collect();
+    let read = ScanReply {
+        batch: rows.batch.gather(&kept),
+        lsn: rows.lsn,
     };
-    let reply =
-        block_on(f.a.txn_read_for_update(&f.target, spec, &Arc::clone(&f.target.schema), |rows| Some(kept(rows))))?;
-    let batch = kept(&reply.batch);
+    block_on(f.a.txn_lock_rows(&f.target, &read))?;
+    let batch = read.batch;
     let mut keys: Vec<u64> = (0..batch.len()).map(|r| batch.pk(r) as u64).collect();
     keys.sort_unstable();
     Ok(keys)
@@ -144,12 +145,10 @@ fn a_row_deleted_before_its_re_read_refuses_the_read() {
         predicate: Vec::new(),
         sink: ReadSink::all_rows(),
     };
-    let Fixture { a, b, .. } = &mut f;
-    let read = block_on(a.txn_read_for_update(&target, spec, &Arc::clone(&target.schema), |_| {
-        let gone = ZSetBatch::key_rows(&target.schema, target.schema.pk_keys([[1]]).as_bytes(), -1);
-        block_on(b.push(target.tid, gone, WireConflictMode::Update)).unwrap();
-        None
-    }));
+    let read = block_on(f.a.txn_scan_spec(&target, spec, &target.schema)).unwrap();
+    let gone = ZSetBatch::key_rows(&target.schema, target.schema.pk_keys([[1]]).as_bytes(), -1);
+    block_on(f.b.push(target.tid, gone, WireConflictMode::Update)).unwrap();
+    let read = block_on(f.a.txn_lock_rows(&target, &read));
     let err = read.expect_err("a locked row was deleted before its re-read");
     assert_eq!(err.status(), Some(WireStatus::TxnConflict), "{err:?}");
     f.a.txn_rollback().unwrap();
