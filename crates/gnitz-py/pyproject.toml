@@ -32,7 +32,7 @@ Repository = "https://github.com/Ed-von-Schleck/gnitz"
 server = ["gnitz-server==0.1.10"]
 dev = [
     "pytest>=9.2",
-    "pytest-asyncio>=0.24",
+    "pytest-asyncio>=1.5",
     "ty>=1.1",
     "ruff>=0.17.6,<0.18",
     "maturin>=1.0,<2.0",
@@ -45,8 +45,10 @@ dev = [
 
 [tool.pytest.ini_options]
 xfail_strict = true
-# Every `async def` test and fixture runs on pytest-asyncio's loop unmarked.
+# Every `async def` test and fixture runs on pytest-asyncio's loop unmarked,
+# each on a loop of its own test.
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 # A server data dir holds a fallocated SAL, so the defaults (keep 3 sessions,
 # keep every test's dir) are unaffordable. "failed" makes the tmp_path teardown
 # drop a passing test's dir at end of test, which is what bounds a green run's
