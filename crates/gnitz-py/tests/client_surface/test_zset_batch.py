@@ -212,9 +212,8 @@ class TestAppendKeywordPlan:
 
     def test_signature_is_introspectable(self):
         """`help()` and `inspect` read the method's runtime text signature, not
-        the stub, and stubtest skips a method whose signature it cannot read. A
-        malformed `__text_signature__` on the raw method slot makes this call
-        raise."""
+        the stub. A malformed `__text_signature__` on the raw method slot makes
+        this call raise."""
         assert "_weight" in inspect.signature(ZSetBatch.append).parameters
 
 

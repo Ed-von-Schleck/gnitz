@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import uuid
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 
 import pytest
 
@@ -39,7 +39,7 @@ def gnitz_target(gnitz_server: gnitz.LocalServer) -> str:
 
 
 @contextlib.contextmanager
-def fresh_schema(target: str, name: str) -> Iterator[gnitz.GnitzClient]:
+def fresh_schema(target: str, name: str) -> Generator[gnitz.GnitzClient]:
     """A connection to `target` whose unqualified names resolve in a new
     schema `name`, dropped with everything in it on exit.
 

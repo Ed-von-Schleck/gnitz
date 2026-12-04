@@ -32,7 +32,7 @@ server = ["gnitz-server==0.1.10"]
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
-    "mypy>=1.18",
+    "ty>=1.1",
     "maturin>=1.0,<2.0",
     "jupyterlab>=4.0",
     # The differential test (difftest/) and its reference engines.
@@ -51,6 +51,14 @@ asyncio_mode = "auto"
 # peak; a failing test keeps its dir, which is what makes a red run debuggable.
 tmp_path_retention_count  = 1
 tmp_path_retention_policy = "failed"
+
+# The package with its stub, and a consumer's module of it, whose
+# `assert_type`s and `ty: ignore`s hold only with every warning an error.
+[tool.ty.src]
+include = ["python/gnitz", "tests/_typed_usage.py"]
+
+[tool.ty.terminal]
+error-on-warning = true
 
 [tool.maturin]
 module-name    = "gnitz._native"

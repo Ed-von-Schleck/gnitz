@@ -1,7 +1,7 @@
 """A consumer's code, type-checked and never run: what the package's types say
-each client class returns. `test_typing` runs mypy over it under `--strict`, so
-an `assert_type` that no longer holds fails there, and so does a `type: ignore`
-on a line that has stopped being an error.
+each client class returns. `test_typing` runs ty over it with every warning an
+error (the project's `[tool.ty]`), so an `assert_type` that no longer holds fails there, and so does a
+`ty: ignore` on a line that has stopped being an error.
 """
 import asyncio
 from typing import Any, assert_type
@@ -25,7 +25,7 @@ def batches() -> ZSetBatch:
         assert_type(row.val, Any)
         assert_type(row["val"], Any)
         assert_type(row[0], Any)
-    ColumnDef("pk")  # type: ignore[call-arg]
+    ColumnDef("pk")  # ty: ignore[missing-argument]
     return batch
 
 
@@ -35,8 +35,8 @@ def blocking(client: gnitz.GnitzClient) -> None:
     assert_type(tid, int)
     assert_type(client.push(tid, batches()), int)
     assert_type(client.push(tid, batches(), mode="error"), int)
-    client.push(tid, batches(), mode="upsert")  # type: ignore[arg-type]
-    client.push("t", batches())  # type: ignore[arg-type]
+    client.push(tid, batches(), mode="upsert")  # ty: ignore[invalid-argument-type]
+    client.push("t", batches())  # ty: ignore[invalid-argument-type]
     assert_type(client.delete(tid, KV, [1, 2]), None)
     assert_type(client.scan(tid, KV), ScanResult)
     assert_type(client.scan(tid, KV).lsn, int | None)
@@ -51,7 +51,7 @@ def blocking(client: gnitz.GnitzClient) -> None:
     assert_type(client.cursor(tid), tuple[int, int] | None)
     assert_type(client.mirror_poisoned, bool)
     assert_type(client.requests_sent, int)
-    client.frobnicate()  # type: ignore[attr-defined]
+    client.frobnicate()  # ty: ignore[missing-attribute]
 
     for result in client.execute_sql("SELECT pk FROM t"):
         assert_type(result, gnitz.SqlResult)
@@ -81,8 +81,8 @@ async def on_a_loop() -> None:
         assert_type(await conn.requests_sent, int)
         async with conn.transaction() as txn:
             assert_type(txn, gnitz.AsyncGnitzClient)
-        with conn.transaction():  # type: ignore[misc]
+        with conn.transaction():  # ty: ignore[invalid-context-manager]
             pass
-        conn.push(tid, batches()) + 1  # type: ignore[operator]
+        conn.push(tid, batches()) + 1  # ty: ignore[unsupported-operator]
     assert_type(await gnitz.aio.connect("sock"), gnitz.AsyncGnitzClient)
     assert_type(await conn.aclose(), None)

@@ -4,9 +4,7 @@
 !LICENSE-APACHE
 !LICENSE-MIT
 crates/target
-crates/**/.venv
+# Tool state in a crate's tree: venvs and caches.
+crates/*/**/.*
 crates/**/__pycache__
 crates/**/*.so
-crates/**/.ruff_cache
-crates/**/.mypy_cache
-crates/**/.pytest_cache

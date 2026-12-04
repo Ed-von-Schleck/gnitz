@@ -50,8 +50,7 @@ async def _claimed(delivery: "asyncio.Future[Any]") -> Synced:
         if delivery.done() and not delivery.cancelled() and delivery.exception() is None:
             delivery.result().release()
         raise
-    taken: Synced = reply.take()
-    return taken
+    return reply.take()
 
 
 async def _entered(began: "asyncio.Future[Any]", txn: Any) -> Any:
