@@ -12,8 +12,8 @@ compiles a residual against a scan, and DML compiles a program the client ships
 as a blob. Agreement across them is a property only a running cluster answers.
 """
 
-import pytest
 import gnitz
+import pytest
 from _exprs import filtered
 from _read import bag, rows, scanned
 from _sql import insert
@@ -23,8 +23,12 @@ U64_MAX = 2**64 - 1
 
 # One row per interesting sign and width, by pk. `s` is the one nullable column,
 # so a NULL anywhere else is the expression's own.
-_ROWS = {1: (1, -9, "alpha", 0.5, 5), 2: (2, 3, "beta", 1.5, U64_HIGH),
-         3: (3, -1, "100%", 2.7, 9), 4: (4, 0, None, 1e300, 0)}
+_ROWS = {
+    1: (1, -9, "alpha", 0.5, 5),
+    2: (2, 3, "beta", 1.5, U64_HIGH),
+    3: (3, -1, "100%", 2.7, 9),
+    4: (4, 0, None, 1e300, 0),
+}
 
 
 @pytest.fixture
@@ -32,7 +36,8 @@ def surf(client):
     """`t (pk, i, s, f, u)` holding `_ROWS`."""
     client.execute_sql(
         "CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, i BIGINT NOT NULL, "
-        "s TEXT, f DOUBLE NOT NULL, u BIGINT UNSIGNED NOT NULL)")
+        "s TEXT, f DOUBLE NOT NULL, u BIGINT UNSIGNED NOT NULL)"
+    )
     insert(client, "t", _ROWS.values())
 
 
@@ -97,17 +102,23 @@ def test_a_value_and_a_group_key_evaluate_alike_across_a_retraction(client, surf
     client.execute_sql(f"CREATE VIEW vg AS {grouped}")
 
     unchanged = {(3, 1, "1", 5.4, 4): 1, (4, 0, None, 2e300, 0): 1}
-    assert bag(scanned(client, "vp")) == bag(rows(client, proj)) == {
-        (1, 9, "a", 1.0, 2): 1, (2, 3, "b", 3.0, U64_HIGH // 2): 1, **unchanged}
-    assert bag(scanned(client, "vg")) == bag(rows(client, grouped)) == {
-        ("a", 1, -9): 1, ("b", 1, 3): 1, ("1", 1, -1): 1, (None, 1, 0): 1}
+    assert (
+        bag(scanned(client, "vp"))
+        == bag(rows(client, proj))
+        == {(1, 9, "a", 1.0, 2): 1, (2, 3, "b", 3.0, U64_HIGH // 2): 1, **unchanged}
+    )
+    assert (
+        bag(scanned(client, "vg"))
+        == bag(rows(client, grouped))
+        == {("a", 1, -9): 1, ("b", 1, 3): 1, ("1", 1, -1): 1, (None, 1, 0): 1}
+    )
 
     client.execute_sql("UPDATE t SET s = 'gamma', i = 9 WHERE pk = 1")
     client.execute_sql("DELETE FROM t WHERE pk = 2")
-    assert bag(scanned(client, "vp")) == bag(rows(client, proj)) == {
-        (1, 9, "g", 1.0, 2): 1, **unchanged}
-    assert bag(scanned(client, "vg")) == bag(rows(client, grouped)) == {
-        ("g", 1, 9): 1, ("1", 1, -1): 1, (None, 1, 0): 1}
+    assert bag(scanned(client, "vp")) == bag(rows(client, proj)) == {(1, 9, "g", 1.0, 2): 1, **unchanged}
+    assert (
+        bag(scanned(client, "vg")) == bag(rows(client, grouped)) == {("g", 1, 9): 1, ("1", 1, -1): 1, (None, 1, 0): 1}
+    )
 
 
 def test_a_set_right_hand_side_computes_over_every_column_it_can_read(client):
@@ -117,14 +128,13 @@ def test_a_set_right_hand_side_computes_over_every_column_it_can_read(client):
     readable through the client adapter like any other column; and an unsigned
     operand divides in the unsigned domain."""
     client.execute_sql(
-        "CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, a BIGINT, "
-        "s TEXT NOT NULL, u BIGINT UNSIGNED NOT NULL)")
-    client.execute_sql(f"INSERT INTO t VALUES (41, NULL, '  pad  ', {U64_HIGH}), "
-                       "(7, 5, 'keep', 4)")
+        "CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, a BIGINT, s TEXT NOT NULL, u BIGINT UNSIGNED NOT NULL)"
+    )
+    client.execute_sql(f"INSERT INTO t VALUES (41, NULL, '  pad  ', {U64_HIGH}), (7, 5, 'keep', 4)")
 
     client.execute_sql("UPDATE t SET a = a + pk, s = TRIM(s), u = u / 2")
     assert bag(scanned(client, "t")) == {
-        (41, None, "pad", U64_HIGH // 2): 1,   # NULL + 41 stays NULL, not 41
+        (41, None, "pad", U64_HIGH // 2): 1,  # NULL + 41 stays NULL, not 41
         (7, 12, "keep", 2): 1,
     }
 
@@ -140,17 +150,18 @@ def test_a_wide_literal_is_checked_against_its_target_before_any_row(client):
     SET parses its literal against the *target's* type rather than against the
     register file, so the top of the unsigned range is writable on both
     assignment surfaces."""
-    client.execute_sql(
-        "CREATE TABLE t (pk BIGINT UNSIGNED NOT NULL PRIMARY KEY, "
-        "v BIGINT UNSIGNED NOT NULL)")
+    client.execute_sql("CREATE TABLE t (pk BIGINT UNSIGNED NOT NULL PRIMARY KEY, v BIGINT UNSIGNED NOT NULL)")
     client.execute_sql("INSERT INTO t VALUES (1, 100)")
 
     for stmt, needle in (
-            (f"DELETE FROM t WHERE v + {U64_MAX + 1} = 0", "does not fit a 64-bit register"),
-            (f"UPDATE t SET v = {U64_MAX + 1} WHERE pk = 999", "BIGINT UNSIGNED value out of range"),
-            ("UPDATE t SET v = -1 WHERE pk = 999", "BIGINT UNSIGNED value out of range"),
-            (f"INSERT INTO t VALUES (2, 1) ON CONFLICT (pk) DO UPDATE SET v = {U64_MAX + 1}",
-             "BIGINT UNSIGNED value out of range")):
+        (f"DELETE FROM t WHERE v + {U64_MAX + 1} = 0", "does not fit a 64-bit register"),
+        (f"UPDATE t SET v = {U64_MAX + 1} WHERE pk = 999", "BIGINT UNSIGNED value out of range"),
+        ("UPDATE t SET v = -1 WHERE pk = 999", "BIGINT UNSIGNED value out of range"),
+        (
+            f"INSERT INTO t VALUES (2, 1) ON CONFLICT (pk) DO UPDATE SET v = {U64_MAX + 1}",
+            "BIGINT UNSIGNED value out of range",
+        ),
+    ):
         with pytest.raises(gnitz.GnitzRefusedError, match=needle):
             client.execute_sql(stmt)
     assert bag(scanned(client, "t")) == {(1, 100): 1}
@@ -158,8 +169,7 @@ def test_a_wide_literal_is_checked_against_its_target_before_any_row(client):
     client.execute_sql(f"DELETE FROM t WHERE v = {U64_MAX}")
     assert bag(scanned(client, "t")) == {(1, 100): 1}
 
-    client.execute_sql(
-        f"INSERT INTO t VALUES (1, 1) ON CONFLICT (pk) DO UPDATE SET v = {U64_MAX}")
+    client.execute_sql(f"INSERT INTO t VALUES (1, 1) ON CONFLICT (pk) DO UPDATE SET v = {U64_MAX}")
     assert bag(scanned(client, "t")) == {(1, U64_MAX): 1}
     client.execute_sql(f"UPDATE t SET v = {U64_MAX - 1}")
     assert bag(scanned(client, "t")) == {(1, U64_MAX - 1): 1}
@@ -174,24 +184,23 @@ def test_a_set_right_hand_side_computes_a_float_into_any_numeric_column(client):
     client.execute_sql(
         "CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, d DOUBLE NOT NULL, "
         "r REAL, i BIGINT, n DECIMAL(10, 2) NOT NULL); "
-        "CREATE VIEW v AS SELECT * FROM t")
+        "CREATE VIEW v AS SELECT * FROM t"
+    )
     client.execute_sql(
-        "INSERT INTO t VALUES (1, 0.5, NULL, NULL, 1.25), (2, -1.5, NULL, NULL, 0), "
-        "(3, 2.5, NULL, NULL, -3.5)")
+        "INSERT INTO t VALUES (1, 0.5, NULL, NULL, 1.25), (2, -1.5, NULL, NULL, 0), (3, 2.5, NULL, NULL, -3.5)"
+    )
 
     client.execute_sql("UPDATE t SET d = d + 1.0, r = d * 2, i = d, n = d")
-    want = {(1, 1.5, 1.0, 0, "0.50"): 1, (2, -0.5, -3.0, -2, "-1.50"): 1,
-            (3, 3.5, 5.0, 2, "2.50"): 1}
+    want = {(1, 1.5, 1.0, 0, "0.50"): 1, (2, -0.5, -3.0, -2, "-1.50"): 1, (3, 3.5, 5.0, 2, "2.50"): 1}
     for name in ("t", "v"):
         got = {(r.pk, r.d, r.r, r.i, str(r.n)): r._weight for r in scanned(client, name)}
         assert got == want, name
 
     client.execute_sql("UPDATE t SET d = n * 2, i = d * 3 WHERE pk = 1")
     client.execute_sql(
-        "INSERT INTO t VALUES (2, 0, NULL, NULL, 0) "
-        "ON CONFLICT (pk) DO UPDATE SET d = d - 0.25, r = pk / 4.0, i = -d")
-    want = {(1, 1.0, 1.0, 4, "0.50"): 1, (2, -0.75, 0.5, 0, "-1.50"): 1,
-            (3, 3.5, 5.0, 2, "2.50"): 1}
+        "INSERT INTO t VALUES (2, 0, NULL, NULL, 0) ON CONFLICT (pk) DO UPDATE SET d = d - 0.25, r = pk / 4.0, i = -d"
+    )
+    want = {(1, 1.0, 1.0, 4, "0.50"): 1, (2, -0.75, 0.5, 0, "-1.50"): 1, (3, 3.5, 5.0, 2, "2.50"): 1}
     for name in ("t", "v"):
         got = {(r.pk, r.d, r.r, r.i, str(r.n)): r._weight for r in scanned(client, name)}
         assert got == want, name
@@ -201,16 +210,15 @@ def test_a_computed_float_outside_its_column_is_refused_and_nothing_written(clie
     """A computed float that rounds outside an integer column, NaN or an
     infinity into one, and a finite float past REAL's range are refused per row,
     as PostgreSQL refuses them, and the statement writes no row."""
-    client.execute_sql(
-        "CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, d DOUBLE NOT NULL, "
-        "s SMALLINT, r REAL)")
+    client.execute_sql("CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, d DOUBLE NOT NULL, s SMALLINT, r REAL)")
     client.execute_sql("INSERT INTO t VALUES (1, 0.5, 0, 0), (2, 32767.5, 0, 0)")
     for stmt, needle in (
-            ("UPDATE t SET s = d", "SMALLINT value out of range: 32767.5"),
-            ("UPDATE t SET s = -d - 2.0", "SMALLINT value out of range: -32769.5"),
-            ("UPDATE t SET s = SQRT(-d)", "SMALLINT value out of range: NaN"),
-            ("UPDATE t SET s = d * 1e300 * 1e300", "SMALLINT value out of range: Infinity"),
-            ("UPDATE t SET r = d * 1e300", "FLOAT value out of range")):
+        ("UPDATE t SET s = d", "SMALLINT value out of range: 32767.5"),
+        ("UPDATE t SET s = -d - 2.0", "SMALLINT value out of range: -32769.5"),
+        ("UPDATE t SET s = SQRT(-d)", "SMALLINT value out of range: NaN"),
+        ("UPDATE t SET s = d * 1e300 * 1e300", "SMALLINT value out of range: Infinity"),
+        ("UPDATE t SET r = d * 1e300", "FLOAT value out of range"),
+    ):
         with pytest.raises(gnitz.GnitzRefusedError, match=needle):
             client.execute_sql(stmt)
     assert bag(scanned(client, "t")) == {(1, 0.5, 0, 0.0): 1, (2, 32767.5, 0, 0.0): 1}

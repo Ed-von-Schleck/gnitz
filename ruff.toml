@@ -1,0 +1,23 @@
+# Every Python file of the repo: the client package, its tests and difftest,
+# the benchmarks and the container scripts. Run through the gnitz-py venv,
+# which pins ruff (`make py-fmt`, `make py-lint`).
+line-length = 120
+target-version = "py314"
+# Code quoted in prose keeps the author's layout.
+extend-exclude = ["*.md"]
+
+[lint]
+select = ["E", "W", "F", "I", "B", "UP", "RUF"]
+ignore = [
+    "E501",  # line length is the formatter's
+    "B023",  # closures over a loop variable here are called within their iteration
+    "E731",  # a local lambda names a small predicate
+    "E741",  # `l` and `r` name the two sides of a join
+    "RUF012",  # class-level tables are shared constants, never mutated
+]
+# The notation of the Z-set algebra, in docstrings and messages.
+allowed-confusables = ["×", "−", "∪", "ν"]
+
+[lint.per-file-ignores]
+# Each loop body is the bare expression being measured.
+"benchmarks/scenarios/client.py" = ["B015", "B018", "RUF059"]

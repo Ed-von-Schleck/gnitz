@@ -30,8 +30,10 @@ def insert(client, table, rows):
 def inserting(table, rows):
     """The `churn` step inserting `rows`, `{pk: rest of the row}`, into `table`;
     a scalar pk or row is one column."""
+
     def cols(v):
         return v if isinstance(v, tuple) else (v,)
+
     return f"INSERT INTO {table} VALUES {values((*cols(k), *cols(r)) for k, r in rows.items())}", table, rows
 
 

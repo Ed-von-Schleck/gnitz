@@ -84,41 +84,60 @@ def _n(v, width, digits=0):
 
 def print_phase(phase):
     rows, wall = max(phase["rows"], 1), phase["wall_s"]
-    print(f"\n  {phase['name']}: {phase['rows']:,} rows in {wall:.3f} s"
-          + (f" ({phase['rows'] / wall:,.0f} rows/s)" if phase["rows"] and wall else "")
-          + (f"; ready after {phase['ready_s'] * 1e3:.0f} ms, {phase['rebuilt_views']} views rebuilt"
-             if "ready_s" in phase else ""))
+    print(
+        f"\n  {phase['name']}: {phase['rows']:,} rows in {wall:.3f} s"
+        + (f" ({phase['rows'] / wall:,.0f} rows/s)" if phase["rows"] and wall else "")
+        + (
+            f"; ready after {phase['ready_s'] * 1e3:.0f} ms, {phase['rebuilt_views']} views rebuilt"
+            if "ready_s" in phase
+            else ""
+        )
+    )
     w = workers_of(phase)
     lines = [("client", ["client"]), ("master", ["master"]), ("workers", w)]
-    print(f"    {'':<9} {'instr/row':>10} {'kernel/row':>10} {'cpu ms':>8} {'runq ms':>8} {'busy':>5} "
-          f"{'syscalls':>9} {'ring':>7} {'syncs':>6} {'switches':>8} {'faults':>7} {'written B':>11} {'rss MB':>7}")
+    print(
+        f"    {'':<9} {'instr/row':>10} {'kernel/row':>10} {'cpu ms':>8} {'runq ms':>8} {'busy':>5} "
+        f"{'syscalls':>9} {'ring':>7} {'syncs':>6} {'switches':>8} {'faults':>7} {'written B':>11} {'rss MB':>7}"
+    )
     for label, names in lines:
         g = fold(phase["groups"], names)
         if not g:
             continue
         cpu = g.get("run_ns", 0) / 1e6
         busy = cpu / (wall * 1e3 * max(len(names), 1)) if wall else 0
-        print(f"    {label:<9} {_n(g['instr_user'] / rows if 'instr_user' in g else None, 10)} "
-              f"{_n(g['instr_kernel'] / rows if 'instr_kernel' in g else None, 10)} {cpu:>8.1f} "
-              f"{g.get('runq_ns', 0) / 1e6:>8.1f} {busy:>5.0%} {_n(g.get('syscalls'), 9)} "
-              f"{_n(g.get('io_uring_enters'), 7)} {_n(g.get('syncs'), 6)} {_n(g.get('voluntary_switches'), 8)} "
-              f"{_n(g.get('minor_faults'), 7)} {_n(g.get('write_bytes'), 11)} "
-              f"{_n(g.get('rss_peak_bytes', 0) / 2**20 or None, 7, 1)}")
+        print(
+            f"    {label:<9} {_n(g['instr_user'] / rows if 'instr_user' in g else None, 10)} "
+            f"{_n(g['instr_kernel'] / rows if 'instr_kernel' in g else None, 10)} {cpu:>8.1f} "
+            f"{g.get('runq_ns', 0) / 1e6:>8.1f} {busy:>5.0%} {_n(g.get('syscalls'), 9)} "
+            f"{_n(g.get('io_uring_enters'), 7)} {_n(g.get('syncs'), 6)} {_n(g.get('voluntary_switches'), 8)} "
+            f"{_n(g.get('minor_faults'), 7)} {_n(g.get('write_bytes'), 11)} "
+            f"{_n(g.get('rss_peak_bytes', 0) / 2**20 or None, 7, 1)}"
+        )
     per_worker = worker_instr(phase)
     if len(per_worker) > 1 and sum(per_worker):
-        print(f"    busiest worker ran {max(per_worker) / sum(per_worker):.0%} of the workers' instructions, "
-              f"the idlest {min(per_worker) / sum(per_worker):.0%}")
+        print(
+            f"    busiest worker ran {max(per_worker) / sum(per_worker):.0%} of the workers' instructions, "
+            f"the idlest {min(per_worker) / sum(per_worker):.0%}"
+        )
     for kind, c in phase["calls"].items():
-        print(f"    {kind:<12} {c['n']:>6} calls  p50 {c['p50_ms']:8.3f}  p90 {c['p90_ms']:8.3f}  "
-              f"p99 {c['p99_ms']:8.3f}  max {c['max_ms']:8.3f} ms  ({c['sum_ms'] / 1e3:.3f} s in all)")
+        print(
+            f"    {kind:<12} {c['n']:>6} calls  p50 {c['p50_ms']:8.3f}  p90 {c['p90_ms']:8.3f}  "
+            f"p99 {c['p99_ms']:8.3f}  max {c['max_ms']:8.3f} ms  ({c['sum_ms'] / 1e3:.3f} s in all)"
+        )
 
 
 def print_record(record):
     v = record.get("verified")
     print(f"\n=== {key(record)}: {record['doc']}")
-    print(f"    {record['rows']:,} rows; "
-          + ("no view verified" if not v else f"{v.get('checked', 0)} views equal their backfill"
-             + (f", {len(v['skipped'])} not held to it" if v.get("skipped") else "")))
+    print(
+        f"    {record['rows']:,} rows; "
+        + (
+            "no view verified"
+            if not v
+            else f"{v.get('checked', 0)} views equal their backfill"
+            + (f", {len(v['skipped'])} not held to it" if v.get("skipped") else "")
+        )
+    )
     for phase in record["phases"]:
         print_phase(phase)
         for layer in record.get("layers", {}).values():
@@ -129,54 +148,68 @@ def print_record(record):
             print(f"  {name}: {line}")
     for name, snap in record["disk"].items():
         t = disk.totals(snap)
-        print(f"\n  disk, {name}: {t['shard_bytes']:,} shard bytes in {t['files']} files"
-              + (f", {t['per_value_byte']:.2f} per value byte" if t["per_value_byte"] else "")
-              + f" (base {t['base_bytes']:,}, views {t['view_bytes']:,}, "
-              f"traces and indexes {t['trace_index_bytes']:,}); {t['dead_rows']:.0%} dead rows")
+        print(
+            f"\n  disk, {name}: {t['shard_bytes']:,} shard bytes in {t['files']} files"
+            + (f", {t['per_value_byte']:.2f} per value byte" if t["per_value_byte"] else "")
+            + f" (base {t['base_bytes']:,}, views {t['view_bytes']:,}, "
+            f"traces and indexes {t['trace_index_bytes']:,}); {t['dead_rows']:.0%} dead rows"
+        )
 
 
 def print_summary(records):
     """Every phase of every scenario as one line: where a run's cost is."""
-    print(f"{'scenario':<30} {'phase':<22} {'rows':>9} {'srv instr/row':>13} {'kernel/row':>10} "
-          f"{'cli instr/row':>13} {'srv cpu s':>9} {'wall s':>7} {'syncs':>6} {'syscalls':>9} "
-          f"{'written B/row':>13} {'call p50 ms':>11} {'p99 ms':>8}")
+    print(
+        f"{'scenario':<30} {'phase':<22} {'rows':>9} {'srv instr/row':>13} {'kernel/row':>10} "
+        f"{'cli instr/row':>13} {'srv cpu s':>9} {'wall s':>7} {'syncs':>6} {'syscalls':>9} "
+        f"{'written B/row':>13} {'call p50 ms':>11} {'p99 ms':>8}"
+    )
     for r in records:
         for i, phase in enumerate(r["phases"]):
             m = metrics(phase)
             main = max(phase["calls"].items(), key=lambda kv: kv[1]["sum_ms"], default=(None, None))[1]
-            print(f"{key(r) if i == 0 else '':<30} {phase['name']:<22} {phase['rows']:>9,} "
-                  f"{_n(m.get('server_instr_per_row'), 13)} {_n(m.get('server_kernel_instr_per_row'), 10)} "
-                  f"{_n(m.get('client_instr_per_row'), 13)} {m.get('server_cpu_s', 0):>9.3f} {m['wall_s']:>7.3f} "
-                  f"{_n(m.get('server_syncs'), 6)} {_n(m.get('server_syscalls'), 9)} "
-                  f"{_n(m.get('written_bytes_per_row'), 13, 1)} "
-                  f"{_n(main and main['p50_ms'], 11, 3)} {_n(main and main['p99_ms'], 8, 3)}")
+            print(
+                f"{key(r) if i == 0 else '':<30} {phase['name']:<22} {phase['rows']:>9,} "
+                f"{_n(m.get('server_instr_per_row'), 13)} {_n(m.get('server_kernel_instr_per_row'), 10)} "
+                f"{_n(m.get('client_instr_per_row'), 13)} {m.get('server_cpu_s', 0):>9.3f} {m['wall_s']:>7.3f} "
+                f"{_n(m.get('server_syncs'), 6)} {_n(m.get('server_syscalls'), 9)} "
+                f"{_n(m.get('written_bytes_per_row'), 13, 1)} "
+                f"{_n(main and main['p50_ms'], 11, 3)} {_n(main and main['p99_ms'], 8, 3)}"
+            )
         for name, snap in r["disk"].items():
             t = disk.totals(snap)
-            print(f"{'':<30} {'disk ' + name:<22} {t['shard_bytes']:>9,} shard bytes, "
-                  + (f"{t['per_value_byte']:.2f} per value byte, " if t["per_value_byte"] else "")
-                  + f"{t['files']} files, {t['dead_rows']:.0%} dead rows")
+            print(
+                f"{'':<30} {'disk ' + name:<22} {t['shard_bytes']:>9,} shard bytes, "
+                + (f"{t['per_value_byte']:.2f} per value byte, " if t["per_value_byte"] else "")
+                + f"{t['files']} files, {t['dead_rows']:.0%} dead rows"
+            )
 
 
 def print_disk(records):
     """Every disk reading by store and region, then all of them as one table."""
+
     def readings(r):
         writes = r["layers"].get("writes", {}).get("readings", {})
         return [(name, snap, writes.get(name)) for name, snap in r["disk"].items()]
+
     for r in records:
         for name, snap, writes in readings(r):
             disk.print_snapshot(f"{key(r)} {name}", snap, writes)
     # `in 4K blocks` is the shard bytes with every file rounded up to a filesystem block.
-    print(f"\n{'scenario':<32} {'reading':<8} {'value bytes':>12} {'shard bytes':>12} {'per value':>9} {'files':>6} "
-          f"{'in 4K blocks':>12} {'base':>12} {'views':>12} {'traces+idx':>12} {'zstd-3':>6} {'dead rows':>9} "
-          f"{'pushed':>12} {'written':>12} {'published':>12}")
+    print(
+        f"\n{'scenario':<32} {'reading':<8} {'value bytes':>12} {'shard bytes':>12} {'per value':>9} {'files':>6} "
+        f"{'in 4K blocks':>12} {'base':>12} {'views':>12} {'traces+idx':>12} {'zstd-3':>6} {'dead rows':>9} "
+        f"{'pushed':>12} {'written':>12} {'published':>12}"
+    )
     for r in records:
         for name, snap, writes in readings(r):
             t = disk.totals(snap)
             wrote, published = disk.written(writes)
-            print(f"{key(r):<32} {name:<8} {_n(snap['value_bytes'], 12)} {t['shard_bytes']:>12,} "
-                  f"{_n(t['per_value_byte'], 9, 2)} {t['files']:>6} {t['block_bytes']:>12,} {t['base_bytes']:>12,} "
-                  f"{t['view_bytes']:>12,} {t['trace_index_bytes']:>12,} {t['zstd3_ratio']:>6.2f} {t['dead_rows']:>9.0%} "
-                  f"{snap['pushed_bytes']:>12,} {_n(wrote, 12)} {_n(published, 12)}")
+            print(
+                f"{key(r):<32} {name:<8} {_n(snap['value_bytes'], 12)} {t['shard_bytes']:>12,} "
+                f"{_n(t['per_value_byte'], 9, 2)} {t['files']:>6} {t['block_bytes']:>12,} {t['base_bytes']:>12,} "
+                f"{t['view_bytes']:>12,} {t['trace_index_bytes']:>12,} {t['zstd3_ratio']:>6.2f} {t['dead_rows']:>9.0%} "
+                f"{snap['pushed_bytes']:>12,} {_n(wrote, 12)} {_n(published, 12)}"
+            )
 
 
 # How far a metric moves between two runs of the same code, measured over this
@@ -184,10 +217,18 @@ def print_disk(records):
 # fraction of a percent, a duration does not, and the bytes a process is charged
 # for follow the page cache's own timing.
 NOISE = {
-    "server_instr_per_row": 0.01, "busiest_worker_instr_per_row": 0.01, "client_instr_per_row": 0.10,
+    "server_instr_per_row": 0.01,
+    "busiest_worker_instr_per_row": 0.01,
+    "client_instr_per_row": 0.10,
     "server_kernel_instr_per_row": 0.30,
-    "server_syscalls": 0.15, "server_syncs": 0.0, "server_switches": 0.25, "written_bytes_per_row": 0.35,
-    "server_rss_peak_mb": 0.10, "server_cpu_s": 0.40, "wall_s": 0.50, "ready_s": 0.50,
+    "server_syscalls": 0.15,
+    "server_syncs": 0.0,
+    "server_switches": 0.25,
+    "written_bytes_per_row": 0.35,
+    "server_rss_peak_mb": 0.10,
+    "server_cpu_s": 0.40,
+    "wall_s": 0.50,
+    "ready_s": 0.50,
 }
 # Below these a reading is its own granularity: a handful of calls, a scheduler tick.
 FLOOR = {"server_syscalls": 100, "server_switches": 100, "server_cpu_s": 0.25, "wall_s": 0.25, "ready_s": 0.25}
@@ -204,7 +245,7 @@ def flat(records):
             paced = not phase.get("unpaced")
             for metric, v in metrics(phase).items():
                 if metric.endswith("_ms"):
-                    noise = None                # a latency: shown, never judged
+                    noise = None  # a latency: shown, never judged
                 elif metric == "client_instr_per_row" and "client_instr_exact" in phase:
                     noise = 0.01
                 else:
@@ -245,7 +286,9 @@ def print_compare(before, after, everything=False):
         moved += past
         if past or everything:
             mark = ("  worse" if change > 0 else "  better") if past else ""
-            print(f"{k[0] if k[0] != last else '':<30} {k[1]:<20} {k[2]:<28} {x:>14,.3f} {y:>14,.3f} {change:>+8.1%}{mark}")
+            print(
+                f"{k[0] if k[0] != last else '':<30} {k[1]:<20} {k[2]:<28} {x:>14,.3f} {y:>14,.3f} {change:>+8.1%}{mark}"
+            )
             last = k[0]
     if ratios:
         geo = math.exp(sum(map(math.log, ratios)) / len(ratios))

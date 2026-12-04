@@ -12,7 +12,6 @@ from datetime import date, datetime
 from decimal import Decimal
 
 from gnitz import ColumnDef, Schema, TypeCode, ZSetBatch, aio
-
 from harness.run import time_pushes
 
 from .base import Scenario, ops_for
@@ -116,8 +115,7 @@ ITERATED = {
     "date": (_pk_and(TypeCode.DATE), date(2024, 2, 29)),
     "timestamp": (_pk_and(TypeCode.TIMESTAMP), datetime(2024, 2, 29, 13, 45, 7, 250_000)),
 }
-ROW_READS = {"attr": _attr, "index": _index, "name": _name, "unpack": _unpack, "eq_row": _eq_row,
-             "eq_other": _eq_other}
+ROW_READS = {"attr": _attr, "index": _index, "name": _name, "unpack": _unpack, "eq_row": _eq_row, "eq_other": _eq_other}
 
 
 @dataclass

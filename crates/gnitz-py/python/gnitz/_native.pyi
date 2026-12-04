@@ -14,38 +14,38 @@ type _Cursor = tuple[int, int]
 type _ConflictMode = Literal["update", "error"]
 
 __all__ = [
-    "ColumnDef",
-    "Schema",
-    "Row",
-    "ZSetBatch",
-    "ScanResult",
-    "_Client",
-    "GnitzClient",
-    "AsyncGnitzClient",
-    "Txn",
-    "PollResult",
-    "Pushed",
-    "Synced",
-    "GnitzError",
-    "GnitzRefusedError",
-    "GnitzConnectionError",
-    "GnitzConflictError",
-    "GnitzDeltaExpiredError",
-    "GnitzSalFullError",
-    "GnitzMirrorPoisonedError",
-    "GnitzMirrorBehindError",
-    "GnitzNotFoundError",
-    "GnitzIntegrityError",
-    "GnitzDataError",
     "FIRST_USER_TABLE_ID",
     "MAX_COLUMNS",
-    "READY_LINE",
     "MAX_IN_FLIGHT",
-    "fault_seams",
-    "type_codes",
-    "instructions_retired",
+    "READY_LINE",
+    "AsyncGnitzClient",
+    "ColumnDef",
+    "GnitzClient",
+    "GnitzConflictError",
+    "GnitzConnectionError",
+    "GnitzDataError",
+    "GnitzDeltaExpiredError",
+    "GnitzError",
+    "GnitzIntegrityError",
+    "GnitzMirrorBehindError",
+    "GnitzMirrorPoisonedError",
+    "GnitzNotFoundError",
+    "GnitzRefusedError",
+    "GnitzSalFullError",
     "LocalServer",
+    "PollResult",
+    "Pushed",
+    "Row",
+    "ScanResult",
+    "Schema",
+    "Synced",
+    "Txn",
+    "ZSetBatch",
+    "_Client",
+    "fault_seams",
     "find_server",
+    "instructions_retired",
+    "type_codes",
 ]
 
 FIRST_USER_TABLE_ID: int
@@ -284,9 +284,7 @@ class AsyncGnitzClient(_Client):
 class Txn[ClientT]:
     def __class_getitem__(cls, key: Any) -> GenericAlias: ...
     def __enter__(self: Txn[GnitzClient]) -> ClientT: ...
-    def __exit__(
-        self: Txn[GnitzClient], exc_type: object, _exc_val: object, _exc_tb: object
-    ) -> Literal[False]: ...
+    def __exit__(self: Txn[GnitzClient], exc_type: object, _exc_val: object, _exc_tb: object) -> Literal[False]: ...
     def __aenter__(self: Txn[AsyncGnitzClient]) -> Coroutine[Any, Any, ClientT]: ...
     def __aexit__(
         self: Txn[AsyncGnitzClient], exc_type: object, _exc_val: object, _exc_tb: object

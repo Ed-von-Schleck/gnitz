@@ -2,20 +2,19 @@
 how a scanned batch is presented to Python, what an empty result promises, and
 how a row addresses its fields.
 """
-import pytest
 
-from gnitz import TypeCode, ColumnDef, Schema, Row, ZSetBatch
+import pytest
 from _read import bag, rows
 from _schemas import KV
-
+from gnitz import ColumnDef, Row, Schema, TypeCode, ZSetBatch
 
 _TABLES = {
     "kv": (KV, [{"pk": 1, "val": 10}, {"pk": 2, "val": 20}, {"pk": 3, "val": 30}]),
     "empty": (KV, []),
-    "under": (Schema([ColumnDef("pk", TypeCode.U64),
-                      ColumnDef("weight", TypeCode.I64),
-                      ColumnDef("_x", TypeCode.I64)], [0]),
-              [{"pk": 1, "weight": 77, "_x": 5}]),
+    "under": (
+        Schema([ColumnDef("pk", TypeCode.U64), ColumnDef("weight", TypeCode.I64), ColumnDef("_x", TypeCode.I64)], [0]),
+        [{"pk": 1, "weight": 77, "_x": 5}],
+    ),
 }
 
 
@@ -62,7 +61,8 @@ def test_including_hidden_presents_every_column_of_the_same_rows(client):
     client.execute_sql(
         "CREATE TABLE hid (pk BIGINT NOT NULL PRIMARY KEY, a BIGINT NOT NULL, b BIGINT NOT NULL); "
         "INSERT INTO hid VALUES (1, 10, 100), (2, 20, 200); "
-        "ALTER TABLE hid DROP COLUMN a")
+        "ALTER TABLE hid DROP COLUMN a"
+    )
     result = client.scan(*client.resolve_table("hid"))
     full = result.including_hidden()
 
@@ -88,13 +88,12 @@ def test_every_field_access_path_agrees(scans):
     assert isinstance(row, Row)
     assert (row.pk, row.val) == (row["pk"], row["val"]) == (row[0], row[1]) == (1, 10)
     assert row[-1] == 10
-    assert row["".join(["v", "al"])] == 10      # a non-interned name resolves too
+    assert row["".join(["v", "al"])] == 10  # a non-interned name resolves too
     assert tuple(row) == (1, 10) and len(row) == 2
     assert row._asdict() == {"pk": 1, "val": 10}
     assert row._weight == 1
 
-    a, b, c = (ZSetBatch(KV).append(pk=1, val=10).append(pk=1, val=10, _weight=99)
-               .append(pk=1, val=11).rows())
+    a, b, c = ZSetBatch(KV).append(pk=1, val=10).append(pk=1, val=10, _weight=99).append(pk=1, val=11).rows()
     assert a._fields == b._fields
     assert a == b and hash(a) == hash(b)
     assert {a: "value"}[b] == "value"
@@ -124,7 +123,7 @@ def test_the_row_object_keeps_only_the_names_it_answers(scans):
     row = next(iter(scans["under"]))
     assert row.weight == row["weight"] == 77
     assert row["_x"] == row[2] == row._x == 5
-    assert row._weight == 1                      # the Z-set weight, not 77
+    assert row._weight == 1  # the Z-set weight, not 77
     assert row._fields == ("pk", "weight", "_x")
     assert row._asdict() == {"pk": 1, "weight": 77, "_x": 5}
 
@@ -147,10 +146,14 @@ _H = ColumnDef("a", TypeCode.I64, is_hidden=True)
 _B = ColumnDef("b", TypeCode.I64)
 
 
-@pytest.mark.parametrize("columns,extra", [
-    ([_ID, _H, _B, _A], {"b": 0}),
-    ([_ID, _A, _H], {}),
-], ids=["tombstone-ahead", "tombstone-behind"])
+@pytest.mark.parametrize(
+    "columns,extra",
+    [
+        ([_ID, _H, _B, _A], {"b": 0}),
+        ([_ID, _A, _H], {}),
+    ],
+    ids=["tombstone-ahead", "tombstone-behind"],
+)
 def test_a_visible_column_claims_a_name_a_hidden_one_repeats(columns, extra):
     """`including_hidden()` presents a tombstone beside the column re-added or
     renamed onto its name. The hidden column holds its zero filler, so every
@@ -168,7 +171,8 @@ def test_the_last_of_two_visible_columns_claims_a_repeated_name(client):
         "CREATE TABLE c (pk BIGINT NOT NULL PRIMARY KEY, a BIGINT NOT NULL, b BIGINT NOT NULL); "
         "CREATE TABLE d (pk BIGINT NOT NULL PRIMARY KEY, a BIGINT NOT NULL); "
         "CREATE VIEW dup AS SELECT * FROM c JOIN d ON c.a = d.pk; "
-        "INSERT INTO c VALUES (4, 1, 4); INSERT INTO d VALUES (1, 1)")
+        "INSERT INTO c VALUES (4, 1, 4); INSERT INTO d VALUES (1, 1)"
+    )
     [r] = rows(client, "SELECT * FROM dup")
     assert tuple(r) == (4, 1, 4, 1, 1)
     assert r._fields == ("pk", "a", "b", "pk", "a")

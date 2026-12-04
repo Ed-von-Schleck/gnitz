@@ -9,8 +9,8 @@ repair it. Aborting instead keeps the SAL intact for the following boot, which i
 what the crash tests here read back.
 """
 
-import pytest
 import gnitz
+import pytest
 from _read import bag, scanned
 from _sql import values
 
@@ -35,8 +35,7 @@ def test_a_failed_boot_leaves_the_sal_intact(seam, own_server):
     which it can only do if the failed boot left the SAL alone."""
     own_server.start()
     with gnitz.connect(own_server.target) as conn:
-        conn.execute_sql(
-            "CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL)")
+        conn.execute_sql("CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL)")
         conn.execute_sql(_ROWS)
     # Hard kill: the data directory takes one live process, so the failed boot
     # below must not race a still-running server.
@@ -61,8 +60,7 @@ def test_a_failed_live_apply_aborts_the_cluster_and_replays(inject, own_server):
     are all there."""
     own_server.start()
     with gnitz.connect(own_server.target) as conn:
-        conn.execute_sql(
-            "CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL)")
+        conn.execute_sql("CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL)")
         if inject == "index":
             conn.execute_sql("CREATE INDEX ON t(val)")
 
@@ -77,8 +75,7 @@ def test_a_failed_live_apply_aborts_the_cluster_and_replays(inject, own_server):
 def test_a_restamp_owed_by_a_failed_drain_keeps_later_pushes_across_a_crash(own_server):
     """Pushes committed behind a checkpoint whose drain failed survive the
     restamp the next DDL owes, and a crash after it."""
-    own_server.start(workers=4, extra_env={"GNITZ_CHECKPOINT_BYTES": "65536",
-                                           "GNITZ_INJECT_TICK_EMIT_ERROR": "1"})
+    own_server.start(workers=4, extra_env={"GNITZ_CHECKPOINT_BYTES": "65536", "GNITZ_INJECT_TICK_EMIT_ERROR": "1"})
     pad = "x" * 64
     rows = [(pk, pad) for pk in range(2003)]
     with gnitz.connect(own_server.target) as conn:
@@ -86,12 +83,12 @@ def test_a_restamp_owed_by_a_failed_drain_keeps_later_pushes_across_a_crash(own_
         conn.execute_sql("CREATE VIEW f AS SELECT pk, v FROM t WHERE pk % 2 = 0")
         conn.execute_sql(f"INSERT INTO t VALUES {values(rows[:2000])}")
         conn.execute_sql(f"INSERT INTO t VALUES {values(rows[2000:])}")
-        assert "checkpoint drain failed, skipping the ephemeral round" in own_server.log_text(), \
+        assert "checkpoint drain failed, skipping the ephemeral round" in own_server.log_text(), (
             "the checkpoint's drain must have failed, or no restamp is owed"
+        )
         conn.execute_sql("CREATE TABLE u (pk BIGINT NOT NULL PRIMARY KEY)")
 
     own_server.restart()
     with gnitz.connect(own_server.target) as conn:
         assert bag(scanned(conn, "t"), "pk", "v") == {r: 1 for r in rows}
         assert bag(scanned(conn, "f"), "pk", "v") == {r: 1 for r in rows if r[0] % 2 == 0}
-

@@ -26,14 +26,31 @@ from . import counters, disk, profile
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
-WIDTHS = {"U8": 1, "I8": 1, "U16": 2, "I16": 2, "U32": 4, "I32": 4, "F32": 4, "U64": 8, "I64": 8,
-          "F64": 8, "U128": 16, "UUID": 16, "I128": 16, "DATE": 4, "TIMESTAMP": 8, "DECIMAL": 8,
-          "BOOLEAN": 1}
+WIDTHS = {
+    "U8": 1,
+    "I8": 1,
+    "U16": 2,
+    "I16": 2,
+    "U32": 4,
+    "I32": 4,
+    "F32": 4,
+    "U64": 8,
+    "I64": 8,
+    "F64": 8,
+    "U128": 16,
+    "UUID": 16,
+    "I128": 16,
+    "DATE": 4,
+    "TIMESTAMP": 8,
+    "DECIMAL": 8,
+    "BOOLEAN": 1,
+}
+
 
 @dataclass(frozen=True)
 class Regime:
-    env: dict = field(default_factory=dict)     # what it sets on the server
-    scale: int = 1                              # rows loaded per row a run asks for
+    env: dict = field(default_factory=dict)  # what it sets on the server
+    scale: int = 1  # rows loaded per row a run asks for
 
 
 # `l0` leaves the RAM tier, which a store of a benchmark's size never fills;
@@ -71,9 +88,9 @@ class Table:
     tid: int
     schema: object
     pk: list
-    widths: dict       # column -> bytes, None for a string
+    widths: dict  # column -> bytes, None for a string
     stream: bool
-    pushed: int = 0    # value bytes of every row `Run.ops` prepared for it
+    pushed: int = 0  # value bytes of every row `Run.ops` prepared for it
 
 
 @dataclass
@@ -81,6 +98,7 @@ class Op:
     """One prepared push, or with `delete` a delete of the keys `batch`: built
     before the phase that sends it, so the phase is charged the request and
     not the row generator."""
+
     table: Table
     batch: object
     rows: int
@@ -181,7 +199,9 @@ class Phase:
         """Run `fn` for the instructions this thread retires in it alone: a
         client-side cost with no request in it, which the phase's own count
         would bury under the harness."""
-        self.extra["client_instr_exact"] = self.extra.get("client_instr_exact", 0) + gnitz._native.instructions_retired(fn)
+        self.extra["client_instr_exact"] = self.extra.get("client_instr_exact", 0) + gnitz._native.instructions_retired(
+            fn
+        )
         self.rows += rows
 
     def clients(self, specs):
@@ -189,11 +209,13 @@ class Phase:
         for the others, and runs `fn(conn, *args)`, which returns
         `{"calls": {kind: ([ms, ...], rows)}, ...}`. The calls join this
         phase's; every other key is summed over the clients and returned."""
-        self.extra["unpaced"] = True        # the clients race each other
+        self.extra["unpaced"] = True  # the clients race each other
         ctx = multiprocessing.get_context("fork")
         barrier, queue = ctx.Barrier(len(specs)), ctx.Queue()
-        procs = [ctx.Process(target=_client, args=(self.run.server.sock_path, barrier, queue, fn, args))
-                 for fn, *args in specs]
+        procs = [
+            ctx.Process(target=_client, args=(self.run.server.sock_path, barrier, queue, fn, args))
+            for fn, *args in specs
+        ]
         for p in procs:
             p.start()
             self.run.client_pids.add(p.pid)
@@ -230,10 +252,27 @@ class Phase:
             calls = {}
             for kind, (ms, n) in self._calls.items():
                 s = sorted(ms)
-                calls[kind] = {"n": len(s), "rows": n[0], "sum_ms": sum(s), "p50_ms": profile.percentile(s, 0.5),
-                               "p90_ms": profile.percentile(s, 0.9), "p99_ms": profile.percentile(s, 0.99), "max_ms": s[-1]}
-            run.phases.append({"name": self.name, "t0": self.t0, "t1": t1, "wall_s": t1 - self.t0,
-                               "rows": self.rows, "calls": calls, "groups": groups, **self.extra})
+                calls[kind] = {
+                    "n": len(s),
+                    "rows": n[0],
+                    "sum_ms": sum(s),
+                    "p50_ms": profile.percentile(s, 0.5),
+                    "p90_ms": profile.percentile(s, 0.9),
+                    "p99_ms": profile.percentile(s, 0.99),
+                    "max_ms": s[-1],
+                }
+            run.phases.append(
+                {
+                    "name": self.name,
+                    "t0": self.t0,
+                    "t1": t1,
+                    "wall_s": t1 - self.t0,
+                    "rows": self.rows,
+                    "calls": calls,
+                    "groups": groups,
+                    **self.extra,
+                }
+            )
         return False
 
 
@@ -244,7 +283,7 @@ class Run:
         self.rows = scenario.fixed_rows or params.rows * regime.scale
         self.phases = []
         self.tables = {}
-        self.views = {}            # name -> body, in the order created
+        self.views = {}  # name -> body, in the order created
         self.snapshots = {}
         self.client_pids = set()
         self.conn = None
@@ -271,8 +310,11 @@ class Run:
 
     def groups(self):
         """`{name: pid}`: the driver, the master, and each worker."""
-        return {"client": os.getpid(), "master": self.server.proc.pid,
-                **{f"worker{i}": pid for i, pid in sorted(self._workers.items())}}
+        return {
+            "client": os.getpid(),
+            "master": self.server.proc.pid,
+            **{f"worker{i}": pid for i, pid in sorted(self._workers.items())},
+        }
 
     # -- schema and data -------------------------------------------------------
 
@@ -298,9 +340,13 @@ class Run:
                 tid, schema = self.conn.resolve_table(m[1])
                 cols = schema.columns
                 self.tables[m[1]] = Table(
-                    m[1], tid, schema, [cols[i].name for i in schema.pk_indices],
+                    m[1],
+                    tid,
+                    schema,
+                    [cols[i].name for i in schema.pk_indices],
                     {c.name: WIDTHS.get(gnitz.TypeCode(c.type_code).name) for c in cols},
-                    bool(re.search(r"stream\s*=\s*true", stmt, re.I)))
+                    bool(re.search(r"stream\s*=\s*true", stmt, re.I)),
+                )
 
     @staticmethod
     def _price(t, row):
@@ -327,8 +373,10 @@ class Run:
         """`keys` (a column's values, or tuples for a compound key) as prepared
         deletes of `batch_rows` each."""
         t = self.tables[table]
-        return [Op(t, part, len(part), delete=True)
-                for part in (keys[i:i + batch_rows] for i in range(0, len(keys), batch_rows))]
+        return [
+            Op(t, part, len(part), delete=True)
+            for part in (keys[i : i + batch_rows] for i in range(0, len(keys), batch_rows))
+        ]
 
     def base_rows(self):
         """The rows the base tables hold."""
@@ -364,16 +412,23 @@ class Run:
         checkpointed, so that its shards are its stores' whole state."""
         self.layers.server_stopped(reading)
         self.snapshots[reading] = disk.snapshot(
-            self.data_dir, relations, {t.tid for t in self.tables.values()}, value_bytes,
-            sum(t.pushed for t in self.tables.values()))
+            self.data_dir,
+            relations,
+            {t.tid for t in self.tables.values()},
+            value_bytes,
+            sum(t.pushed for t in self.tables.values()),
+        )
 
     def _boot_phase(self, name, rows, workers=None):
         with self.phase(name, boots=True) as ph:
             self.boot(workers)
             ph.rows = rows
-            ph.extra.update(ready_s=time.clock_gettime(time.CLOCK_MONOTONIC) - ph.t0,
-                            workers=self.server.workers, rebuilt_views=self.server.rebuilt_view_count(),
-                            resliced=self.server.resliced())
+            ph.extra.update(
+                ready_s=time.clock_gettime(time.CLOCK_MONOTONIC) - ph.t0,
+                workers=self.server.workers,
+                rebuilt_views=self.server.rebuilt_view_count(),
+                resliced=self.server.resliced(),
+            )
 
     def restart(self, reading, workers=None):
         """A graceful stop and the boot on what it left, at `workers` when
@@ -424,8 +479,14 @@ class Run:
             a, b = bag(self.scan(v)), bag(self.scan(f"{v}__twin"))
             checked += 1
             if a != b:
-                wrong.append({"view": v, "maintained_rows": len(a), "backfilled_rows": len(b),
-                              "differing_rows": sum(a.get(k) != b.get(k) for k in a.keys() | b.keys())})
+                wrong.append(
+                    {
+                        "view": v,
+                        "maintained_rows": len(a),
+                        "backfilled_rows": len(b),
+                        "differing_rows": sum(a.get(k) != b.get(k) for k in a.keys() | b.keys()),
+                    }
+                )
         if wrong:
             raise AssertionError(f"{self.scenario.name}: a maintained view differs from its backfill: {wrong}")
         for v in self.views:
@@ -454,13 +515,24 @@ class Run:
                 # The shards are what a kept directory is read for; the SAL is its fallocated size.
                 (self.data_dir / "wal.sal").unlink(missing_ok=True)
                 if "final" in self.snapshots:
-                    (self.tmp / "result.json").write_text(json.dumps(
-                        {"scenario": self.scenario.name, "regime": p.regime, **self.snapshots["final"]}, indent=1))
+                    (self.tmp / "result.json").write_text(
+                        json.dumps(
+                            {"scenario": self.scenario.name, "regime": p.regime, **self.snapshots["final"]}, indent=1
+                        )
+                    )
             else:
                 shutil.rmtree(self.tmp, ignore_errors=True)
         return {
-            "scenario": self.scenario.name, "family": self.scenario.family, "doc": self.scenario.doc,
-            "rows": self.rows, "workers": p.workers, "regime": p.regime, "capabilities": counters.capabilities(),
-            "phases": self.phases, "disk": self.snapshots, "verified": verified, "layers": layers,
+            "scenario": self.scenario.name,
+            "family": self.scenario.family,
+            "doc": self.scenario.doc,
+            "rows": self.rows,
+            "workers": p.workers,
+            "regime": p.regime,
+            "capabilities": counters.capabilities(),
+            "phases": self.phases,
+            "disk": self.snapshots,
+            "verified": verified,
+            "layers": layers,
             **({"kept": str(self.tmp)} if p.keep else {}),
         }

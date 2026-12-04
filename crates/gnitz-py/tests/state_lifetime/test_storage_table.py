@@ -4,16 +4,15 @@ date while it exists; no client writes it."""
 
 import time
 
-import pytest
 import gnitz
+import pytest
 from _read import bag, reply, rows
 from _serverproc import MULTI
 
 
 def _entries(conn, tid):
     """`{worker: entries}` of relation `tid`, each row at weight 1."""
-    got = bag(rows(conn, f"SELECT worker, entries FROM _system.storage WHERE relation_id = {tid}"),
-              "worker", "entries")
+    got = bag(rows(conn, f"SELECT worker, entries FROM _system.storage WHERE relation_id = {tid}"), "worker", "entries")
     assert set(got.values()) <= {1}, got
     return {worker: entries for (worker, entries) in got}
 
@@ -62,7 +61,8 @@ def test_a_view_over_the_storage_table_is_created_over_the_stores(own_server):
         tid = conn.resolve_table("t")[0]
         conn.execute_sql("INSERT INTO t VALUES " + ", ".join(f"({i}, {i})" for i in range(25)))
         conn.execute_sql(
-            "CREATE VIEW sizes AS SELECT relation_id, SUM(entries) AS n FROM _system.storage GROUP BY relation_id")
+            "CREATE VIEW sizes AS SELECT relation_id, SUM(entries) AS n FROM _system.storage GROUP BY relation_id"
+        )
         assert bag(rows(conn, f"SELECT n FROM sizes WHERE relation_id = {tid}"), "n") == {(25,): 1}
 
 
@@ -75,7 +75,8 @@ def test_a_step_over_unchanged_stores_writes_nothing(own_server):
         conn.execute_sql("CREATE TABLE t (id BIGINT NOT NULL PRIMARY KEY, v BIGINT NOT NULL)")
         conn.execute_sql("INSERT INTO t VALUES " + ", ".join(f"({i}, {i})" for i in range(25)))
         conn.execute_sql(
-            "CREATE VIEW sizes AS SELECT relation_id, SUM(entries) AS n FROM _system.storage GROUP BY relation_id")
+            "CREATE VIEW sizes AS SELECT relation_id, SUM(entries) AS n FROM _system.storage GROUP BY relation_id"
+        )
 
         def lsn():
             return reply(conn.execute_sql("SELECT entries FROM _system.storage")).lsn
@@ -89,11 +90,14 @@ def test_a_step_over_unchanged_stores_writes_nothing(own_server):
         assert lsn() == now
 
 
-@pytest.mark.parametrize("sql", [
-    "INSERT INTO _system.storage VALUES (0, 1, 0, 0, 0, 0)",
-    "DELETE FROM _system.storage WHERE worker = 0",
-    "UPDATE _system.storage SET entries = 0",
-])
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "INSERT INTO _system.storage VALUES (0, 1, 0, 0, 0, 0)",
+        "DELETE FROM _system.storage WHERE worker = 0",
+        "UPDATE _system.storage SET entries = 0",
+    ],
+)
 def test_the_storage_table_takes_no_client_write(client, sql):
     with pytest.raises(gnitz.GnitzError, match="is a system table"):
         client.execute_sql(sql)
@@ -117,7 +121,8 @@ def test_a_view_over_the_storage_table_follows_the_stores(own_server):
         tid = conn.resolve_table("t")[0]
         conn.execute_sql(
             "CREATE VIEW sizes AS SELECT relation_id, COUNT(*) AS workers, SUM(entries) AS n "
-            "FROM _system.storage GROUP BY relation_id")
+            "FROM _system.storage GROUP BY relation_id"
+        )
 
         def size(conn):
             return bag(rows(conn, f"SELECT workers, n FROM sizes WHERE relation_id = {tid}"), "workers", "n")

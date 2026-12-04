@@ -9,6 +9,7 @@ The child is a real module (`python -m <module> <case> <args...>`) rather than a
 source string: inside a literal its assertions are invisible to linting and
 formatting, and a typo surfaces only as a missing sentinel.
 """
+
 import os
 import subprocess
 import sys
@@ -35,11 +36,15 @@ def run(module, *args, prefix=(), extra_env=None, rc=0, timeout=180):
     """Run the child to completion under `prefix` — a command it runs inside,
     such as a tracer — assert it exited `rc`, and return its stdout and stderr."""
     done = subprocess.run(
-        _argv(module, args, prefix), capture_output=True, text=True, env=_env(extra_env),
+        _argv(module, args, prefix),
+        capture_output=True,
+        text=True,
+        env=_env(extra_env),
         timeout=timeout,
     )
     assert done.returncode == rc, (
-        f"child exited {done.returncode}, not {rc}\nstdout:\n{done.stdout}\nstderr:\n{done.stderr}")
+        f"child exited {done.returncode}, not {rc}\nstdout:\n{done.stdout}\nstderr:\n{done.stderr}"
+    )
     return done.stdout, done.stderr
 
 

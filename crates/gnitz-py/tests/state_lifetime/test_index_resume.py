@@ -15,21 +15,24 @@ distributed unique and FK probes then see phantom entries.
 
 import os
 
-import pytest
 import gnitz
+import pytest
 from _paths import relation_dir
 from _read import access, bag, rows, scanned
 from _serverproc import MULTI
 from _sql import insert, values
 
 
-@pytest.mark.parametrize("wrote,launched,rebuilt", [(None, None, 0), (4, 2, 1)],
-                         ids=["same-count", "relayout"])
-@pytest.mark.parametrize("owner,ddl,unique", [
-    ("t", "CREATE INDEX ON t(g)", False),
-    ("t", "CREATE UNIQUE INDEX ON t(g)", True),
-    ("v", "CREATE VIEW v AS SELECT id, g FROM t; CREATE INDEX ON v(g)", False),
-], ids=["table", "unique", "view"])
+@pytest.mark.parametrize("wrote,launched,rebuilt", [(None, None, 0), (4, 2, 1)], ids=["same-count", "relayout"])
+@pytest.mark.parametrize(
+    "owner,ddl,unique",
+    [
+        ("t", "CREATE INDEX ON t(g)", False),
+        ("t", "CREATE UNIQUE INDEX ON t(g)", True),
+        ("v", "CREATE VIEW v AS SELECT id, g FROM t; CREATE INDEX ON v(g)", False),
+    ],
+    ids=["table", "unique", "view"],
+)
 def test_an_index_crosses_a_clean_restart(own_server, wrote, launched, rebuilt, owner, ddl, unique):
     """A graceful stop runs a full checkpoint sequence after its queued writes, whose
     ephemeral round publishes every worker's index at the committed generation.
@@ -42,8 +45,7 @@ def test_an_index_crosses_a_clean_restart(own_server, wrote, launched, rebuilt, 
     entry for it refuses."""
     own_server.start(workers=wrote)
     with gnitz.connect(own_server.target) as conn:
-        conn.execute_sql(
-            "CREATE TABLE t (id BIGINT NOT NULL PRIMARY KEY, g BIGINT NOT NULL)")
+        conn.execute_sql("CREATE TABLE t (id BIGINT NOT NULL PRIMARY KEY, g BIGINT NOT NULL)")
         insert(conn, "t", [(i, i * 10) for i in range(64)])
         conn.execute_sql(ddl)
 
@@ -52,15 +54,17 @@ def test_an_index_crosses_a_clean_restart(own_server, wrote, launched, rebuilt, 
     with gnitz.connect(own_server.target) as conn:
         rid, schema = conn.resolve_table(owner)
         for i in (0, 63):
-            assert bag(conn.seek_by_index(rid, schema, [1], [i * 10]), "id") == {(i,): 1}, \
+            assert bag(conn.seek_by_index(rid, schema, [1], [i * 10]), "id") == {(i,): 1}, (
                 f"g={i * 10} must still resolve to its source PK after the restart"
+            )
         if unique:
             with pytest.raises(gnitz.GnitzIntegrityError, match="Unique index violation"):
                 conn.execute_sql("UPDATE t SET g = 0 WHERE id = 5")
             conn.execute_sql("DELETE FROM t WHERE id = 7")
             conn.execute_sql("INSERT INTO t VALUES (1000, 70)")
             assert bag(scanned(conn, "t")) == dict.fromkeys(
-                [(i, i * 10) for i in range(64) if i != 7] + [(1000, 70)], 1)
+                [(i, i * 10) for i in range(64) if i != 7] + [(1000, 70)], 1
+            )
 
     assert own_server.rebuilt_index_counts() == [rebuilt] * own_server.workers
     children = [d for d in os.listdir(relation_dir(own_server.data_dir, rid)) if d.startswith("idx_")]
@@ -77,15 +81,15 @@ def test_a_reset_view_takes_its_index_with_it(own_server):
             "CREATE TABLE st (id BIGINT NOT NULL PRIMARY KEY, k BIGINT NOT NULL, x BIGINT NOT NULL) "
             "WITH (stream = true); "
             "CREATE VIEW agg AS SELECT k, SUM(x) AS s FROM st GROUP BY k; "
-            "CREATE INDEX ON agg(s)")
+            "CREATE INDEX ON agg(s)"
+        )
         insert(conn, "st", [(k, k, k) for k in range(1000)])
 
     own_server.restart()
 
     with gnitz.connect(own_server.target) as conn:
         insert(conn, "st", [(k, k, k + 5000) for k in range(1000)])
-        for q, want in (("SELECT k FROM agg WHERE s = 7", {}),
-                        ("SELECT k FROM agg WHERE s = 5007", {(7,): 1})):
+        for q, want in (("SELECT k FROM agg WHERE s = 7", {}), ("SELECT k FROM agg WHERE s = 5007", {(7,): 1})):
             assert access(conn, q) == "index range on (s)"
             assert bag(rows(conn, q)) == want
 
@@ -101,11 +105,9 @@ def test_a_rebuilt_index_holds_exactly_its_own_slice(own_server):
         for stmt in (
             "CREATE TABLE uq (id BIGINT NOT NULL PRIMARY KEY, u BIGINT NOT NULL UNIQUE)",
             "CREATE TABLE p (id BIGINT NOT NULL PRIMARY KEY, u BIGINT NOT NULL UNIQUE)",
-            "CREATE TABLE c (id BIGINT NOT NULL PRIMARY KEY, "
-            "f BIGINT NOT NULL REFERENCES p(u))",
+            "CREATE TABLE c (id BIGINT NOT NULL PRIMARY KEY, f BIGINT NOT NULL REFERENCES p(u))",
             "CREATE TABLE p2 (id BIGINT NOT NULL PRIMARY KEY, u BIGINT NOT NULL UNIQUE)",
-            "CREATE TABLE c2 (id BIGINT NOT NULL PRIMARY KEY, "
-            "f BIGINT NOT NULL REFERENCES p2(u))",
+            "CREATE TABLE c2 (id BIGINT NOT NULL PRIMARY KEY, f BIGINT NOT NULL REFERENCES p2(u))",
             "CREATE TABLE sx (id BIGINT NOT NULL PRIMARY KEY, g BIGINT NOT NULL)",
             "INSERT INTO uq VALUES (1, 5)",
             "INSERT INTO p VALUES (1, 5)",
@@ -132,7 +134,7 @@ def test_a_rebuilt_index_holds_exactly_its_own_slice(own_server):
         #    be refused: the parent-existence probe broadcast-seeks the parent's
         #    UNIQUE index, and a stale worker answers "present".
         conn.execute_sql("DELETE FROM p WHERE id = 1")
-        with pytest.raises(gnitz.GnitzIntegrityError, match="(?i)foreign key"):
+        with pytest.raises(gnitz.GnitzIntegrityError, match=r"(?i)foreign key"):
             conn.execute_sql("INSERT INTO c VALUES (10, 5)")
         assert bag(scanned(conn, "c"), "id", "f") == {}
 
@@ -158,5 +160,5 @@ def test_a_rebuilt_index_holds_exactly_its_own_slice(own_server):
         # The whole bag, not its length: a row the replay duplicated onto a
         # second worker arrives twice at weight 1 and keeps the count at 30.
         assert bag(scanned(conn, "sx"), "id", "g") == (
-            {(i, 7 if i % 3 == 0 else 1000 + i): 1 for i in range(1, 30)}
-            | {(100, 7): 1})
+            {(i, 7 if i % 3 == 0 else 1000 + i): 1 for i in range(1, 30)} | {(100, 7): 1}
+        )

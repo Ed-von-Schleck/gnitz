@@ -17,8 +17,10 @@ from _read import bag, rows, scanned
 
 # id 6 and 7 carry the characters the escape rules are about: a literal percent,
 # and a trailing backslash that is only an escape if escaping is on.
-_SEED = r"INSERT INTO t VALUES (1, 'abc'), (2, 'abyz'), (3, 'xxmidxx'), (4, 'exact'), " \
-        r"(5, 'ALICE'), (6, '100%'), (7, '100\'), (8, NULL)"
+_SEED = (
+    r"INSERT INTO t VALUES (1, 'abc'), (2, 'abyz'), (3, 'xxmidxx'), (4, 'exact'), "
+    r"(5, 'ALICE'), (6, '100%'), (7, '100\'), (8, NULL)"
+)
 
 _PATTERNS = {
     # One per specialization, then the generic walk.
@@ -72,8 +74,14 @@ def test_a_pattern_answers_alike_on_every_surface_as_its_rows_move(client):
 
     assert held() == _PATTERNS
     assert flags() == {
-        (1, True, True): 1, (2, True, True): 1, (3, False, False): 1, (4, False, False): 1,
-        (5, False, True): 1, (6, False, False): 1, (7, False, False): 1, (8, None, None): 1,
+        (1, True, True): 1,
+        (2, True, True): 1,
+        (3, False, False): 1,
+        (4, False, False): 1,
+        (5, False, True): 1,
+        (6, False, False): 1,
+        (7, False, False): 1,
+        (8, None, None): 1,
     }
 
     client.execute_sql("DELETE FROM t WHERE id = 2")
@@ -91,7 +99,11 @@ def test_a_pattern_answers_alike_on_every_surface_as_its_rows_move(client):
     client.execute_sql("DELETE FROM t WHERE s ILIKE 'a%'")
     client.execute_sql("UPDATE t SET s = 'touched' WHERE s LIKE '100%'")
     assert bag(scanned(client, "t")) == {
-        (3, "xxmidxx"): 1, (4, "inexact"): 1, (6, "touched"): 1, (7, "touched"): 1,
-        (8, None): 1}
+        (3, "xxmidxx"): 1,
+        (4, "inexact"): 1,
+        (6, "touched"): 1,
+        (7, "touched"): 1,
+        (8, None): 1,
+    }
     held()
     flags()

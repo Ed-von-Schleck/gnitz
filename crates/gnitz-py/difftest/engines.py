@@ -19,7 +19,6 @@ from fractions import Fraction
 from pathlib import Path
 
 import gnitz
-
 from _read import reply
 from render import DuckDB, Postgres, SQLite
 
@@ -79,6 +78,7 @@ def run_script(run, stmts) -> tuple:
 
 # ── references ───────────────────────────────────────────────────────────────
 
+
 class Reference:
     """One reference engine, held for a session and reset per example.
     `tainted` holds the relations whose contents it no longer tracks, because
@@ -125,6 +125,7 @@ class DuckDBRef(Reference):
 
     def __init__(self, registry):
         import duckdb
+
         super().__init__(DuckDB(registry), duckdb.connect(":memory:"))
 
     def clear(self):
@@ -152,6 +153,7 @@ class SQLiteRef(Reference):
 
 # ── the Postgres server a session runs ───────────────────────────────────────
 
+
 class PostgresServer:
     """A private Postgres cluster under the repo's tmp/, made by `initdb` once
     and started per session. The C locale makes text compare by bytes, as it
@@ -169,30 +171,44 @@ class PostgresServer:
                 raise RuntimeError(
                     f"`{tool}` is not on PATH: the difftest's Postgres reference needs the "
                     "PostgreSQL server binaries (e.g. `dnf install postgresql-server`); "
-                    "DIFFTEST_REFS=duckdb,sqlite runs without it")
+                    "DIFFTEST_REFS=duckdb,sqlite runs without it"
+                )
         if not (self.data / "PG_VERSION").exists():
             shutil.rmtree(self.data, ignore_errors=True)
             self.data.parent.mkdir(parents=True, exist_ok=True)
             subprocess.run(
-                ["initdb", "-D", str(self.data), "-A", "trust", "-U", "postgres",
-                 "--locale=C", "-E", "UTF8"],
-                check=True, capture_output=True)
+                ["initdb", "-D", str(self.data), "-A", "trust", "-U", "postgres", "--locale=C", "-E", "UTF8"],
+                check=True,
+                capture_output=True,
+            )
         self.sock.mkdir(parents=True, exist_ok=True)
         if len(str(self.sock / ".s.PGSQL.5432")) > 107:
             raise RuntimeError(f"Postgres socket path too long for AF_UNIX: {self.sock}")
         self.stop()
         subprocess.run(
-            ["pg_ctl", "-D", str(self.data), "-l", str(self.log), "-w", "start", "-o",
-             f"-k {self.sock} -c listen_addresses='' -c fsync=off -c synchronous_commit=off "
-             "-c full_page_writes=off"],
-            check=True, capture_output=True)
+            [
+                "pg_ctl",
+                "-D",
+                str(self.data),
+                "-l",
+                str(self.log),
+                "-w",
+                "start",
+                "-o",
+                f"-k {self.sock} -c listen_addresses='' -c fsync=off -c synchronous_commit=off -c full_page_writes=off",
+            ],
+            check=True,
+            capture_output=True,
+        )
 
     def connect(self):
         import psycopg
+
         # No server-side prepared statements: every example recreates relations
         # of the same names with other columns, which a cached plan rejects.
-        conn = psycopg.connect(host=str(self.sock), user="postgres", dbname="postgres", autocommit=True,
-                               prepare_threshold=None)
+        conn = psycopg.connect(
+            host=str(self.sock), user="postgres", dbname="postgres", autocommit=True, prepare_threshold=None
+        )
         collate = conn.execute("SELECT datcollate FROM pg_database WHERE datname = 'postgres'").fetchone()[0]
         if collate != "C":
             raise RuntimeError(f"Postgres reference must collate by bytes, has {collate!r}; delete {self.data}")
@@ -204,6 +220,7 @@ class PostgresServer:
 
 
 # ── gnitz ────────────────────────────────────────────────────────────────────
+
 
 class GnitzLost(Exception):
     """The server under test stopped answering."""
@@ -246,7 +263,7 @@ class GnitzEngine:
         with self._mapped():
             tid, sch = self.conn.resolve_table(rel.name)
             names = [c.name for c in rel.columns]
-            self.conn.push(tid, gnitz.ZSetBatch(sch).extend(dict(zip(names, r)) for r in rows))
+            self.conn.push(tid, gnitz.ZSetBatch(sch).extend(dict(zip(names, r, strict=True)) for r in rows))
 
     def delete(self, rel, keys):
         """Delete the rows of `rel` under `keys`, one tuple each."""

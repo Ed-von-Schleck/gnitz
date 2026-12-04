@@ -12,8 +12,8 @@ replayed twice, and a retraction applied twice; only the middle one is invisible
 to a row-set or `len()` comparison, and it is the one a replay bug produces.
 """
 
-import pytest
 import gnitz
+import pytest
 from _catalog import schema_id
 from _read import bag, rows, scanned
 from _schemas import KV, kv
@@ -28,8 +28,7 @@ _ROWS = [(i, i * 10, f"r{i}", i if i % 2 else None) for i in range(24)]
 _ROWS += [(100, 1000, "A" * 200, 5), (101, 1010, "B" * 250, None), (102, 1020, "", 7)]
 
 
-@pytest.mark.parametrize("placement", ["", " WITH (replicated = true)"],
-                         ids=["partitioned", "replicated"])
+@pytest.mark.parametrize("placement", ["", " WITH (replicated = true)"], ids=["partitioned", "replicated"])
 def test_every_dml_verb_survives_two_crashes(own_server, placement):
     """INSERT, UPDATE, DELETE and delete-then-reinsert, the last three applied
     repeatedly to one key, then two consecutive crashes with no clean shutdown
@@ -48,7 +47,8 @@ def test_every_dml_verb_survives_two_crashes(own_server, placement):
             "pid BIGINT NOT NULL REFERENCES p(id) ON DELETE CASCADE); "
             "CREATE VIEW per_p AS SELECT pid, COUNT(*) AS n FROM c GROUP BY pid; "
             "INSERT INTO p VALUES (1), (2); INSERT INTO c VALUES (10, 1), (11, 1), (20, 2); "
-            "DELETE FROM p WHERE id = 1")
+            "DELETE FROM p WHERE id = 1"
+        )
         tid, _ = conn.resolve_table("t")
         insert(conn, "t", _ROWS)
         for v in (200, 300, 400):
@@ -70,8 +70,9 @@ def test_every_dml_verb_survives_two_crashes(own_server, placement):
 
     own_server.restart()
     with gnitz.connect(own_server.target) as conn:
-        assert bag(scanned(conn, "t"), *_COLS) == want | {
-            (300, 3000, "post", 1): 1}, "a second crash with no clean stop between"
+        assert bag(scanned(conn, "t"), *_COLS) == want | {(300, 3000, "post", 1): 1}, (
+            "a second crash with no clean stop between"
+        )
         assert [bag(scanned(conn, r)) for r in ("p", "c", "per_p")] == [{}, {}, {}]
 
 
@@ -87,7 +88,8 @@ def test_no_committed_serial_id_is_reissued_after_a_crash(own_server):
     with gnitz.connect(own_server.target) as conn:
         conn.execute_sql(
             "CREATE TABLE q (id SERIAL PRIMARY KEY, name TEXT NOT NULL); "
-            "CREATE TABLE other (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL)")
+            "CREATE TABLE other (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL)"
+        )
     committed = {}
     for name in ("a", "b"):
         with gnitz.connect(own_server.target) as conn:
@@ -120,23 +122,18 @@ def test_every_ddl_kind_survives_a_crash(own_server):
     with gnitz.connect(own_server.target, schema="dur") as conn:
         conn.execute_sql("CREATE SCHEMA dur")
         sid = schema_id(conn)
-        conn.execute_sql(
-            "CREATE TABLE t1 (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL)")
+        conn.execute_sql("CREATE TABLE t1 (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL)")
         conn.execute_sql("INSERT INTO t1 VALUES (1, 10)")
-        conn.execute_sql(
-            "CREATE TABLE t2 (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL)")
+        conn.execute_sql("CREATE TABLE t2 (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL)")
         conn.execute_sql("INSERT INTO t2 VALUES (1, 20)")
         conn.execute_sql("CREATE VIEW v AS SELECT pk, val * 2 AS doubled FROM t1")
         conn.execute_sql("INSERT INTO t1 VALUES (2, 30)")
 
         for i in range(10):
-            conn.execute_sql(
-                f"CREATE TABLE b{i} (pk BIGINT NOT NULL PRIMARY KEY, v BIGINT NOT NULL)")
-        ids = {n: conn.resolve_table(n)[0]
-               for n in ["t1", "t2", "v"] + [f"b{i}" for i in range(10)]}
+            conn.execute_sql(f"CREATE TABLE b{i} (pk BIGINT NOT NULL PRIMARY KEY, v BIGINT NOT NULL)")
+        ids = {n: conn.resolve_table(n)[0] for n in ["t1", "t2", "v"] + [f"b{i}" for i in range(10)]}
 
-        conn.execute_sql(
-            "CREATE TABLE gone (pk BIGINT NOT NULL PRIMARY KEY, v BIGINT NOT NULL)")
+        conn.execute_sql("CREATE TABLE gone (pk BIGINT NOT NULL PRIMARY KEY, v BIGINT NOT NULL)")
         conn.execute_sql("INSERT INTO gone VALUES (1, 1)")
         dropped_ids = [conn.resolve_table("gone")[0]]
         conn.execute_sql("DROP TABLE dur.gone")
@@ -165,8 +162,7 @@ def test_every_ddl_kind_survives_a_crash(own_server):
         conn.execute_sql("INSERT INTO b7 VALUES (1, 42)")
         assert bag(scanned(conn, "b7"), "pk", "v") == {(1, 42): 1}
         conn.execute_sql("INSERT INTO t1 VALUES (3, 50)")
-        assert bag(scanned(conn, "v"), "pk", "doubled") == {
-            (1, 20): 1, (2, 60): 1, (3, 100): 1}
+        assert bag(scanned(conn, "v"), "pk", "doubled") == {(1, 20): 1, (2, 60): 1, (3, 100): 1}
 
 
 def test_an_acked_create_index_survives_a_crash(own_server):
@@ -183,8 +179,7 @@ def test_an_acked_create_index_survives_a_crash(own_server):
     threshold = 64 * 1024
     own_server.start(extra_env={"GNITZ_CHECKPOINT_BYTES": str(threshold)})
     with gnitz.connect(own_server.target) as conn:
-        conn.execute_sql(
-            "CREATE TABLE p (id BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL)")
+        conn.execute_sql("CREATE TABLE p (id BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL)")
         # Three children × four non-PK FK columns.
         for t in ("c1", "c2", "c3"):
             conn.execute_sql(
@@ -193,7 +188,8 @@ def test_an_acked_create_index_survives_a_crash(own_server):
                 "  f2 BIGINT NOT NULL REFERENCES p(id),"
                 "  f3 BIGINT NOT NULL REFERENCES p(id),"
                 "  f4 BIGINT NOT NULL REFERENCES p(id),"
-                "  val BIGINT NOT NULL)")
+                "  val BIGINT NOT NULL)"
+            )
         # Each row is at least its 16 key and value bytes in the SAL, so the push
         # is past the threshold however a group is framed.
         pad = conn.create_table("pad", KV)
@@ -207,8 +203,7 @@ def test_an_acked_create_index_survives_a_crash(own_server):
         conn.execute_sql("CREATE INDEX ON c1(val)")
         c1, c1_schema = conn.resolve_table("c1")
         VAL_COL = 5  # cid, f1..f4, val
-        assert bag(conn.seek_by_index(c1, c1_schema, [VAL_COL], [77]), "cid") == {(1,): 1}, \
-            "index missing pre-crash"
+        assert bag(conn.seek_by_index(c1, c1_schema, [VAL_COL], [77]), "cid") == {(1,): 1}, "index missing pre-crash"
     # Nothing behind that checkpoint comes near the threshold, so none can start
     # and the CREATE INDEX lives only in the SAL when the SIGKILL lands.
     assert own_server.sal_checkpoints() == checkpointed, "the CREATE INDEX was checkpointed"
@@ -216,8 +211,9 @@ def test_an_acked_create_index_survives_a_crash(own_server):
     with gnitz.connect(own_server.target) as conn:
         c1_again, c1_schema_again = conn.resolve_table("c1")
         assert c1_again == c1
-        assert bag(conn.seek_by_index(c1_again, c1_schema_again, [VAL_COL], [77]), "cid") == {(1,): 1}, \
+        assert bag(conn.seek_by_index(c1_again, c1_schema_again, [VAL_COL], [77]), "cid") == {(1,): 1}, (
             "acknowledged CREATE INDEX lost after crash recovery"
+        )
 
 
 # ── ALTER TABLE ADD COLUMN across the boundary ──────────────────────────────
@@ -227,8 +223,7 @@ def test_an_acked_create_index_survives_a_crash(own_server):
 
 
 def _alter_add_base(conn, rows):
-    conn.execute_sql(
-        "CREATE TABLE t (id BIGINT NOT NULL PRIMARY KEY, a BIGINT NOT NULL)")
+    conn.execute_sql("CREATE TABLE t (id BIGINT NOT NULL PRIMARY KEY, a BIGINT NOT NULL)")
     insert(conn, "t", [(k, k * 10) for k in rows])
 
 
@@ -250,8 +245,7 @@ def test_add_column_then_crash_replays_the_pre_alter_sal_tail(own_server):
         conn.execute_sql("ALTER TABLE t ADD COLUMN c BIGINT")
         conn.execute_sql("INSERT INTO t VALUES (11, 110, 1100)")
         before = _wide(conn)
-        assert before == {(k, k * 10, None): 1 for k in range(1, 11)} | {
-            (11, 110, 1100): 1}
+        assert before == {(k, k * 10, None): 1 for k in range(1, 11)} | {(11, 110, 1100): 1}
 
     own_server.restart()
     with gnitz.connect(own_server.target) as conn:

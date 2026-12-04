@@ -101,11 +101,22 @@ def test_a_projected_test_is_a_boolean_column(client):
     assert list(declared(client, "v").values())[1:] == [(gnitz.TypeCode.BOOLEAN, 0)] * len(items)
     _seed(client)
 
-    and3 = lambda p, q: (False if p is False or q is False
-                         else None if p is None or q is None else True)
+    and3 = lambda p, q: False if p is False or q is False else None if p is None or q is None else True
     want = {
-        (i, i > 5, and3(b, c), None if b is None else not b, b is None, b is True,
-         c if i > 5 else b, bool(b), i != 1, True, i in (1, 2, 9), i == 1): 1
+        (
+            i,
+            i > 5,
+            and3(b, c),
+            None if b is None else not b,
+            b is None,
+            b is True,
+            c if i > 5 else b,
+            bool(b),
+            i != 1,
+            True,
+            i in (1, 2, 9),
+            i == 1,
+        ): 1
         for i, (b, c) in _FLAGS.items()
     }
     got = scanned(client, "v")
@@ -124,13 +135,17 @@ def test_a_boolean_converts_to_a_number_and_text_only_by_cast(client):
     its spelling, and each is NULL over a NULL. CONCAT takes the same text."""
     client.execute_sql(_T)
     client.execute_sql(
-        "CREATE VIEW v AS SELECT id, CAST(b AS INT) AS n, CAST(b AS TEXT) AS s, CONCAT('b=', b) AS cc FROM t")
+        "CREATE VIEW v AS SELECT id, CAST(b AS INT) AS n, CAST(b AS TEXT) AS s, CONCAT('b=', b) AS cc FROM t"
+    )
     client.execute_sql(
         "CREATE VIEW tally AS SELECT SUM(CAST(b AS BIGINT)) AS yes, "
-        "SUM(CASE WHEN b THEN 0 ELSE 1 END) AS not_yes, COUNT(b) AS known FROM t")
+        "SUM(CASE WHEN b THEN 0 ELSE 1 END) AS not_yes, COUNT(b) AS known FROM t"
+    )
     _seed(client)
     assert bag(rows(client, "SELECT id, n, s, cc FROM v WHERE id IN (1, 4, 7)")) == {
-        (1, 1, "true", "b=true"): 1, (4, 0, "false", "b=false"): 1, (7, None, None, "b="): 1,
+        (1, 1, "true", "b=true"): 1,
+        (4, 0, "false", "b=false"): 1,
+        (7, None, None, "b="): 1,
     }
     assert bag(scanned(client, "tally")) == {(3, 6, 6): 1}
     client.execute_sql("UPDATE t SET b = TRUE WHERE id = 9")
@@ -142,50 +157,51 @@ def mixed(module_client):
     """`t` holding one row, and `u` to join it to. Every statement run against
     them is refused, so every case sees the same relations."""
     module_client.execute_sql(
-        f"{_T}; CREATE TABLE u (n BIGINT NOT NULL PRIMARY KEY, flag BOOLEAN); "
-        "INSERT INTO t VALUES (5, TRUE, FALSE, 5)")
+        f"{_T}; CREATE TABLE u (n BIGINT NOT NULL PRIMARY KEY, flag BOOLEAN); INSERT INTO t VALUES (5, TRUE, FALSE, 5)"
+    )
     return module_client
 
 
-@pytest.mark.parametrize("sql,needle", [
-    # A number is not a condition.
-    ("CREATE VIEW bad AS SELECT id FROM t WHERE x", "a condition must be BOOLEAN"),
-    ("CREATE VIEW bad AS SELECT id FROM t WHERE b AND x", "a condition must be BOOLEAN"),
-    ("CREATE VIEW bad AS SELECT id FROM t WHERE NOT x", "a condition must be BOOLEAN"),
-    ("CREATE VIEW bad AS SELECT id, CASE WHEN x THEN 1 ELSE 0 END AS y FROM t",
-     "a condition must be BOOLEAN"),
-    # A BOOLEAN is not a number.
-    ("CREATE VIEW bad AS SELECT id, b + 1 AS y FROM t", "not supported on a BOOLEAN operand"),
-    ("CREATE VIEW bad AS SELECT id, -b AS y FROM t", "BOOLEAN"),
-    ("CREATE VIEW bad AS SELECT id, ABS(b) AS y FROM t", "BOOLEAN"),
-    ("CREATE VIEW bad AS SELECT id FROM t WHERE b = 1", "between BOOLEAN and"),
-    ("CREATE VIEW bad AS SELECT id FROM t WHERE x = TRUE", "BOOLEAN"),
-    ("CREATE VIEW bad AS SELECT id FROM t WHERE b IN (1, 0)", "between BOOLEAN and"),
-    ("CREATE VIEW bad AS SELECT id FROM t WHERE b = 'maybe'", "invalid BOOLEAN literal"),
-    ("CREATE VIEW bad AS SELECT id, CASE WHEN b THEN 1 ELSE FALSE END AS y FROM t", "BOOLEAN"),
-    ("CREATE VIEW bad AS SELECT id, COALESCE(b, 0) AS y FROM t", "BOOLEAN"),
-    ("CREATE VIEW bad AS SELECT id, GREATEST(b, x) AS y FROM t", "BOOLEAN"),
-    ("CREATE VIEW bad AS SELECT id, CAST(b AS DOUBLE) AS y FROM t", "CAST of BOOLEAN to"),
-    ("CREATE VIEW bad AS SELECT id, CAST(b AS DATE) AS y FROM t", "CAST of BOOLEAN to"),
-    ("CREATE VIEW bad AS SELECT id, CAST(CAST(x AS TEXT) AS BOOLEAN) AS y FROM t", "literal only"),
-    ("CREATE VIEW bad AS SELECT id, CAST('maybe' AS BOOLEAN) AS y FROM t",
-     "invalid BOOLEAN literal"),
-    ("CREATE VIEW bad AS SELECT id FROM t WHERE x IS UNKNOWN", "IS UNKNOWN takes a BOOLEAN"),
-    ("CREATE VIEW bad AS SELECT SUM(b) AS s FROM t", "SUM: not supported on BOOLEAN"),
-    ("CREATE VIEW bad AS SELECT AVG(b) AS s FROM t", "not supported on BOOLEAN"),
-    ("CREATE VIEW bad AS SELECT SUM(x > 1) AS s FROM t", "BOOLEAN"),
-    ("CREATE VIEW bad AS SELECT t.id FROM t JOIN u ON t.b = u.n", "BOOLEAN"),
-    ("CREATE VIEW bad AS SELECT x FROM t UNION SELECT flag FROM u", "type mismatch"),
-    # A write takes a BOOLEAN only where the column is one.
-    ("INSERT INTO t VALUES (1, 1, NULL, 1)", "1 is not a BOOLEAN value"),
-    ("INSERT INTO t VALUES (1, 'maybe', NULL, 1)", "invalid BOOLEAN literal"),
-    ("INSERT INTO t VALUES (1, TRUE, NULL, TRUE)", "TRUE is not a"),
-    ("UPDATE t SET b = 1", "is not a BOOLEAN value"),
-    ("UPDATE t SET b = x", "cannot assign a"),
-    ("UPDATE t SET x = b", "cannot assign a"),
-    ("UPDATE t SET x = x > 1", "cannot assign a"),
-    ("DELETE FROM t WHERE x", "a condition must be BOOLEAN"),
-])
+@pytest.mark.parametrize(
+    "sql,needle",
+    [
+        # A number is not a condition.
+        ("CREATE VIEW bad AS SELECT id FROM t WHERE x", "a condition must be BOOLEAN"),
+        ("CREATE VIEW bad AS SELECT id FROM t WHERE b AND x", "a condition must be BOOLEAN"),
+        ("CREATE VIEW bad AS SELECT id FROM t WHERE NOT x", "a condition must be BOOLEAN"),
+        ("CREATE VIEW bad AS SELECT id, CASE WHEN x THEN 1 ELSE 0 END AS y FROM t", "a condition must be BOOLEAN"),
+        # A BOOLEAN is not a number.
+        ("CREATE VIEW bad AS SELECT id, b + 1 AS y FROM t", "not supported on a BOOLEAN operand"),
+        ("CREATE VIEW bad AS SELECT id, -b AS y FROM t", "BOOLEAN"),
+        ("CREATE VIEW bad AS SELECT id, ABS(b) AS y FROM t", "BOOLEAN"),
+        ("CREATE VIEW bad AS SELECT id FROM t WHERE b = 1", "between BOOLEAN and"),
+        ("CREATE VIEW bad AS SELECT id FROM t WHERE x = TRUE", "BOOLEAN"),
+        ("CREATE VIEW bad AS SELECT id FROM t WHERE b IN (1, 0)", "between BOOLEAN and"),
+        ("CREATE VIEW bad AS SELECT id FROM t WHERE b = 'maybe'", "invalid BOOLEAN literal"),
+        ("CREATE VIEW bad AS SELECT id, CASE WHEN b THEN 1 ELSE FALSE END AS y FROM t", "BOOLEAN"),
+        ("CREATE VIEW bad AS SELECT id, COALESCE(b, 0) AS y FROM t", "BOOLEAN"),
+        ("CREATE VIEW bad AS SELECT id, GREATEST(b, x) AS y FROM t", "BOOLEAN"),
+        ("CREATE VIEW bad AS SELECT id, CAST(b AS DOUBLE) AS y FROM t", "CAST of BOOLEAN to"),
+        ("CREATE VIEW bad AS SELECT id, CAST(b AS DATE) AS y FROM t", "CAST of BOOLEAN to"),
+        ("CREATE VIEW bad AS SELECT id, CAST(CAST(x AS TEXT) AS BOOLEAN) AS y FROM t", "literal only"),
+        ("CREATE VIEW bad AS SELECT id, CAST('maybe' AS BOOLEAN) AS y FROM t", "invalid BOOLEAN literal"),
+        ("CREATE VIEW bad AS SELECT id FROM t WHERE x IS UNKNOWN", "IS UNKNOWN takes a BOOLEAN"),
+        ("CREATE VIEW bad AS SELECT SUM(b) AS s FROM t", "SUM: not supported on BOOLEAN"),
+        ("CREATE VIEW bad AS SELECT AVG(b) AS s FROM t", "not supported on BOOLEAN"),
+        ("CREATE VIEW bad AS SELECT SUM(x > 1) AS s FROM t", "BOOLEAN"),
+        ("CREATE VIEW bad AS SELECT t.id FROM t JOIN u ON t.b = u.n", "BOOLEAN"),
+        ("CREATE VIEW bad AS SELECT x FROM t UNION SELECT flag FROM u", "type mismatch"),
+        # A write takes a BOOLEAN only where the column is one.
+        ("INSERT INTO t VALUES (1, 1, NULL, 1)", "1 is not a BOOLEAN value"),
+        ("INSERT INTO t VALUES (1, 'maybe', NULL, 1)", "invalid BOOLEAN literal"),
+        ("INSERT INTO t VALUES (1, TRUE, NULL, TRUE)", "TRUE is not a"),
+        ("UPDATE t SET b = 1", "is not a BOOLEAN value"),
+        ("UPDATE t SET b = x", "cannot assign a"),
+        ("UPDATE t SET x = b", "cannot assign a"),
+        ("UPDATE t SET x = x > 1", "cannot assign a"),
+        ("DELETE FROM t WHERE x", "a condition must be BOOLEAN"),
+    ],
+)
 def test_a_boolean_and_a_number_do_not_mix(mixed, sql, needle):
     """Every mixed form is refused naming the rule — where a silent coercion
     would make `b = 2` false for a true `b` — and nothing is created or written."""

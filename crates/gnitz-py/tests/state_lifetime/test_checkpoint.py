@@ -11,16 +11,16 @@ it) and wedge a concurrent operation.
 Hang detection is `thread.join` against the shared ceilings in `_serverproc`,
 which are deadlock detectors rather than performance budgets.
 """
+
 import threading
 import time
 
-import pytest
 import gnitz
+import pytest
 from _read import bag, scanned
 from _schemas import KV, kv
 from _serverproc import MULTI, START_TIMEOUT, join_or_fail, spawn
 from _sql import insert
-
 
 _COALESCE = 1_000
 
@@ -31,8 +31,9 @@ def target(own_server):
     test crosses with its own traffic, many times over. A table's pending rows
     auto-tick at `_COALESCE`. Multi-worker, since an exchange is what a
     checkpoint can strand."""
-    own_server.start(workers=MULTI, extra_env={
-        "GNITZ_CHECKPOINT_BYTES": str(32 * 1024), "GNITZ_TICK_COALESCE_ROWS": str(_COALESCE)})
+    own_server.start(
+        workers=MULTI, extra_env={"GNITZ_CHECKPOINT_BYTES": str(32 * 1024), "GNITZ_TICK_COALESCE_ROWS": str(_COALESCE)}
+    )
     armed = own_server.sal_checkpoints()
     yield own_server.target
     assert own_server.sal_checkpoints() > armed, "no checkpoint fired during the test"
@@ -65,7 +66,7 @@ def test_a_view_tracks_its_base_under_sustained_ingest_with_scans(target):
         pusher.execute_sql("CREATE VIEW v AS SELECT pk, val FROM t")
         vid, v_schema = pusher.resolve_table("v")
 
-        n_batches, batch_size = 40, 300   # 300 < _COALESCE: no auto-tick per batch
+        n_batches, batch_size = 40, 300  # 300 < _COALESCE: no auto-tick per batch
         started = threading.Event()
 
         def scan_loop():
@@ -89,7 +90,8 @@ def test_a_unique_constraint_holds_under_checkpoint_pressure(target):
         filler = pusher.create_table("filler", KV)
         inserter.execute_sql(
             "CREATE TABLE unique_t (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL); "
-            "CREATE UNIQUE INDEX ON unique_t(val)")
+            "CREATE UNIQUE INDEX ON unique_t(val)"
+        )
         started = threading.Event()
         n_rows = 50
 
@@ -111,9 +113,7 @@ def test_a_view_created_over_committed_data_survives_a_checkpoint_window(target)
     committed store. A flushed-snapshot under-count and a
     checkpoint-strands-exchange regression both surface as a wrong result."""
     with gnitz.connect(target) as conn:
-        conn.execute_sql(
-            "CREATE TABLE t (id BIGINT NOT NULL PRIMARY KEY, g BIGINT NOT NULL, "
-            "n BIGINT NOT NULL)")
+        conn.execute_sql("CREATE TABLE t (id BIGINT NOT NULL PRIMARY KEY, g BIGINT NOT NULL, n BIGINT NOT NULL)")
         n, chunk = 2000, 1000
         for base in range(0, n, chunk):
             insert(conn, "t", [(i, i % 10, i) for i in range(base, base + chunk)])
@@ -131,7 +131,8 @@ def test_reads_alone_are_reclaimed(own_server, target):
     with gnitz.connect(target) as client:
         client.execute_sql(
             "CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL); "
-            "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)")
+            "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)"
+        )
         want = {(1, 10): 1, (2, 20): 1, (3, 30): 1}
         rel = client.resolve_table("t")
         armed = own_server.sal_checkpoints()
@@ -162,7 +163,8 @@ def test_no_checkpoint_runs_inside_a_ddl(own_server):
         conn.execute_sql(
             "CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL); "
             "INSERT INTO t VALUES (1, 10), (2, 20); "
-            "CREATE VIEW v AS SELECT pk, val FROM t WHERE val > 10")
+            "CREATE VIEW v AS SELECT pk, val FROM t WHERE val > 10"
+        )
         log = own_server.log_text()
         parked = log.index("ddl hold: parked")
         released = log.index("ddl hold: released by its event", parked)
@@ -184,8 +186,8 @@ def test_an_idle_server_stops_checkpointing(own_server):
     assert own_server.sal_checkpoints() == 0, "the boot's checkpoint called for another"
     with gnitz.connect(own_server.target) as conn:
         conn.execute_sql(
-            "CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL); "
-            "INSERT INTO t VALUES (1, 10)")
+            "CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL); INSERT INTO t VALUES (1, 10)"
+        )
         assert bag(scanned(conn, "t"), "pk", "val") == {(1, 10): 1}
     armed = own_server.sal_checkpoints()
     assert armed > 0, "the traffic never crossed the threshold"

@@ -17,7 +17,7 @@ from _sql import insert
 # (pk, k, body): four rows per body, two in each half, so a group routed by a
 # wrong key splits.
 _T = [(i, i % 400, f"row-{i % 200}-" + "z" * 200) for i in range(800)]
-_U = [(i, i * 3) for i in range(400)]   # (id, b)
+_U = [(i, i * 3) for i in range(400)]  # (id, b)
 
 _VIEWS = {
     "jv": ("SELECT t.pk, t.body, u.b FROM t JOIN u ON t.k = u.id",),
@@ -26,8 +26,10 @@ _VIEWS = {
 
 
 def _check(client, t, u, what):
-    want = {"jv": {(pk, body, u[k]): 1 for pk, k, body in t if k in u},
-            "gv": dict.fromkeys(Counter(body for *_, body in t).items(), 1)}
+    want = {
+        "jv": {(pk, body, u[k]): 1 for pk, k, body in t if k in u},
+        "gv": dict.fromkeys(Counter(body for *_, body in t).items(), 1),
+    }
     for name in _VIEWS:
         assert bag(rows(client, f"SELECT * FROM {name}")) == want[name], (what, name)
 
@@ -37,7 +39,8 @@ def test_long_string_rounds_span_many_parts(own_server):
     with gnitz.connect(own_server.target) as client:
         client.execute_sql(
             "CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, k BIGINT NOT NULL, body TEXT NOT NULL); "
-            "CREATE TABLE u (id BIGINT NOT NULL PRIMARY KEY, b BIGINT NOT NULL)")
+            "CREATE TABLE u (id BIGINT NOT NULL PRIMARY KEY, b BIGINT NOT NULL)"
+        )
         insert(client, "t", _T[:400])
         insert(client, "u", _U[::2])
         client.execute_sql(views_ddl(_VIEWS))

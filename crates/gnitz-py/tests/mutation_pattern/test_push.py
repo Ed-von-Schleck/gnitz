@@ -8,15 +8,14 @@ table clamps an upsert's weight to 1 and the view does not, so the view shows
 whatever weight was actually emitted.
 """
 
-import pytest
 import gnitz
+import pytest
 from _read import bag, scanned
 from _serverproc import join_or_fail, spawn
 
 
 def _schema(tc):
-    return gnitz.Schema([gnitz.ColumnDef("pk", gnitz.TypeCode.U64),
-                         gnitz.ColumnDef("val", tc, is_nullable=True)], [0])
+    return gnitz.Schema([gnitz.ColumnDef("pk", gnitz.TypeCode.U64), gnitz.ColumnDef("val", tc, is_nullable=True)], [0])
 
 
 # A heap-backed table's push takes its own encoding and relocation path, so
@@ -57,8 +56,7 @@ def test_a_push_folds_by_pk(client, leg):
     client.execute_sql("CREATE VIEW v AS SELECT * FROM t")
 
     def batch(rows):
-        return gnitz.ZSetBatch(schema).extend(
-            [{"pk": pk, "val": vals[i], "_weight": w} for pk, i, w in rows])
+        return gnitz.ZSetBatch(schema).extend([{"pk": pk, "val": vals[i], "_weight": w} for pk, i, w in rows])
 
     cases = list(enumerate(_FOLD.values()))
     client.push(tid, batch([(10 * c + pk, i, 1) for c, (committed, _, _) in cases for pk, i in committed]))
@@ -96,8 +94,8 @@ def test_concurrent_pushes_coalesce_into_shared_commits(client, peer):
         for r in range(rounds):
             base = 1 + (w * rounds + r) * per
             batch = gnitz.ZSetBatch(schema).extend(
-                [{"pk": pk, "val": value(pk)} for pk in range(base, base + per)]
-                + [{"pk": 0, "val": f"w{w}r{r}"}])
+                [{"pk": pk, "val": value(pk)} for pk in range(base, base + per)] + [{"pk": 0, "val": f"w{w}r{r}"}]
+            )
             lsns.append(c.push(tids[w % 2], batch))
 
     join_or_fail("a concurrent push hung", *[spawn(worker, peer(), w) for w in range(conns)])
@@ -107,9 +105,9 @@ def test_concurrent_pushes_coalesce_into_shared_commits(client, peer):
         got = bag(scanned(client, f"t{i}"))
         [shared] = [k for k in got if k[0] == 0]
         assert shared[1] in {f"w{w}r{r}" for w in writers for r in range(rounds)}
-        assert got == {(pk, value(pk)): 1 for w in writers
-                       for pk in range(1 + w * rounds * per, 1 + (w + 1) * rounds * per)} | {shared: 1}
+        assert got == {
+            (pk, value(pk)): 1 for w in writers for pk in range(1 + w * rounds * per, 1 + (w + 1) * rounds * per)
+        } | {shared: 1}
 
     # Deliberately loose: that pushes coalesce at all, not how far.
-    assert len(set(lsns)) <= 0.75 * len(lsns), (
-        f"{len(set(lsns))} zones for {len(lsns)} pushes: pushes did not coalesce")
+    assert len(set(lsns)) <= 0.75 * len(lsns), f"{len(set(lsns))} zones for {len(lsns)} pushes: pushes did not coalesce"

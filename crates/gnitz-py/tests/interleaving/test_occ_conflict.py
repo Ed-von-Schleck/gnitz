@@ -17,8 +17,8 @@ decisive while other writers run.
 import contextlib
 import threading
 
-import pytest
 import gnitz
+import pytest
 from _read import bag, scanned
 from _schemas import KV, kv
 from _serverproc import MULTI, join_or_fail, spawn
@@ -37,7 +37,8 @@ def ledger(client):
         "CREATE TABLE ledger (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL); "
         "CREATE TABLE u (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL); "
         "INSERT INTO ledger VALUES (1, 0), (2, 0); "
-        "INSERT INTO u VALUES (1, 0)")
+        "INSERT INTO u VALUES (1, 0)"
+    )
 
 
 def _retry(c, sql):
@@ -66,22 +67,31 @@ def test_racing_read_modify_writes_lose_no_update(client, ledger, peer):
         for _ in range(n):
             _retry(c, sql)
 
-    join_or_fail("a racing writer hung", *[spawn(worker, peer(), sql) for sql in (
-        _BUMP_1.format("ledger"),
-        "INSERT INTO ledger VALUES (1, 0) ON CONFLICT (pk) DO UPDATE SET val = val + 1",
-        "UPDATE ledger SET val = val + 1 WHERE pk = 2",
-        "UPDATE ledger SET val = val + 1 WHERE pk = 3",
-        "DELETE FROM ledger WHERE pk = 3",
-    )])
+    join_or_fail(
+        "a racing writer hung",
+        *[
+            spawn(worker, peer(), sql)
+            for sql in (
+                _BUMP_1.format("ledger"),
+                "INSERT INTO ledger VALUES (1, 0) ON CONFLICT (pk) DO UPDATE SET val = val + 1",
+                "UPDATE ledger SET val = val + 1 WHERE pk = 2",
+                "UPDATE ledger SET val = val + 1 WHERE pk = 3",
+                "DELETE FROM ledger WHERE pk = 3",
+            )
+        ],
+    )
     assert bag(scanned(client, "ledger")) == {(1, 2 * n): 1, (2, n): 1}
 
 
-@pytest.mark.parametrize("sql, want", [
-    (_BUMP_1.format("ledger"), {(1, 1): 1, (2, 100): 1}),
-    ("INSERT INTO ledger VALUES (1, 0) ON CONFLICT (pk) DO UPDATE SET val = val + 1",
-     {(1, 1): 1, (2, 100): 1}),
-    ("DELETE FROM ledger WHERE pk = 1", {(2, 100): 1}),
-], ids=["update", "upsert", "delete"])
+@pytest.mark.parametrize(
+    "sql, want",
+    [
+        (_BUMP_1.format("ledger"), {(1, 1): 1, (2, 100): 1}),
+        ("INSERT INTO ledger VALUES (1, 0) ON CONFLICT (pk) DO UPDATE SET val = val + 1", {(1, 1): 1, (2, 100): 1}),
+        ("DELETE FROM ledger WHERE pk = 1", {(2, 100): 1}),
+    ],
+    ids=["update", "upsert", "delete"],
+)
 def test_a_commit_before_the_read_is_no_conflict(ledger, peer, sql, want):
     """A connects, then B commits to the same table, then A runs its statement in
     a transaction, which surfaces a conflict an autocommit would retry away. A's
@@ -95,14 +105,18 @@ def test_a_commit_before_the_read_is_no_conflict(ledger, peer, sql, want):
     assert bag(scanned(a, "ledger")) == want
 
 
-@pytest.mark.parametrize("b_at, via, rmw, rename", [
-    ("before-begin", "sql", True, False),
-    ("before-read", "sql", True, False),
-    ("after-read", "sql", True, False),
-    ("after-read", "context-manager", True, False),
-    ("after-read", "sql", True, True),
-    ("after-read", "sql", False, False),
-], ids=["before-begin", "before-read", "after-read", "context-manager", "rename-between", "select-only"])
+@pytest.mark.parametrize(
+    "b_at, via, rmw, rename",
+    [
+        ("before-begin", "sql", True, False),
+        ("before-read", "sql", True, False),
+        ("after-read", "sql", True, False),
+        ("after-read", "context-manager", True, False),
+        ("after-read", "sql", True, True),
+        ("after-read", "sql", False, False),
+    ],
+    ids=["before-begin", "before-read", "after-read", "context-manager", "rename-between", "select-only"],
+)
 def test_a_transaction_commits_only_if_no_table_it_modified_was_written(ledger, peer, b_at, via, rmw, rename):
     """A writes `u` and reads `ledger` in one transaction; B commits to `ledger`
     before A's BEGIN, between A's write to `u` and its read of `ledger`, or after
@@ -134,8 +148,11 @@ def test_a_transaction_commits_only_if_no_table_it_modified_was_written(ledger, 
 
     b_commits_at("before-begin")
     # A stale descriptor is refused as a conflict too; the text pins the watermark's.
-    with pytest.raises(gnitz.GnitzConflictError, match="written after the read") if conflicts \
-            else contextlib.nullcontext():
+    with (
+        pytest.raises(gnitz.GnitzConflictError, match="written after the read")
+        if conflicts
+        else contextlib.nullcontext()
+    ):
         if via == "context-manager":
             with a.transaction():
                 body()
@@ -155,15 +172,20 @@ def test_a_transaction_commits_only_if_no_table_it_modified_was_written(ledger, 
         assert bag(scanned(a, "ledger")) == {(1, 101): 1, (2, 0): 1}
 
 
-@pytest.mark.parametrize("a_sql, b_sql, want", [
-    (_BUMP_1.format("ledger"), "INSERT INTO ledger VALUES (5, 0)",
-     {(1, 1): 1, (2, 0): 1, (5, 0): 1}),
-    (_BUMP_1.format("ledger"), "UPDATE ledger SET val = val + 100 WHERE pk = 2",
-     {(1, 1): 1, (2, 100): 1}),
-    ("INSERT INTO ledger VALUES (1, 0) ON CONFLICT (pk) DO UPDATE SET val = val + 1",
-     "DELETE FROM ledger WHERE pk = 2", {(1, 1): 1}),
-    ("DELETE FROM ledger", "INSERT INTO ledger VALUES (5, 0)", {(5, 0): 1}),
-], ids=["update-vs-insert", "update-vs-update", "upsert-vs-delete", "delete-all-vs-insert"])
+@pytest.mark.parametrize(
+    "a_sql, b_sql, want",
+    [
+        (_BUMP_1.format("ledger"), "INSERT INTO ledger VALUES (5, 0)", {(1, 1): 1, (2, 0): 1, (5, 0): 1}),
+        (_BUMP_1.format("ledger"), "UPDATE ledger SET val = val + 100 WHERE pk = 2", {(1, 1): 1, (2, 100): 1}),
+        (
+            "INSERT INTO ledger VALUES (1, 0) ON CONFLICT (pk) DO UPDATE SET val = val + 1",
+            "DELETE FROM ledger WHERE pk = 2",
+            {(1, 1): 1},
+        ),
+        ("DELETE FROM ledger", "INSERT INTO ledger VALUES (5, 0)", {(5, 0): 1}),
+    ],
+    ids=["update-vs-insert", "update-vs-update", "upsert-vs-delete", "delete-all-vs-insert"],
+)
 def test_a_commit_to_other_keys_is_no_conflict(ledger, peer, a_sql, b_sql, want):
     """B commits to keys of `ledger` that A's statement did not write, after A's
     read: A commits, as under PostgreSQL's READ COMMITTED, and B's write
@@ -177,10 +199,14 @@ def test_a_commit_to_other_keys_is_no_conflict(ledger, peer, a_sql, b_sql, want)
     assert bag(scanned(a, "ledger")) == want
 
 
-@pytest.mark.parametrize("b_sql", [
-    "INSERT INTO ledger VALUES (5, 0)",
-    "UPDATE ledger SET val = val + 100 WHERE pk = 2",
-], ids=["insert", "update"])
+@pytest.mark.parametrize(
+    "b_sql",
+    [
+        "INSERT INTO ledger VALUES (5, 0)",
+        "UPDATE ledger SET val = val + 100 WHERE pk = 2",
+    ],
+    ids=["insert", "update"],
+)
 def test_a_truncate_conflicts_with_a_commit_to_any_row(ledger, peer, b_sql):
     """A TRUNCATE reads the whole table, so a commit by B to any row of it
     between that read and A's COMMIT refuses A, and B's write survives; a rerun
@@ -221,7 +247,8 @@ def test_a_basis_older_than_the_kept_commits_conflicts_with_any(own_server):
     with gnitz.connect(own_server.target) as a, gnitz.connect(own_server.target) as b:
         a.execute_sql(
             "CREATE TABLE ledger (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL); "
-            "INSERT INTO ledger VALUES (1, 0), (2, 0)")
+            "INSERT INTO ledger VALUES (1, 0), (2, 0)"
+        )
         a.execute_sql("BEGIN")
         a.execute_sql(_BUMP_1.format("ledger"))
         b.execute_sql("INSERT INTO ledger VALUES (5, 0)")
@@ -237,6 +264,7 @@ def test_a_basis_older_than_the_kept_commits_conflicts_with_any(own_server):
 
 
 # ── Refusals no concurrent writer may dilute ─────────────────────────────────
+
 
 def _race(refusal, **writes):
     """Run each named write on a `spawn`ed thread, all released at once, and
@@ -271,21 +299,36 @@ def test_a_duplicate_key_insert_is_decided_against_a_racing_upsert(client, peer)
     tid = client.create_table("t", KV)
     a, b = peer(), peer()
     for k in range(1, 21):
-        _race("duplicate key value",
-              insert=lambda: a.execute_sql(f"INSERT INTO t VALUES ({k}, 1)"),
-              upsert=lambda: b.push(tid, kv((k, 2))))
+        _race(
+            "duplicate key value",
+            insert=lambda: a.execute_sql(f"INSERT INTO t VALUES ({k}, 1)"),
+            upsert=lambda: b.push(tid, kv((k, 2))),
+        )
         assert bag(client.seek(tid, KV, pk=k)) == {(k, 2): 1}, k
 
 
-@pytest.mark.parametrize("ddl,parent_table,parent,child_table,child", [
-    ("CREATE TABLE parent (id BIGINT NOT NULL PRIMARY KEY); "
-     "CREATE TABLE child (cid BIGINT NOT NULL PRIMARY KEY, pid BIGINT NOT NULL REFERENCES parent(id))",
-     "parent", {"id": 1}, "child", {"cid": 2, "pid": 1}),
-    ("CREATE TABLE tree (id BIGINT NOT NULL PRIMARY KEY, parent_id BIGINT REFERENCES tree(id))",
-     "tree", {"id": 1, "parent_id": None}, "tree", {"id": 2, "parent_id": 1}),
-], ids=["two-tables", "self-fk"])
-def test_fk_enforced_under_concurrent_push_and_delete(
-        client, peer, ddl, parent_table, parent, child_table, child):
+@pytest.mark.parametrize(
+    "ddl,parent_table,parent,child_table,child",
+    [
+        (
+            "CREATE TABLE parent (id BIGINT NOT NULL PRIMARY KEY); "
+            "CREATE TABLE child (cid BIGINT NOT NULL PRIMARY KEY, pid BIGINT NOT NULL REFERENCES parent(id))",
+            "parent",
+            {"id": 1},
+            "child",
+            {"cid": 2, "pid": 1},
+        ),
+        (
+            "CREATE TABLE tree (id BIGINT NOT NULL PRIMARY KEY, parent_id BIGINT REFERENCES tree(id))",
+            "tree",
+            {"id": 1, "parent_id": None},
+            "tree",
+            {"id": 2, "parent_id": 1},
+        ),
+    ],
+    ids=["two-tables", "self-fk"],
+)
+def test_fk_enforced_under_concurrent_push_and_delete(client, peer, ddl, parent_table, parent, child_table, child):
     """A binary push and a binary delete are both conflict-mode `Update`, so the
     only thing keeping them off the shared table lock — where they would run
     concurrently and each miss the other's uncommitted rows — is the FK terms of
@@ -303,9 +346,11 @@ def test_fk_enforced_under_concurrent_push_and_delete(
 
     a, b = peer(), peer()
     for _ in range(20):
-        refused = _race("Foreign Key violation",
-                        push=lambda: a.push(ctid, gnitz.ZSetBatch(cschema).extend([child])),
-                        delete=lambda: b.delete(ptid, pschema, [parent_row[0]]))
+        refused = _race(
+            "Foreign Key violation",
+            push=lambda: a.push(ctid, gnitz.ZSetBatch(cschema).extend([child])),
+            delete=lambda: b.delete(ptid, pschema, [parent_row[0]]),
+        )
         assert len(refused) == 1, f"expected exactly one of the two writes to be rejected, got {refused}"
 
         held = {**bag(scanned(client, parent_table)), **bag(scanned(client, child_table))}

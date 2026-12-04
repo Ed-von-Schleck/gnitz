@@ -58,18 +58,29 @@ _VIEWS = {
     "v_where": ("SELECT * FROM t WHERE a > 400", Counter(r for r in _LIVE if r[1] > 400)),
     "v_text": ("SELECT id, s FROM t WHERE n IS NOT NULL", Counter((r[0], r[2]) for r in _LIVE if r[3] is not None)),
     "v_nulls": ("SELECT id, n FROM t", Counter((r[0], r[3]) for r in _LIVE)),
-    "v_sum": ("SELECT g, COUNT(*) AS c, SUM(a) AS sa FROM t GROUP BY g",
-              _grouped(_LIVE, len, lambda rs: sum(r[1] for r in rs))),
-    "v_extremes": ("SELECT g, MIN(a) AS lo, MAX(a) AS hi FROM t GROUP BY g",
-                   _grouped(_LIVE, lambda rs: min(r[1] for r in rs), lambda rs: max(r[1] for r in rs))),
-    "v_keys": (f"SELECT id, n FROM t WHERE id IN ({', '.join(map(str, _KEYS))})",
-               Counter((r[0], r[3]) for r in _LIVE if r[0] in _KEYS)),
-    "v_band": ("SELECT id, s FROM t WHERE a BETWEEN 30 AND 60",
-               Counter((r[0], r[2]) for r in _LIVE if 30 <= r[1] <= 60)),
-    "v_band_sum": ("SELECT g, SUM(n) AS sn FROM t WHERE a BETWEEN 30 AND 60 GROUP BY g",
-                   _grouped([r for r in _LIVE if 30 <= r[1] <= 60],
-                            lambda rs: sum(r[3] for r in rs if r[3] is not None)
-                            if any(r[3] is not None for r in rs) else None)),
+    "v_sum": (
+        "SELECT g, COUNT(*) AS c, SUM(a) AS sa FROM t GROUP BY g",
+        _grouped(_LIVE, len, lambda rs: sum(r[1] for r in rs)),
+    ),
+    "v_extremes": (
+        "SELECT g, MIN(a) AS lo, MAX(a) AS hi FROM t GROUP BY g",
+        _grouped(_LIVE, lambda rs: min(r[1] for r in rs), lambda rs: max(r[1] for r in rs)),
+    ),
+    "v_keys": (
+        f"SELECT id, n FROM t WHERE id IN ({', '.join(map(str, _KEYS))})",
+        Counter((r[0], r[3]) for r in _LIVE if r[0] in _KEYS),
+    ),
+    "v_band": (
+        "SELECT id, s FROM t WHERE a BETWEEN 30 AND 60",
+        Counter((r[0], r[2]) for r in _LIVE if 30 <= r[1] <= 60),
+    ),
+    "v_band_sum": (
+        "SELECT g, SUM(n) AS sn FROM t WHERE a BETWEEN 30 AND 60 GROUP BY g",
+        _grouped(
+            [r for r in _LIVE if 30 <= r[1] <= 60],
+            lambda rs: sum(r[3] for r in rs if r[3] is not None) if any(r[3] is not None for r in rs) else None,
+        ),
+    ),
 }
 
 
@@ -93,11 +104,13 @@ def test_a_view_backfilled_from_shards_older_than_its_columns_reads_them_as_null
     c.execute_sql("CREATE TABLE a (id BIGINT NOT NULL PRIMARY KEY, p TEXT NOT NULL, q BIGINT NOT NULL)")
     old = [(i, f"a string long enough for the heap #{i:05d}", i % 7) for i in range(300)]
     for lo in range(0, 300, 100):
-        insert(c, "a", old[lo:lo + 100])
+        insert(c, "a", old[lo : lo + 100])
     c.execute_sql("ALTER TABLE a ADD COLUMN w BIGINT")
     c.execute_sql("ALTER TABLE a ADD COLUMN v TEXT")
-    new = [(i, f"a string long enough for the heap #{i:05d}", i % 7, i, f"another heap string #{i}")
-           for i in range(300, 400)]
+    new = [
+        (i, f"a string long enough for the heap #{i:05d}", i % 7, i, f"another heap string #{i}")
+        for i in range(300, 400)
+    ]
     insert(c, "a", new)
     c.execute_sql("UPDATE a SET w = id * 2 WHERE id % 5 = 0")
     live = [(i, p, q, i * 2 if i % 5 == 0 else w, v) for i, p, q, w, v in [(*r, None, None) for r in old] + new]
@@ -117,14 +130,16 @@ def test_a_view_backfilled_from_shards_older_than_its_columns_reads_them_as_null
 _READS = {
     "SELECT * FROM t": Counter(_LIVE),
     "SELECT id, s FROM t WHERE n IS NULL": Counter((r[0], r[2]) for r in _LIVE if r[3] is None),
-    "SELECT id FROM t WHERE n IS NOT NULL AND a > 400":
-        Counter((r[0],) for r in _LIVE if r[3] is not None and r[1] > 400),
+    "SELECT id FROM t WHERE n IS NOT NULL AND a > 400": Counter(
+        (r[0],) for r in _LIVE if r[3] is not None and r[1] > 400
+    ),
     "SELECT id, a * 2 AS a2 FROM t WHERE g = 3": Counter((r[0], r[1] * 2) for r in _LIVE if r[4] == 3),
     "SELECT g, COUNT(*) AS c, SUM(a) AS sa FROM t GROUP BY g": _grouped(_LIVE, len, lambda rs: sum(r[1] for r in rs)),
     "SELECT g, COUNT(n) AS c FROM t GROUP BY g": _grouped(_LIVE, lambda rs: sum(r[3] is not None for r in rs)),
     "SELECT COUNT(*) AS c FROM t": Counter([(len(_LIVE),)]),
-    "SELECT id, s FROM t ORDER BY a DESC LIMIT 5":
-        Counter((r[0], r[2]) for r in sorted(_LIVE, key=lambda r: -r[1])[:5]),
+    "SELECT id, s FROM t ORDER BY a DESC LIMIT 5": Counter(
+        (r[0], r[2]) for r in sorted(_LIVE, key=lambda r: -r[1])[:5]
+    ),
 }
 
 

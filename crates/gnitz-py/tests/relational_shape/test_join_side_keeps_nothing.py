@@ -9,10 +9,10 @@ and the PK-keyed shapes read the source's own store instead of a trace.
 
 Run with GNITZ_WORKERS=4: the fill must cancel per worker.
 """
+
 from collections import Counter
 
 import gnitz
-
 from _read import bag, scanned
 from _sql import churn, inserting
 
@@ -38,7 +38,8 @@ def test_a_side_read_for_nothing_keeps_exact_weights(client):
         "CREATE VIEW i_none AS SELECT 1 AS one FROM a JOIN b ON a.k = b.k; "
         "CREATE VIEW anti_none AS SELECT 1 AS one FROM a1 WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.k = a1.k); "
         "CREATE VIEW mark_none AS SELECT EXISTS (SELECT 1 FROM b WHERE b.k = a1.k) AS e FROM a1; "
-        "CREATE VIEW g_none AS SELECT b.y AS yy, COUNT(*) AS n FROM a LEFT JOIN b ON a.k = b.k GROUP BY b.y")
+        "CREATE VIEW g_none AS SELECT b.y AS yy, COUNT(*) AS n FROM a LEFT JOIN b ON a.k = b.k GROUP BY b.y"
+    )
     steps = [
         inserting("a1", {1: (0, 1), 2: (None, 2), 3: (5, 3), 4: (5, 3)}),
         inserting("a2", {1: (0, 1), 2: (None, 2), 3: (7, 9)}),
@@ -66,8 +67,7 @@ def test_a_side_read_for_nothing_keeps_exact_weights(client):
         bk = {k for k, _ in B.values() if k is not None}
         n_anti = sum(1 for k, _ in A1 if k is None or k not in bk)
         assert bag(scanned(client, "anti_none"), "one") == ({(1,): n_anti} if n_anti else {}), sql
-        assert bag(scanned(client, "mark_none"), "e") == dict(
-            Counter((k is not None and k in bk,) for k, _ in A1)), sql
+        assert bag(scanned(client, "mark_none"), "e") == dict(Counter((k is not None and k in bk,) for k, _ in A1)), sql
         ys = Counter(B[bid][1] if bid is not None else None for _, _, bid in L)
         assert bag(scanned(client, "g_none"), "yy", "n") == {(y, n): 1 for y, n in ys.items()}, sql
 
@@ -93,7 +93,7 @@ _VIEWS = {
 def _ref(P, Q):
     def left(pk, qk):
         out = []
-        for pid, (pkk, pt) in P.items():
+        for pid, (pkk, _pt) in P.items():
             pv = {"id": pid, "k": pkk}[pk]
             m = [qid for qid, (qkk, qy) in Q.items() if pv is not None and {"id": qid, "k": qkk}[qk] == pv]
             out += [(pid, qid) for qid in m] or [(pid, None)]
@@ -136,7 +136,9 @@ def test_a_pk_keyed_side_read_for_nothing_survives_backfill_and_restart(own_serv
         conn.execute_sql(_TABLES + " ".join(f"CREATE VIEW {n} AS {b};" for n, b in _VIEWS.items()))
         for i in range(1, 301):
             P[i] = (i % 17 if i % 5 else None, i)
-        conn.execute_sql("INSERT INTO p VALUES " + ", ".join(f"({i}, {'NULL' if k is None else k}, {t})" for i, (k, t) in P.items()))
+        conn.execute_sql(
+            "INSERT INTO p VALUES " + ", ".join(f"({i}, {'NULL' if k is None else k}, {t})" for i, (k, t) in P.items())
+        )
         for i in range(1, 120, 2):
             Q[i] = (i % 13, i * 10)
         conn.execute_sql("INSERT INTO q VALUES " + ", ".join(f"({i}, {k}, {y})" for i, (k, y) in Q.items()))

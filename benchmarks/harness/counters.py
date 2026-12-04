@@ -35,7 +35,7 @@ TRACEPOINTS = {
 def kernel_counts_allowed() -> bool:
     try:
         return int(Path("/proc/sys/kernel/perf_event_paranoid").read_text()) <= 1
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return False
 
 
@@ -65,8 +65,12 @@ class _PerfStat:
         ctl_r, self._ctl_w = os.pipe()
         self._ack_r, ack_w = os.pipe()
         self._proc = subprocess.Popen(
-            args + ["-p", str(pid), "--delay", "-1", "--control", f"fd:{ctl_r},{ack_w}"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, pass_fds=(ctl_r, ack_w))
+            [*args, "-p", str(pid), "--delay", "-1", "--control", f"fd:{ctl_r},{ack_w}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            pass_fds=(ctl_r, ack_w),
+        )
         os.close(ctl_r)
         os.close(ack_w)
 
@@ -131,7 +135,7 @@ def read_proc(pid) -> dict[str, int]:
         for line in Path(f"/proc/{pid}/status").read_text().splitlines():
             if line.startswith(("VmHWM", "VmRSS")):
                 out["rss_peak_bytes" if line.startswith("VmHWM") else "rss_bytes"] = int(line.split()[1]) * 1024
-    except (FileNotFoundError, ProcessLookupError):
+    except FileNotFoundError, ProcessLookupError:
         return {}
     return out
 

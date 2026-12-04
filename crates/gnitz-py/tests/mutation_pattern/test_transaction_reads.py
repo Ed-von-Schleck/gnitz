@@ -57,30 +57,33 @@ _KV_WRITES = [
 ]
 
 
-@pytest.mark.parametrize("query", [
-    "SELECT * FROM {r}",
-    "SELECT * FROM {r} WHERE pk IN (1, 3, 4, 5, 61, 70, 99)",
-    "SELECT * FROM {r} WHERE pk = 62",
-    "SELECT * FROM {r} WHERE pk = 3",
-    "SELECT * FROM {r} WHERE pk BETWEEN 2 AND 61",
-    "SELECT * FROM {r} WHERE pk > 55",
-    "SELECT pk, val FROM {r} WHERE val > 300 AND grp = 0",
-    "SELECT pk, val * 2 AS twice FROM {r} WHERE grp = 2",
-    "SELECT * FROM {r} ORDER BY val DESC, pk LIMIT 3",
-    "SELECT * FROM {r} ORDER BY val, pk LIMIT 3 OFFSET 1",
-    "SELECT pk FROM {r} ORDER BY pk LIMIT 2",
-    "SELECT pk FROM {r} ORDER BY pk DESC LIMIT 2",
-    "SELECT pk, val FROM {r} WHERE grp = 1 ORDER BY val DESC LIMIT 4",
-    "SELECT COUNT(*) AS n FROM {r}",
-    "SELECT COUNT(*) AS n, SUM(val) AS s, MIN(val) AS lo, MAX(val) AS hi FROM {r}",
-    "SELECT grp, COUNT(*) AS n, SUM(val) AS s, MIN(val) AS lo, MAX(val) AS hi FROM {r} GROUP BY grp",
-    "SELECT grp, MAX(val) AS hi FROM {r} WHERE pk < 62 GROUP BY grp ORDER BY grp LIMIT 2",
-    "SELECT COUNT(*) AS n FROM {r} WHERE pk BETWEEN 1 AND 4",
-    # Every key the bound names is deleted in the transaction: no server is
-    # asked, and the global fold still answers its one row.
-    "SELECT COUNT(*) AS n, SUM(val) AS s FROM {r} WHERE pk IN (1, 59)",
-    "SELECT DISTINCT grp FROM {r} WHERE pk IN (1, 4, 60, 70)",
-])
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT * FROM {r}",
+        "SELECT * FROM {r} WHERE pk IN (1, 3, 4, 5, 61, 70, 99)",
+        "SELECT * FROM {r} WHERE pk = 62",
+        "SELECT * FROM {r} WHERE pk = 3",
+        "SELECT * FROM {r} WHERE pk BETWEEN 2 AND 61",
+        "SELECT * FROM {r} WHERE pk > 55",
+        "SELECT pk, val FROM {r} WHERE val > 300 AND grp = 0",
+        "SELECT pk, val * 2 AS twice FROM {r} WHERE grp = 2",
+        "SELECT * FROM {r} ORDER BY val DESC, pk LIMIT 3",
+        "SELECT * FROM {r} ORDER BY val, pk LIMIT 3 OFFSET 1",
+        "SELECT pk FROM {r} ORDER BY pk LIMIT 2",
+        "SELECT pk FROM {r} ORDER BY pk DESC LIMIT 2",
+        "SELECT pk, val FROM {r} WHERE grp = 1 ORDER BY val DESC LIMIT 4",
+        "SELECT COUNT(*) AS n FROM {r}",
+        "SELECT COUNT(*) AS n, SUM(val) AS s, MIN(val) AS lo, MAX(val) AS hi FROM {r}",
+        "SELECT grp, COUNT(*) AS n, SUM(val) AS s, MIN(val) AS lo, MAX(val) AS hi FROM {r} GROUP BY grp",
+        "SELECT grp, MAX(val) AS hi FROM {r} WHERE pk < 62 GROUP BY grp ORDER BY grp LIMIT 2",
+        "SELECT COUNT(*) AS n FROM {r} WHERE pk BETWEEN 1 AND 4",
+        # Every key the bound names is deleted in the transaction: no server is
+        # asked, and the global fold still answers its one row.
+        "SELECT COUNT(*) AS n, SUM(val) AS s FROM {r} WHERE pk IN (1, 59)",
+        "SELECT DISTINCT grp FROM {r} WHERE pk IN (1, 4, 60, 70)",
+    ],
+)
 def test_a_select_in_a_transaction_reads_its_writes(client, query):
     _txn_matches_twin(client, _KV, _KV_ROWS, _KV_WRITES, [query])
 
@@ -92,15 +95,19 @@ def test_a_compound_key_reads_by_its_whole_key(client):
         client,
         "CREATE TABLE {r} (a BIGINT NOT NULL, b INT NOT NULL, v BIGINT NOT NULL, PRIMARY KEY (a, b))",
         [(a, b, a * 100 + b) for a in range(-3, 4) for b in range(4)],
-        ["INSERT INTO {r} VALUES (1, 9, 0), (-4, 0, 7)",
-         "UPDATE {r} SET v = -1 WHERE a = 2 AND b = 1",
-         "DELETE FROM {r} WHERE a = -3 OR (a = 0 AND b = 3)"],
-        ["SELECT * FROM {r}",
-         "SELECT * FROM {r} WHERE a = 2",
-         "SELECT * FROM {r} WHERE a = 0 AND b IN (2, 3)",
-         "SELECT * FROM {r} WHERE a BETWEEN -4 AND 0",
-         "SELECT a, COUNT(*) AS n, MIN(v) AS lo FROM {r} GROUP BY a",
-         "SELECT * FROM {r} ORDER BY v LIMIT 5"],
+        [
+            "INSERT INTO {r} VALUES (1, 9, 0), (-4, 0, 7)",
+            "UPDATE {r} SET v = -1 WHERE a = 2 AND b = 1",
+            "DELETE FROM {r} WHERE a = -3 OR (a = 0 AND b = 3)",
+        ],
+        [
+            "SELECT * FROM {r}",
+            "SELECT * FROM {r} WHERE a = 2",
+            "SELECT * FROM {r} WHERE a = 0 AND b IN (2, 3)",
+            "SELECT * FROM {r} WHERE a BETWEEN -4 AND 0",
+            "SELECT a, COUNT(*) AS n, MIN(v) AS lo FROM {r} GROUP BY a",
+            "SELECT * FROM {r} ORDER BY v LIMIT 5",
+        ],
     )
 
 
@@ -111,12 +118,16 @@ def test_a_wide_key_reads_by_its_whole_key(client):
         client,
         "CREATE TABLE {r} (id UUID NOT NULL, n BIGINT NOT NULL, v BIGINT NOT NULL, PRIMARY KEY (id, n))",
         [(u, n, i * 10 + n) for i, u in enumerate(uuids) for n in range(3)],
-        [f"INSERT INTO {{r}} VALUES ('{uuids[1]}', 7, 0)",
-         f"UPDATE {{r}} SET v = 99 WHERE id = '{uuids[2]}' AND n = 0",
-         f"DELETE FROM {{r}} WHERE id = '{uuids[0]}'"],
-        ["SELECT * FROM {r}",
-         f"SELECT n, v FROM {{r}} WHERE id = '{uuids[1]}'",
-         "SELECT COUNT(*) AS c, SUM(v) AS s FROM {r}"],
+        [
+            f"INSERT INTO {{r}} VALUES ('{uuids[1]}', 7, 0)",
+            f"UPDATE {{r}} SET v = 99 WHERE id = '{uuids[2]}' AND n = 0",
+            f"DELETE FROM {{r}} WHERE id = '{uuids[0]}'",
+        ],
+        [
+            "SELECT * FROM {r}",
+            f"SELECT n, v FROM {{r}} WHERE id = '{uuids[1]}'",
+            "SELECT COUNT(*) AS c, SUM(v) AS s FROM {r}",
+        ],
     )
 
 
@@ -124,9 +135,11 @@ def test_a_select_sees_an_insert_update_and_delete_and_commit_lands_them(client)
     """The plain case end to end, against the values PostgreSQL returns; a scan
     is no SELECT and reads committed rows only."""
     q = client.execute_sql
-    q("CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL); "
-      "CREATE TABLE other (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL); "
-      "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30); INSERT INTO other VALUES (1, 1)")
+    q(
+        "CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL); "
+        "CREATE TABLE other (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL); "
+        "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30); INSERT INTO other VALUES (1, 1)"
+    )
     q("BEGIN; INSERT INTO t VALUES (4, 40); UPDATE t SET val = 21 WHERE pk = 2; DELETE FROM t WHERE pk = 3")
     assert bag(rows(client, "SELECT * FROM t")) == {(1, 10): 1, (2, 21): 1, (4, 40): 1}
     assert bag(rows(client, "SELECT COUNT(*) AS n, MAX(val) AS hi FROM t")) == {(3, 40): 1}
@@ -136,13 +149,11 @@ def test_a_select_sees_an_insert_update_and_delete_and_commit_lands_them(client)
     assert bag(rows(client, "SELECT * FROM t")) == {(1, 10): 1, (2, 21): 1, (4, 40): 1}
 
 
-
 def test_a_row_the_transaction_overwrote_raises_nothing(client):
     """A committed row whose key the transaction rewrote is not read, so an
     expression that would raise over it raises nothing, as in PostgreSQL."""
     q = client.execute_sql
-    q("CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL); "
-      "INSERT INTO t VALUES (1, 0), (2, 5)")
+    q("CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL); INSERT INTO t VALUES (1, 0), (2, 5)")
     q("BEGIN; UPDATE t SET val = 2 WHERE pk = 1")
     assert bag(rows(client, "SELECT pk FROM t WHERE 10 / val > 1")) == {(1,): 1, (2,): 1}
     assert bag(rows(client, "SELECT pk, 10 / val AS q FROM t")) == {(1, 5): 1, (2, 2): 1}

@@ -8,6 +8,7 @@ the view sees the declared order and the declared names on the right values:
 `SELECT *`, a `CREATE VIEW v (x, y)` alias list, a view over the view, and a
 keyed read of it. Values are compared through `bag`, so weights count too.
 """
+
 import gnitz
 import pytest
 from _read import access, bag, ordered, reply, rows
@@ -26,9 +27,7 @@ _T = [(i, i % 3, i * 10) for i in range(1, 10)]
 
 @pytest.fixture
 def base(client):
-    client.execute_sql(
-        "CREATE TABLE t (id BIGINT NOT NULL PRIMARY KEY, a BIGINT NOT NULL, b BIGINT NOT NULL)"
-    )
+    client.execute_sql("CREATE TABLE t (id BIGINT NOT NULL PRIMARY KEY, a BIGINT NOT NULL, b BIGINT NOT NULL)")
     insert(client, "t", _T)
     return client
 
@@ -80,10 +79,16 @@ def test_column_aliases_name_the_select_list_in_order(base):
         "CREATE VIEW bv (x, y) WITH (capacity = '4 MB') AS SELECT a, id FROM t; "
         "CREATE VIEW j (x, y) AS SELECT u.id AS uid, t.id FROM t JOIN u ON t.a = u.a; "
         "CREATE VIEW over_v AS SELECT x, y FROM v; "
-        "CREATE VIEW w AS SELECT id, b FROM t; ALTER VIEW w (x, y) AS SELECT a, id FROM t")
+        "CREATE VIEW w AS SELECT id, b FROM t; ALTER VIEW w (x, y) AS SELECT a, id FROM t"
+    )
     want = {(a, i): 1 for i, a, _ in _T}
-    for name, w in (("v", want), ("bv", want), ("over_v", want), ("w", want),
-                    ("j", {(70, i): 1 for i, a, _ in _T if a == 1})):
+    for name, w in (
+        ("v", want),
+        ("bv", want),
+        ("over_v", want),
+        ("w", want),
+        ("j", {(70, i): 1 for i, a, _ in _T if a == 1}),
+    ):
         assert _read(base, f"SELECT * FROM {name}") == (["x", "y"], w), name
     with pytest.raises(gnitz.GnitzRefusedError, match="column 'id' not found"):
         base.execute_sql("CREATE VIEW nope AS SELECT id FROM v")
@@ -97,7 +102,8 @@ def test_a_view_over_a_reordered_view_reads_it_by_name_and_key(base):
     base.execute_sql(
         "CREATE VIEW v AS SELECT b, id, a FROM t; "
         "CREATE VIEW w AS SELECT * FROM v WHERE a > 0; "
-        "CREATE VIEW g AS SELECT a, SUM(b) AS s FROM v GROUP BY a")
+        "CREATE VIEW g AS SELECT a, SUM(b) AS s FROM v GROUP BY a"
+    )
     assert _read(base, "SELECT * FROM w") == (
         ["b", "id", "a"],
         {(b, i, a): 1 for i, a, b in _T if a > 0},
@@ -116,11 +122,15 @@ def test_a_view_over_a_reordered_view_reads_it_by_name_and_key(base):
 
 @pytest.mark.parametrize("cols", [("id", "v", "w"), ("v", "id", "w")], ids=["pk_first", "pk_middle"])
 def test_an_adhoc_reply_is_its_select_order(client, cols):
-    client.execute_sql("CREATE TABLE r (" + ", ".join(
-        f"{c} BIGINT NOT NULL" + (" PRIMARY KEY" if c == "id" else "") for c in cols) + ")")
+    client.execute_sql(
+        "CREATE TABLE r ("
+        + ", ".join(f"{c} BIGINT NOT NULL" + (" PRIMARY KEY" if c == "id" else "") for c in cols)
+        + ")"
+    )
     rs = [dict(id=i, v=i * 7 % 10, w=i * 100) for i in range(1, 9)]
     insert(client, "r", [tuple(r[c] for c in cols) for r in rs])
     assert ordered(rows(client, "SELECT v, id FROM r ORDER BY id LIMIT 3")) == [
-        ((("v", r["v"]), ("id", r["id"])), 1) for r in rs[:3]]
+        ((("v", r["v"]), ("id", r["id"])), 1) for r in rs[:3]
+    ]
     assert _read(client, "SELECT id, v FROM r") == (["id", "v"], {(r["id"], r["v"]): 1 for r in rs})
     assert _read(client, "SELECT * FROM r") == (list(cols), {tuple(r[c] for c in cols): 1 for r in rs})

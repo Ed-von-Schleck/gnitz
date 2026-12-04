@@ -58,8 +58,7 @@ def test_a_scan_between_two_trains_of_a_multi_scan_does_not_stall_either(own_ser
             for _ in range(200):
                 assert bag(b.scan(small, KV)) == {(i, i): 1 for i in range(4)}
 
-    join_or_fail("the multi-scan or a small scan stalled",
-                 spawn(multi), *(spawn(probes) for _ in range(8)))
+    join_or_fail("the multi-scan or a small scan stalled", spawn(multi), *(spawn(probes) for _ in range(8)))
 
 
 def test_a_stopped_reader_holds_up_no_write_and_no_other_read(own_server):
@@ -76,7 +75,8 @@ def test_a_stopped_reader_holds_up_no_write_and_no_other_read(own_server):
         sink = c.create_table("sink", KV)
         c.execute_sql(
             "CREATE TABLE s (id BIGINT PRIMARY KEY, g BIGINT, v BIGINT); "
-            "CREATE VIEW agg AS SELECT g, SUM(v) AS t FROM s GROUP BY g")
+            "CREATE VIEW agg AS SELECT g, SUM(v) AS t FROM s GROUP BY g"
+        )
         # Below the coalesce threshold: pending until the view read drains it.
         c.execute_sql("INSERT INTO s VALUES (1, 1, 1)")
 
@@ -85,8 +85,7 @@ def test_a_stopped_reader_holds_up_no_write_and_no_other_read(own_server):
             assert bag(rows(d, "SELECT * FROM agg")) == {(1, 1): 1}
             d.push(sink, kv(*((i, i) for i in range(1_000))))
             # A PK table's INSERT reads before it writes: its duplicate-key preflight.
-            d.execute_sql(
-                "INSERT INTO sink VALUES " + ", ".join(f"({i}, {i})" for i in range(1_000, 2_000)))
+            d.execute_sql("INSERT INTO sink VALUES " + ", ".join(f"({i}, {i})" for i in range(1_000, 2_000)))
             assert [len(d.scan(t, KV)) for t in (sink, other, wide)] == [2_000, 1_000, 50_000]
 
     scanner = _childproc.start("_scanchild", target, "big")

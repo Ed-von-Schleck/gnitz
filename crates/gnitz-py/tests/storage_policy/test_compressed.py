@@ -67,7 +67,9 @@ def _agree(c):
 def test_a_compressed_relation_reads_as_its_plain_twin(sweeping):
     with gnitz.connect(sweeping.target) as c:
         for name, opts in (("t", " WITH (compress = true)"), ("p_t", "")):
-            c.execute_sql(f"CREATE TABLE {name} (id BIGINT NOT NULL PRIMARY KEY, v BIGINT NOT NULL, body TEXT NOT NULL){opts}")
+            c.execute_sql(
+                f"CREATE TABLE {name} (id BIGINT NOT NULL PRIMARY KEY, v BIGINT NOT NULL, body TEXT NOT NULL){opts}"
+            )
         c.execute_sql("CREATE TABLE u (id BIGINT NOT NULL PRIMARY KEY, tid BIGINT NOT NULL, w BIGINT NOT NULL)")
         for name, body in _VIEWS.items():
             c.execute_sql(f"CREATE VIEW {name} WITH (compress = true) AS {body.format(t='t')}")
@@ -88,4 +90,6 @@ def test_a_compressed_relation_reads_as_its_plain_twin(sweeping):
     # Every relation of the server, its twins and the catalog's included: the
     # compressed ones hold their heaps coded, and no other does.
     report, stores = disk_usage(sweeping.data_dir)
-    assert {s["relation"] for s in stores if s["store"] == "rows" and "blob symbols" in s["regions"]} == compressed, report
+    assert {s["relation"] for s in stores if s["store"] == "rows" and "blob symbols" in s["regions"]} == compressed, (
+        report
+    )

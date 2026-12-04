@@ -11,17 +11,20 @@ Leaves over one source, however many, are driven by one push in one epoch.
 
 Run with GNITZ_WORKERS=4: both branches of a tuple must land on one worker.
 """
+
 from collections import Counter
 
 from _read import bag, scanned
 from _shapes import ONE_SOURCE_OPS, setop
 from _sql import churn, inserting
 
-
 # view -> (operator as written, the operator it computes). `MINUS` is Oracle's
 # spelling of EXCEPT, quantifiers included.
 _OPS = {n: (op, op) for n, op in ONE_SOURCE_OPS.items()} | {
-    "ma": ("MINUS ALL", "EXCEPT ALL"), "m": ("MINUS", "EXCEPT"), "md": ("MINUS DISTINCT", "EXCEPT")}
+    "ma": ("MINUS ALL", "EXCEPT ALL"),
+    "m": ("MINUS", "EXCEPT"),
+    "md": ("MINUS DISTINCT", "EXCEPT"),
+}
 # Unprojected, so identity is the whole (pk, val) row rather than the PK.
 _STAR_OPS = {"sx": "EXCEPT", "si": "INTERSECT", "sua": "UNION ALL"}
 # (statement, table, {pk: (val,)}); a `None` row deletes the pk.
@@ -65,18 +68,22 @@ def test_every_operator_tracks_its_weight_algebra_through_churn(client):
         "INSERT INTO c VALUES (1, 30); "
         "CREATE VIEW av AS SELECT pk, val FROM a WHERE val > 15; "
         "CREATE VIEW aw AS SELECT pk, val FROM a WHERE val > 25; "
-        + "; ".join(f"CREATE VIEW v_{n} AS SELECT val FROM a {op} SELECT val FROM b"
-                    for n, (op, _) in _OPS.items()) + "; "
-        + "; ".join(f"CREATE VIEW {n} AS SELECT * FROM a {op} SELECT * FROM b"
-                    for n, op in _STAR_OPS.items()) + "; "
-        + "; ".join(f"CREATE VIEW same_{n} AS SELECT val FROM a {op} SELECT val FROM a; "
-                    f"CREATE VIEW split_{n} AS SELECT val FROM a WHERE val > 15 {op} "
-                    f"SELECT val FROM a WHERE val < 40; "
-                    f"CREATE VIEW view_{n} AS SELECT val FROM av {op} SELECT val FROM av; "
-                    f"CREATE VIEW views_{n} AS SELECT val FROM av {op} SELECT val FROM aw"
-                    for n, op in ONE_SOURCE_OPS.items()) + "; "
+        + "; ".join(f"CREATE VIEW v_{n} AS SELECT val FROM a {op} SELECT val FROM b" for n, (op, _) in _OPS.items())
+        + "; "
+        + "; ".join(f"CREATE VIEW {n} AS SELECT * FROM a {op} SELECT * FROM b" for n, op in _STAR_OPS.items())
+        + "; "
+        + "; ".join(
+            f"CREATE VIEW same_{n} AS SELECT val FROM a {op} SELECT val FROM a; "
+            f"CREATE VIEW split_{n} AS SELECT val FROM a WHERE val > 15 {op} "
+            f"SELECT val FROM a WHERE val < 40; "
+            f"CREATE VIEW view_{n} AS SELECT val FROM av {op} SELECT val FROM av; "
+            f"CREATE VIEW views_{n} AS SELECT val FROM av {op} SELECT val FROM aw"
+            for n, op in ONE_SOURCE_OPS.items()
+        )
+        + "; "
         "CREATE VIEW mc AS SELECT val FROM a UNION SELECT val FROM b MINUS SELECT val FROM c; "
-        "CREATE VIEW tri AS SELECT val FROM a UNION SELECT val FROM b UNION ALL SELECT val FROM a")
+        "CREATE VIEW tri AS SELECT val FROM a UNION SELECT val FROM b UNION ALL SELECT val FROM a"
+    )
 
     state = {"a": {}, "b": {}}
     for sql in churn(client, state, _CHURN):
@@ -86,22 +93,26 @@ def test_every_operator_tracks_its_weight_algebra_through_churn(client):
             assert bag(scanned(client, f"v_{n}"), "val") == setop(op, *vals), (sql, n)
         for name, op in _STAR_OPS.items():
             assert bag(scanned(client, name), "pk", "val") == setop(
-                op, *(Counter((pk, *row) for pk, row in t.items()) for t in (a, b))), (sql, name)
-        assert bag(scanned(client, "mc"), "val") == \
-            setop("EXCEPT", Counter(setop("UNION", *vals)), Counter({(30,): 1})), sql
-        assert bag(scanned(client, "tri"), "val") == \
-            setop("UNION ALL", Counter(setop("UNION", *vals)), vals[0]), sql
+                op, *(Counter((pk, *row) for pk, row in t.items()) for t in (a, b))
+            ), (sql, name)
+        assert bag(scanned(client, "mc"), "val") == setop(
+            "EXCEPT", Counter(setop("UNION", *vals)), Counter({(30,): 1})
+        ), sql
+        assert bag(scanned(client, "tri"), "val") == setop("UNION ALL", Counter(setop("UNION", *vals)), vals[0]), sql
 
         def of_a(keep):
             return Counter(row for row in a.values() if keep(*row))
 
         over15 = of_a(lambda v: v > 15)
-        branches = {"same": (vals[0], vals[0]), "split": (over15, of_a(lambda v: v < 40)),
-                    "view": (over15, over15), "views": (over15, of_a(lambda v: v > 25))}
+        branches = {
+            "same": (vals[0], vals[0]),
+            "split": (over15, of_a(lambda v: v < 40)),
+            "view": (over15, over15),
+            "views": (over15, of_a(lambda v: v > 25)),
+        }
         for n, op in ONE_SOURCE_OPS.items():
             for shape, (left, right) in branches.items():
-                assert bag(scanned(client, f"{shape}_{n}"), "val") == \
-                    setop(op, left, right), (sql, shape, n)
+                assert bag(scanned(client, f"{shape}_{n}"), "val") == setop(op, left, right), (sql, shape, n)
 
 
 def test_a_distinct_tuple_lives_exactly_while_a_row_carries_it(client):
@@ -111,12 +122,12 @@ def test_a_distinct_tuple_lives_exactly_while_a_row_carries_it(client):
     one component are two tuples."""
     client.execute_sql(
         "CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, a BIGINT NOT NULL, b BIGINT NOT NULL); "
-        "CREATE VIEW v AS SELECT DISTINCT a, b FROM t")
+        "CREATE VIEW v AS SELECT DISTINCT a, b FROM t"
+    )
 
     for sql, want in [
         # (1,1) carried twice; (1,2) shares `a` with it and (2,1) shares `b`.
-        ("INSERT INTO t VALUES (1,1,1), (2,1,1), (3,1,2), (4,2,1), (5,3,3)",
-         {(1, 1), (1, 2), (2, 1), (3, 3)}),
+        ("INSERT INTO t VALUES (1,1,1), (2,1,1), (3,1,2), (4,2,1), (5,3,3)", {(1, 1), (1, 2), (2, 1), (3, 3)}),
         ("DELETE FROM t WHERE pk = 1", {(1, 1), (1, 2), (2, 1), (3, 3)}),
         ("DELETE FROM t WHERE pk = 5", {(1, 1), (1, 2), (2, 1)}),
         # The last carrier moves: an exit and an entry boundary in one epoch.
@@ -134,12 +145,13 @@ def test_a_uuid_element_is_keyed_by_its_own_bytes(client):
     """A UUID column keys as itself, at the 16-byte layout it shares with
     UINT128, so a set op or DISTINCT over one keys its leaves by the column;
     both weigh each UUID at 1 while a row of either side carries it."""
-    p, q, r = (f"00000000-0000-0000-0000-{n:012x}" for n in (1, 2, 0xffffffffffff))
+    p, q, r = (f"00000000-0000-0000-0000-{n:012x}" for n in (1, 2, 0xFFFFFFFFFFFF))
     client.execute_sql(
         "CREATE TABLE x (pk BIGINT NOT NULL PRIMARY KEY, u UUID NOT NULL); "
         "CREATE TABLE y (pk BIGINT NOT NULL PRIMARY KEY, u UUID NOT NULL); "
         "CREATE VIEW vu AS SELECT u FROM x UNION SELECT u FROM y; "
-        "CREATE VIEW vd AS SELECT DISTINCT u FROM x")
+        "CREATE VIEW vd AS SELECT DISTINCT u FROM x"
+    )
 
     for sql, union, distinct in [
         (f"INSERT INTO x VALUES (1, '{p}'), (2, '{p}'), (3, '{q}')", {p, q}, {p, q}),

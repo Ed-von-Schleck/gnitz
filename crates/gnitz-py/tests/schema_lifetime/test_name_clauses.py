@@ -26,7 +26,8 @@ def test_if_not_exists_yields_to_any_holder_of_the_name(client, base):
         "CREATE VIEW IF NOT EXISTS v AS SELECT id, b FROM t; "
         "CREATE VIEW IF NOT EXISTS t AS SELECT id FROM t; "
         "CREATE TABLE IF NOT EXISTS t (id BIGINT NOT NULL PRIMARY KEY, z BIGINT NOT NULL); "
-        "CREATE INDEX IF NOT EXISTS ix_a ON t (b)")
+        "CREATE INDEX IF NOT EXISTS ix_a ON t (b)"
+    )
     assert [client.resolve_table(n)[0] for n in ("t", "v")] == ids
     assert indexes() == index
     assert bag(scanned(client, "t")) == {(1, 10, 100): 1, (2, 20, 200): 1}
@@ -37,7 +38,8 @@ def test_if_not_exists_yields_to_any_holder_of_the_name(client, base):
         "CREATE OR REPLACE VIEW fr AS SELECT id, a FROM t; "
         "CREATE TABLE IF NOT EXISTS ft (id BIGINT NOT NULL PRIMARY KEY); "
         "CREATE INDEX IF NOT EXISTS ix_b ON t (b); "
-        "INSERT INTO ft VALUES (7)")
+        "INSERT INTO ft VALUES (7)"
+    )
     for name in ("fv", "fr"):
         assert bag(scanned(client, name)) == {(1, 10): 1, (2, 20): 1}, name
     assert bag(scanned(client, "ft")) == {(7,): 1}
@@ -52,18 +54,20 @@ def test_if_exists_answers_only_no_such_object(client, base):
     client.execute_sql(
         "CREATE VIEW v1 AS SELECT id FROM t; CREATE VIEW v2 AS SELECT a FROM t; "
         "CREATE INDEX ix_a ON t (a); "
-        "DROP TABLE IF EXISTS nosuch; DROP VIEW IF EXISTS nosuch; DROP INDEX IF EXISTS nosuch")
+        "DROP TABLE IF EXISTS nosuch; DROP VIEW IF EXISTS nosuch; DROP INDEX IF EXISTS nosuch"
+    )
 
-    for sql, msg in (("DROP TABLE IF EXISTS v1", "is a view; DROP TABLE"),
-                     ("DROP VIEW IF EXISTS t", "is a table; DROP VIEW")):
+    for sql, msg in (
+        ("DROP TABLE IF EXISTS v1", "is a view; DROP TABLE"),
+        ("DROP VIEW IF EXISTS t", "is a table; DROP VIEW"),
+    ):
         with pytest.raises(gnitz.GnitzRefusedError, match=msg) as refused:
             client.execute_sql(sql)
         assert not isinstance(refused.value, gnitz.GnitzNotFoundError), sql
     assert bag(scanned(client, "t")) == {(1, 10, 100): 1, (2, 20, 200): 1}
     client.resolve_table("v1")
 
-    client.execute_sql(
-        "DROP VIEW IF EXISTS v1, nosuch, v2; DROP INDEX IF EXISTS ix_a; DROP TABLE IF EXISTS t")
+    client.execute_sql("DROP VIEW IF EXISTS v1, nosuch, v2; DROP INDEX IF EXISTS ix_a; DROP TABLE IF EXISTS t")
     for name in ("v1", "v2", "t"):
         with pytest.raises(gnitz.GnitzNotFoundError):
             client.resolve_table(name)

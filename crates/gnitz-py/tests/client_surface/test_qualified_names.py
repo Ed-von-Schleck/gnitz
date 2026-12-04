@@ -1,11 +1,11 @@
 """A relation named with its schema, from a connection whose own schema is
 another: every verb that takes a relation name, and SQL."""
-import pytest
 
 import gnitz
-from gnitz import aio
+import pytest
 from _read import bag, reply, rows
 from _schemas import KV, kv
+from gnitz import aio
 
 
 @pytest.fixture
@@ -48,10 +48,13 @@ def test_a_qualified_name_reaches_a_relation_of_another_schema(server, client, i
             client.resolve_table("items")
 
 
-@pytest.mark.parametrize("name,exc,needle", [
-    ("a.b.c", gnitz.GnitzRefusedError, "Identifier contains invalid characters: b.c"),
-    ("nosuchschema.items", gnitz.GnitzNotFoundError, "schema 'nosuchschema' not found"),
-])
+@pytest.mark.parametrize(
+    "name,exc,needle",
+    [
+        ("a.b.c", gnitz.GnitzRefusedError, "Identifier contains invalid characters: b.c"),
+        ("nosuchschema.items", gnitz.GnitzNotFoundError, "schema 'nosuchschema' not found"),
+    ],
+)
 def test_a_malformed_or_unplaced_name_is_refused_as_itself(client, name, exc, needle):
     """A name the client cannot place is refused as what it is, not looked up
     in the connection's own schema."""

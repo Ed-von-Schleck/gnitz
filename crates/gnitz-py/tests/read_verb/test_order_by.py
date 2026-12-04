@@ -29,9 +29,9 @@ def src(module_client):
         "CREATE TABLE floats (id BIGINT PRIMARY KEY, x DOUBLE); "
         "CREATE TABLE a (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL); "
         "CREATE TABLE b (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL); "
-        "CREATE VIEW dup AS SELECT * FROM a UNION ALL SELECT * FROM b")
-    insert(conn, "t", [(1, 30, 10, 1), (2, 10, None, 1), (3, 20, 20, 2), (4, 40, 5, 2),
-                           (5, 50, 15, 3)])
+        "CREATE VIEW dup AS SELECT * FROM a UNION ALL SELECT * FROM b"
+    )
+    insert(conn, "t", [(1, 30, 10, 1), (2, 10, None, 1), (3, 20, 20, 2), (4, 40, 5, 2), (5, 50, 15, 3)])
     insert(conn, "floats", [(1, 2.5), (2, -1.75), (3, 0.0), (4, -3.25), (5, 1.25)])
     for name in ("a", "b"):
         insert(conn, name, [(1, 10), (2, 20)])
@@ -46,40 +46,43 @@ def src(module_client):
 _ALL = ["id", "v", "w", "a"]
 
 
-@pytest.mark.parametrize("q,want,fields", [
-    ("SELECT * FROM t ORDER BY v", [2, 3, 1, 4, 5], _ALL),
-    ("SELECT * FROM t ORDER BY v DESC", [5, 4, 1, 3, 2], _ALL),
-    # NULLS placement is absolute, not value-flipped: ASC defaults to LAST and
-    # DESC to FIRST, and an explicit clause overrides either.
-    ("SELECT * FROM t ORDER BY w", [4, 1, 5, 3, 2], _ALL),
-    ("SELECT * FROM t ORDER BY w DESC", [2, 3, 5, 1, 4], _ALL),
-    ("SELECT * FROM t ORDER BY w ASC NULLS FIRST", [2, 4, 1, 5, 3], _ALL),
-    ("SELECT * FROM t ORDER BY w DESC NULLS LAST", [3, 5, 1, 4, 2], _ALL),
-    ("SELECT * FROM t ORDER BY a, v", [2, 1, 3, 4, 5], _ALL),
-    ("SELECT * FROM t ORDER BY a ASC, v DESC", [1, 2, 4, 3, 5], _ALL),
-    ("SELECT * FROM t ORDER BY id LIMIT 2 OFFSET 1", [2, 3], _ALL),
-    ("SELECT * FROM t ORDER BY id LIMIT 1, 2", [2, 3], _ALL),     # MySQL `LIMIT off, lim`
-    ("SELECT * FROM t ORDER BY id OFFSET 3", [4, 5], _ALL),
-    ("SELECT * FROM t ORDER BY id OFFSET 99", [], _ALL),          # past the end
-    ("SELECT * FROM t ORDER BY id LIMIT 0", [], _ALL),
-    ("SELECT * FROM t ORDER BY id DESC LIMIT 2", [5, 4], _ALL),
-    # A PK-set gather cut by the ORDER BY comparator, not by which keys the
-    # gather answered first.
-    ("SELECT * FROM t WHERE id IN (1, 2, 3, 4, 5) ORDER BY v LIMIT 2", [2, 3], _ALL),
-    ("SELECT * FROM t WHERE id IN (1, 2, 3, 4, 5) ORDER BY v LIMIT 2 OFFSET 1", [3, 1], _ALL),
-    # A key outside the projection still orders the result, by the output alias
-    # or by the source name even when it was aliased away.
-    ("SELECT id FROM t ORDER BY v", [2, 3, 1, 4, 5], ["id"]),
-    ("SELECT id, v AS foo FROM t ORDER BY foo", [2, 3, 1, 4, 5], ["id", "foo"]),
-    ("SELECT id, v AS foo FROM t ORDER BY v DESC", [5, 4, 1, 3, 2], ["id", "foo"]),
-    # An ORDER BY expression binds over the source like a SELECT item and rides
-    # as a hidden column, so it never widens the presented shape.
-    ("SELECT id FROM t ORDER BY 0 - v", [5, 4, 1, 3, 2], ["id"]),
-    ("SELECT id FROM t ORDER BY v % 20, id DESC LIMIT 2", [4, 3], ["id"]),
-    # Negative, fractional and zero floats under one total order.
-    ("SELECT id FROM floats ORDER BY x LIMIT 3", [4, 2, 3], ["id"]),
-    ("SELECT id FROM floats ORDER BY x DESC LIMIT 2", [1, 5], ["id"]),
-])
+@pytest.mark.parametrize(
+    "q,want,fields",
+    [
+        ("SELECT * FROM t ORDER BY v", [2, 3, 1, 4, 5], _ALL),
+        ("SELECT * FROM t ORDER BY v DESC", [5, 4, 1, 3, 2], _ALL),
+        # NULLS placement is absolute, not value-flipped: ASC defaults to LAST and
+        # DESC to FIRST, and an explicit clause overrides either.
+        ("SELECT * FROM t ORDER BY w", [4, 1, 5, 3, 2], _ALL),
+        ("SELECT * FROM t ORDER BY w DESC", [2, 3, 5, 1, 4], _ALL),
+        ("SELECT * FROM t ORDER BY w ASC NULLS FIRST", [2, 4, 1, 5, 3], _ALL),
+        ("SELECT * FROM t ORDER BY w DESC NULLS LAST", [3, 5, 1, 4, 2], _ALL),
+        ("SELECT * FROM t ORDER BY a, v", [2, 1, 3, 4, 5], _ALL),
+        ("SELECT * FROM t ORDER BY a ASC, v DESC", [1, 2, 4, 3, 5], _ALL),
+        ("SELECT * FROM t ORDER BY id LIMIT 2 OFFSET 1", [2, 3], _ALL),
+        ("SELECT * FROM t ORDER BY id LIMIT 1, 2", [2, 3], _ALL),  # MySQL `LIMIT off, lim`
+        ("SELECT * FROM t ORDER BY id OFFSET 3", [4, 5], _ALL),
+        ("SELECT * FROM t ORDER BY id OFFSET 99", [], _ALL),  # past the end
+        ("SELECT * FROM t ORDER BY id LIMIT 0", [], _ALL),
+        ("SELECT * FROM t ORDER BY id DESC LIMIT 2", [5, 4], _ALL),
+        # A PK-set gather cut by the ORDER BY comparator, not by which keys the
+        # gather answered first.
+        ("SELECT * FROM t WHERE id IN (1, 2, 3, 4, 5) ORDER BY v LIMIT 2", [2, 3], _ALL),
+        ("SELECT * FROM t WHERE id IN (1, 2, 3, 4, 5) ORDER BY v LIMIT 2 OFFSET 1", [3, 1], _ALL),
+        # A key outside the projection still orders the result, by the output alias
+        # or by the source name even when it was aliased away.
+        ("SELECT id FROM t ORDER BY v", [2, 3, 1, 4, 5], ["id"]),
+        ("SELECT id, v AS foo FROM t ORDER BY foo", [2, 3, 1, 4, 5], ["id", "foo"]),
+        ("SELECT id, v AS foo FROM t ORDER BY v DESC", [5, 4, 1, 3, 2], ["id", "foo"]),
+        # An ORDER BY expression binds over the source like a SELECT item and rides
+        # as a hidden column, so it never widens the presented shape.
+        ("SELECT id FROM t ORDER BY 0 - v", [5, 4, 1, 3, 2], ["id"]),
+        ("SELECT id FROM t ORDER BY v % 20, id DESC LIMIT 2", [4, 3], ["id"]),
+        # Negative, fractional and zero floats under one total order.
+        ("SELECT id FROM floats ORDER BY x LIMIT 3", [4, 2, 3], ["id"]),
+        ("SELECT id FROM floats ORDER BY x DESC LIMIT 2", [1, 5], ["id"]),
+    ],
+)
 def test_a_base_table_sort_and_window(src, q, want, fields):
     got = reply(src.execute_sql(q))
     assert ordered(got, "id") == [((i,), 1) for i in want]
@@ -91,17 +94,20 @@ def test_a_base_table_sort_and_window(src, q, want, fields):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("tail,want", [
-    # LIMIT 2 = 2 logical rows, so only the smallest value survives; an
-    # entry-counting LIMIT would spill into val=20.
-    ("ORDER BY val LIMIT 2", [(10, 2)]),
-    # LIMIT 3 straddles the boundary, clipping the boundary entry to weight 1.
-    ("ORDER BY val LIMIT 3", [(10, 2), (20, 1)]),
-    # A window landing inside the weight-2 group.
-    ("ORDER BY val LIMIT 1 OFFSET 1", [(10, 1)]),
-    ("ORDER BY val DESC LIMIT 3", [(20, 2), (10, 1)]),
-    ("ORDER BY val", [(10, 2), (20, 2)]),
-])
+@pytest.mark.parametrize(
+    "tail,want",
+    [
+        # LIMIT 2 = 2 logical rows, so only the smallest value survives; an
+        # entry-counting LIMIT would spill into val=20.
+        ("ORDER BY val LIMIT 2", [(10, 2)]),
+        # LIMIT 3 straddles the boundary, clipping the boundary entry to weight 1.
+        ("ORDER BY val LIMIT 3", [(10, 2), (20, 1)]),
+        # A window landing inside the weight-2 group.
+        ("ORDER BY val LIMIT 1 OFFSET 1", [(10, 1)]),
+        ("ORDER BY val DESC LIMIT 3", [(20, 2), (10, 1)]),
+        ("ORDER BY val", [(10, 2), (20, 2)]),
+    ],
+)
 def test_a_cut_over_a_bag_counts_logical_rows(src, tail, want):
     assert ordered(rows(src, f"SELECT val FROM dup {tail}"), "val") == [((v,), w) for v, w in want]
 
@@ -113,11 +119,15 @@ def test_a_grouped_views_hidden_key_is_not_a_positional_column(client):
     client.execute_sql(
         "CREATE TABLE orders (id BIGINT NOT NULL PRIMARY KEY, cat BIGINT); "
         "CREATE VIEW v AS SELECT cat, COUNT(*) AS cnt FROM orders GROUP BY cat; "
-        "INSERT INTO orders VALUES (1,10),(2,10),(3,10),(4,20),(5,30),(6,30)")
-    assert ordered(rows(client, "SELECT * FROM v ORDER BY cnt DESC LIMIT 2"), "cat", "cnt") == \
-        [((10, 3), 1), ((30, 2), 1)]
-    assert ordered(rows(client, "SELECT * FROM v ORDER BY 1")) == \
-        [((("cat", c), ("cnt", n)), 1) for c, n in [(10, 3), (20, 1), (30, 2)]]
+        "INSERT INTO orders VALUES (1,10),(2,10),(3,10),(4,20),(5,30),(6,30)"
+    )
+    assert ordered(rows(client, "SELECT * FROM v ORDER BY cnt DESC LIMIT 2"), "cat", "cnt") == [
+        ((10, 3), 1),
+        ((30, 2), 1),
+    ]
+    assert ordered(rows(client, "SELECT * FROM v ORDER BY 1")) == [
+        ((("cat", c), ("cnt", n)), 1) for c, n in [(10, 3), (20, 1), (30, 2)]
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -132,7 +142,8 @@ def test_a_cut_in_key_order_matches_a_full_sort(client):
     client.execute_sql(
         "CREATE TABLE p (id BIGINT NOT NULL PRIMARY KEY); "
         "CREATE TABLE c (a BIGINT NOT NULL, b BIGINT NOT NULL, PRIMARY KEY (a, b)); "
-        "CREATE VIEW g AS SELECT a, COUNT(*) AS n FROM c GROUP BY a")
+        "CREATE VIEW g AS SELECT a, COUNT(*) AS n FROM c GROUP BY a"
+    )
     p_keys = [(i,) for i in range(-200, 201)]
     c_keys = [(a, b) for a in range(-10, 10) for b in range(-10, 10)]
     g_rows = [(a, 20) for a in range(-10, 10)]
@@ -170,15 +181,20 @@ def test_a_cut_over_tied_keys_on_every_worker_keeps_the_sorted_prefix(client):
     client.execute_sql(
         "CREATE TABLE big (id BIGINT NOT NULL PRIMARY KEY, v BIGINT, s TEXT); "
         "CREATE TABLE twice (id BIGINT NOT NULL PRIMARY KEY, v BIGINT, s TEXT); "
-        "CREATE VIEW both AS SELECT * FROM big UNION ALL SELECT * FROM twice")
-    data = [{"id": i,
-             "v": None if i % 11 == 0 else (i * 7919) % 16,
-             "s": None if i % 13 == 0 else f"user_000{(i * 104729) % 977:04d}"}
-            for i in range(1, 6001)]
+        "CREATE VIEW both AS SELECT * FROM big UNION ALL SELECT * FROM twice"
+    )
+    data = [
+        {
+            "id": i,
+            "v": None if i % 11 == 0 else (i * 7919) % 16,
+            "s": None if i % 13 == 0 else f"user_000{(i * 104729) % 977:04d}",
+        }
+        for i in range(1, 6001)
+    ]
     as_rows = [(r["id"], r["v"], r["s"]) for r in data]
     for at in range(0, len(as_rows), 1000):
-        insert(client, "big", as_rows[at:at + 1000])
-        insert(client, "twice", [r for r in as_rows[at:at + 1000] if r[0] % 3 == 0])
+        insert(client, "big", as_rows[at : at + 1000])
+        insert(client, "twice", [r for r in as_rows[at : at + 1000] if r[0] % 3 == 0])
     cols = ("id", "v", "s")
     values = itemgetter(*cols)
     # The view's logical rows: each row of `twice` once more, beside its copy.
@@ -199,7 +215,7 @@ def test_a_cut_over_tied_keys_on_every_worker_keeps_the_sorted_prefix(client):
         ("v, id DESC", [("v", False, False), ("id", True, True)], 300, 100),
     ]:
         q = f"SELECT * FROM big ORDER BY {order} LIMIT {limit} OFFSET {offset}"
-        want = [(values(r), 1) for r in sorted_by(data, keys)[offset:offset + limit]]
+        want = [(values(r), 1) for r in sorted_by(data, keys)[offset : offset + limit]]
         assert ordered(rows(client, q), *cols) == want, q
 
     for order, keys in [
@@ -215,7 +231,7 @@ def test_a_cut_over_tied_keys_on_every_worker_keeps_the_sorted_prefix(client):
         offset = logical.index(first) + 1
         for limit in (1, 2, 60):
             q = f"SELECT * FROM both ORDER BY {order} LIMIT {limit} OFFSET {offset}"
-            want = runs(logical[offset:offset + limit])
+            want = runs(logical[offset : offset + limit])
             assert want[0][1] == 1, q
             assert ordered(rows(client, q), *cols) == want, q
     # Ordered by the leading key alone, the view's ties break by its own identity; the

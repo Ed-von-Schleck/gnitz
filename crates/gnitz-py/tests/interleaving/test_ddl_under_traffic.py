@@ -54,10 +54,13 @@ def test_every_insert_acked_across_a_create_unique_index_reads_back(client, peer
     seeded = range(1, 201)
     client.execute_sql(
         "CREATE TABLE t (id BIGINT NOT NULL PRIMARY KEY, v BIGINT NOT NULL); "
-        f"INSERT INTO t VALUES {values((i, i) for i in seeded)}")
+        f"INSERT INTO t VALUES {values((i, i) for i in seeded)}"
+    )
     conn = peer()
-    n = across(lambda: client.execute_sql("CREATE UNIQUE INDEX ON t(v)"),
-               lambda k: conn.execute_sql(f"INSERT INTO t VALUES ({1000 + k}, {1000 + k})"))
+    n = across(
+        lambda: client.execute_sql("CREATE UNIQUE INDEX ON t(v)"),
+        lambda k: conn.execute_sql(f"INSERT INTO t VALUES ({1000 + k}, {1000 + k})"),
+    )
     acked = [*seeded, *range(1000, 1000 + n)]
     assert bag(scanned(client, "t")) == {(v, v): 1 for v in acked}
     for v in acked:

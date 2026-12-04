@@ -15,8 +15,8 @@ weight-0 ghost all as correct, in the one file whose subject is multiplicity.
 What a stream *refuses* is in `admissibility/test_stream_rejections.py`.
 """
 
-import pytest
 import gnitz
+import pytest
 from _read import bag, rows
 from _sql import insert
 
@@ -98,8 +98,11 @@ _SHAPES = {
     "inner_v": ("SELECT dim.k, s.amount FROM dim JOIN s ON dim.k = s.kind", _PAIR, {}),
     # Every preserved row comes back null-filled: the null-fill is weight-exact,
     # so a witness clamped to 1 over a matched row would leak an extra one here.
-    "left_v": ("SELECT dim.k, s.amount FROM dim LEFT JOIN s ON dim.k = s.kind",
-               {**_PAIR, (3, None): 1}, {(1, None): 1, (2, None): 1, (3, None): 1}),
+    "left_v": (
+        "SELECT dim.k, s.amount FROM dim LEFT JOIN s ON dim.k = s.kind",
+        {**_PAIR, (3, None): 1},
+        {(1, None): 1, (2, None): 1, (3, None): 1},
+    ),
     # The non-monotone direction: the view *grows* when the stream empties.
     "grown": ("SELECT k FROM dim EXCEPT SELECT kind FROM s", {(3,): 1}, {(1,): 1, (2,): 1, (3,): 1}),
     # Created over a table and retargeted onto the stream by `ALTER VIEW`: the

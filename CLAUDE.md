@@ -292,7 +292,8 @@ Linux with an io_uring kernel (≥ 6.7: `IORING_OP_FUTEX_WAIT`); stable Rust, at
 `make help` lists every target with its own description — that is the current
 list, this is not. The ones whose semantics are not obvious from the name:
 
-- **`make verify`** = `fmt-check` + `clippy` (warnings are errors) + `test`.
+- **`make verify`** = `fmt-check` + `clippy` (warnings are errors) + `py-lint`
+  (ruff over every Python file) + `test`.
   The pre-commit gate; there is no CI.
 - **`make test`** builds all workspace crates except `gnitz-py` (a pyo3
   extension can't link a test harness). `make test T=name` runs one test;

@@ -9,6 +9,7 @@ That is a claim about weights: the failure is a doubled weight or a missing
 product row, and a row-set comparison sees neither. The set-operation form of
 the same rule is test_set_ops.py's.
 """
+
 from collections import Counter
 
 from _read import bag, scanned
@@ -55,27 +56,32 @@ def test_a_join_over_one_source_emits_every_product_row_once(client):
         f"CREATE VIEW grand AS SELECT e.id AS eid, g.id AS gid {em} JOIN emp g ON m.mgr = g.id; "
         f"CREATE VIEW with_dept AS SELECT e.id AS eid, m.id AS mid, d.budget AS bud {em} "
         "JOIN dept d ON e.dept = d.id; "
-        "CREATE VIEW using_self AS SELECT x.id AS xid, y.id AS yid FROM emp x JOIN emp y USING (k)")
+        "CREATE VIEW using_self AS SELECT x.id AS xid, y.id AS yid FROM emp x JOIN emp y USING (k)"
+    )
 
     state = {"emp": {}}
     for sql in churn(client, state, _CHURN):
-        emp = {i: dict(zip(_COLS, (i, *row))) for i, row in state["emp"].items()}
+        emp = {i: dict(zip(_COLS, (i, *row), strict=True)) for i, row in state["emp"].items()}
         rows = list(emp.values())
 
         def pairs(left, right, on):
             return Counter((l["id"], r["id"]) for l in left for r in right if on(l, r))
 
         positive = [r for r in rows if r["v"] > 0]
-        same_k = lambda l, r: l["k"] == r["k"]  # noqa: E731
+        same_k = lambda l, r: l["k"] == r["k"]
         reports = pairs(rows, rows, lambda e, m: e["mgr"] == m["id"])
         assert bag(scanned(client, "base_view"), "lid", "rid") == pairs(rows, positive, same_k), sql
-        assert bag(scanned(client, "two_views"), "lid", "rid") == \
-            pairs(positive, [r for r in rows if r["v"] > 50], same_k), sql
+        assert bag(scanned(client, "two_views"), "lid", "rid") == pairs(
+            positive, [r for r in rows if r["v"] > 50], same_k
+        ), sql
         assert bag(scanned(client, "boss"), "eid", "mid") == reports, sql
         assert bag(scanned(client, "richer"), "eid") == Counter(
-            (e,) for e, m in reports.elements() if emp[e]["sal"] > emp[m]["sal"]), sql
+            (e,) for e, m in reports.elements() if emp[e]["sal"] > emp[m]["sal"]
+        ), sql
         assert bag(scanned(client, "grand"), "eid", "gid") == Counter(
-            (e, emp[m]["mgr"]) for e, m in reports.elements() if emp[m]["mgr"] in emp), sql
+            (e, emp[m]["mgr"]) for e, m in reports.elements() if emp[m]["mgr"] in emp
+        ), sql
         assert bag(scanned(client, "with_dept"), "eid", "mid", "bud") == Counter(
-            (e, m, 999) for e, m in reports.elements() if emp[e]["dept"] == 10), sql
+            (e, m, 999) for e, m in reports.elements() if emp[e]["dept"] == 10
+        ), sql
         assert bag(scanned(client, "using_self"), "xid", "yid") == pairs(rows, rows, same_k), sql

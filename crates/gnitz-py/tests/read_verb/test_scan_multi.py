@@ -13,8 +13,8 @@ reply frame is a doubled weight, which a row-set comparison reads as correct.
 import gnitz
 import pytest
 from _read import bag
-from _serverproc import TINY_REPLY_FRAMES, across
 from _schemas import KV, kv
+from _serverproc import TINY_REPLY_FRAMES, across
 
 
 def _kvs(*tids):
@@ -31,8 +31,7 @@ def test_the_results_line_up_with_the_requested_tids(client):
 
     want_a = {(pk, pk * 10): 1 for pk in range(20)}
     assert [bag(r) for r in client.scan_many(_kvs(a, empty, b))] == [want_a, {}, {(99, 990): 1}]
-    assert [bag(r) for r in client.scan_many(_kvs(b, empty, a))] == \
-        [{(99, 990): 1}, {}, want_a]
+    assert [bag(r) for r in client.scan_many(_kvs(b, empty, a))] == [{(99, 990): 1}, {}, want_a]
 
 
 def test_a_base_read_is_fresh_whatever_its_views_are_doing(client):
@@ -43,10 +42,10 @@ def test_a_base_read_is_fresh_whatever_its_views_are_doing(client):
     one-relation scan_many is exactly a scan, lsn included."""
     client.execute_sql(
         "CREATE TABLE t (id BIGINT PRIMARY KEY, g BIGINT, v BIGINT); "
-        "CREATE VIEW agg AS SELECT g, SUM(v) AS s FROM t GROUP BY g")
+        "CREATE VIEW agg AS SELECT g, SUM(v) AS s FROM t GROUP BY g"
+    )
     tid, schema = client.resolve_table("t")
-    client.execute_sql(
-        "INSERT INTO t VALUES " + ",".join(f"({i}, {i % 4}, {i})" for i in range(60)))
+    client.execute_sql("INSERT INTO t VALUES " + ",".join(f"({i}, {i % 4}, {i})" for i in range(60)))
 
     want = {(i, i % 4, i): 1 for i in range(60)}
     single, (multi,) = client.scan(tid, schema), client.scan_many([(tid, schema)])
@@ -69,8 +68,8 @@ def test_one_cut_never_tears_a_commit_nor_lets_a_view_lead(client, peer):
     N = 400
     a, b = client.create_table("a", KV), client.create_table("b", KV)
     client.execute_sql(
-        "CREATE VIEW v AS SELECT pk, val FROM a WHERE val >= 0; "
-        "CREATE VIEW n AS SELECT COUNT(*) AS c FROM a")
+        "CREATE VIEW v AS SELECT pk, val FROM a WHERE val >= 0; CREATE VIEW n AS SELECT COUNT(*) AS c FROM a"
+    )
     rels = [(a, KV), (b, KV), client.resolve_table("v"), client.resolve_table("n")]
     rc = peer()
     sizes = set()
@@ -92,8 +91,7 @@ def test_one_cut_never_tears_a_commit_nor_lets_a_view_lead(client, peer):
     across(write, read)
     whole = {(i, i): 1 for i in range(N)}
     assert [bag(r) for r in client.scan_many(rels)] == [whole, whole, whole, {(N,): 1}]
-    assert len([s for s in sizes if 0 < s < N]) >= 2, \
-        f"reader did not interleave; sizes={sorted(sizes)}"
+    assert len([s for s in sizes if 0 < s < N]) >= 2, f"reader did not interleave; sizes={sorted(sizes)}"
 
 
 # ---------------------------------------------------------------------------
@@ -108,8 +106,10 @@ def test_every_refusal_leaves_the_server_serving(client):
     missing = gnitz.FIRST_USER_TABLE_ID + 987654
     # A repeated tid is legal, so the count alone is what the first crosses; an
     # unknown user tid resolves to no table, and the refusal names it.
-    for items, err, msg in [(_kvs(t) * 1000, gnitz.GnitzRefusedError, "too many items"),
-                            (_kvs(t, missing), gnitz.GnitzNotFoundError, str(missing))]:
+    for items, err, msg in [
+        (_kvs(t) * 1000, gnitz.GnitzRefusedError, "too many items"),
+        (_kvs(t, missing), gnitz.GnitzNotFoundError, str(missing)),
+    ]:
         with pytest.raises(err, match=msg):
             client.scan_many(items)
         assert bag(client.scan_many(_kvs(t))[0]) == {(1, 1): 1}, f"unhealthy after {msg}"
@@ -144,19 +144,21 @@ def test_a_chunked_train_does_not_let_its_siblings_jump_it(own_server):
         for k, tid in enumerate(ids):
             c.push(tid, kv((k, k * 10)))
         wants = [{(k, k * 10): 1} for k in range(8)]
-        assert [bag(r) for r in c.scan_many(_kvs(big, *ids))] == [want_big] + wants
-        assert [bag(r) for r in c.scan_many(_kvs(*ids, big))] == wants + [want_big]
+        assert [bag(r) for r in c.scan_many(_kvs(big, *ids))] == [want_big, *wants]
+        assert [bag(r) for r in c.scan_many(_kvs(*ids, big))] == [*wants, want_big]
 
         # A blob-bearing sibling: a TEXT dimension must FIFO behind big too, and
         # its own train chunks like any other. The values are past the 12-byte
         # inline threshold, so every row points into the batch's string heap and
         # each frame carries a heap compacted to its own rows: 400 * ~230 B is
         # ~23 KiB per worker against the 16 KiB budget.
-        dim_schema = gnitz.Schema([gnitz.ColumnDef("pk", gnitz.TypeCode.U64),
-                                   gnitz.ColumnDef("s", gnitz.TypeCode.STRING)], [0])
+        dim_schema = gnitz.Schema(
+            [gnitz.ColumnDef("pk", gnitz.TypeCode.U64), gnitz.ColumnDef("s", gnitz.TypeCode.STRING)], [0]
+        )
         dim = c.create_table("dim_text", dim_schema)
         names = [f"name-{i}-" + "z" * 200 for i in range(400)]
-        c.push(dim, gnitz.ZSetBatch(dim_schema).extend(
-            {"pk": i, "s": nm} for i, nm in enumerate(names)))
-        assert [bag(r) for r in c.scan_many([(big, KV), (dim, dim_schema)])] == \
-            [want_big, {(i, nm): 1 for i, nm in enumerate(names)}]
+        c.push(dim, gnitz.ZSetBatch(dim_schema).extend({"pk": i, "s": nm} for i, nm in enumerate(names)))
+        assert [bag(r) for r in c.scan_many([(big, KV), (dim, dim_schema)])] == [
+            want_big,
+            {(i, nm): 1 for i, nm in enumerate(names)},
+        ]

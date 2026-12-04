@@ -28,7 +28,7 @@ RESULTS = REPO_ROOT / "benchmarks/results"
 def git(*args):
     try:
         return subprocess.check_output(["git", *args], cwd=REPO_ROOT, text=True).strip()
-    except (OSError, subprocess.CalledProcessError):
+    except OSError, subprocess.CalledProcessError:
         return ""
 
 
@@ -42,6 +42,7 @@ def latest_runs(n):
 
 def cmd_list(args):
     from scenarios import ALL
+
     for s in ALL:
         print(f"{s.family:<11} {s.name:<18} {','.join(s.regimes):<28} {s.doc}")
 
@@ -55,7 +56,9 @@ def cmd_run(args):
     unknown = set(wanted) - set(BY_NAME)
     if unknown:
         sys.exit(f"unknown scenario: {', '.join(sorted(unknown))}")
-    chosen = [s for s in ALL if (not wanted or s.name in wanted) and (not args.family or s.family in args.family.split(","))]
+    chosen = [
+        s for s in ALL if (not wanted or s.name in wanted) and (not args.family or s.family in args.family.split(","))
+    ]
     if not chosen:
         sys.exit("no scenario selected")
     unknown = set(args.regime.split(",")) - {"every", *REGIMES}
@@ -69,10 +72,16 @@ def cmd_run(args):
     out.mkdir(parents=True)
     caps = counters.capabilities()
     meta = {
-        "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "commit": git("rev-parse", "--short", "HEAD"),
-        "dirty": bool(git("status", "--porcelain", "--untracked-files=no")), "label": args.label,
-        "server": os.path.abspath(args.server), "rows": args.rows, "layers": layers,
-        "kernel": platform.release(), "machine": platform.machine(), "capabilities": caps,
+        "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "commit": git("rev-parse", "--short", "HEAD"),
+        "dirty": bool(git("status", "--porcelain", "--untracked-files=no")),
+        "label": args.label,
+        "server": os.path.abspath(args.server),
+        "rows": args.rows,
+        "layers": layers,
+        "kernel": platform.release(),
+        "machine": platform.machine(),
+        "capabilities": caps,
         "argv": sys.argv[1:],
     }
     (out / "meta.json").write_text(json.dumps(meta, indent=1))
@@ -85,10 +94,21 @@ def cmd_run(args):
         for workers in [int(w) for w in args.workers.split(",")]:
             for regime in regimes:
                 name = f"{scenario.name}.w{workers}.{regime}"
+
                 def execute(only=()):
-                    return Run(scenario, Params(
-                        rows=args.rows, workers=workers, regime=regime, env=dict(kv.split("=", 1) for kv in args.env),
-                        keep=args.keep and not only, layers=only), out / name).execute()
+                    return Run(
+                        scenario,
+                        Params(
+                            rows=args.rows,
+                            workers=workers,
+                            regime=regime,
+                            env=dict(kv.split("=", 1) for kv in args.env),
+                            keep=args.keep and not only,
+                            layers=only,
+                        ),
+                        out / name,
+                    ).execute()
+
                 t = time.time()
                 print(f"=== {name} ...", end="", flush=True)
                 record = execute()
@@ -109,6 +129,7 @@ def cmd_run(args):
 
 def cmd_report(args):
     from harness import report
+
     run = Path(args.dir) if args.dir else latest_runs(1)[0]
     records = report.load(run)
     wanted = [n for n in args.scenario.split(",") if n]
@@ -125,6 +146,7 @@ def cmd_report(args):
 
 def cmd_compare(args):
     from harness import report
+
     if not args.dirs:
         args.dirs = latest_runs(2)
     elif len(args.dirs) != 2:
@@ -136,6 +158,7 @@ def cmd_compare(args):
 
 def main():
     from harness import profile
+
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -143,9 +166,12 @@ def main():
     run.add_argument("--scenario", default="", help="comma-separated scenario names (default: all)")
     run.add_argument("--family", default="", help="comma-separated scenario families")
     run.add_argument("--workers", default="4", help="comma-separated worker counts")
-    run.add_argument("--regime", default="l0",
-                     help="comma-separated storage regimes (l0, compacted, checkpointed, large), or `every` for each "
-                          "scenario's own list")
+    run.add_argument(
+        "--regime",
+        default="l0",
+        help="comma-separated storage regimes (l0, compacted, checkpointed, large), or `every` for each "
+        "scenario's own list",
+    )
     run.add_argument("--rows", type=int, default=200_000, help="rows a scenario loads")
     run.add_argument("--server", default=str(REPO_ROOT / "gnitz-server-release"))
     run.add_argument("--profile", default="", help=f"comma-separated layers ({', '.join(profile.LAYERS)}), or `all`")
@@ -161,7 +187,9 @@ def main():
     rep.set_defaults(fn=cmd_report)
 
     cmp_ = sub.add_parser("compare", help="what changed between two results directories")
-    cmp_.add_argument("dirs", nargs="*", metavar="dir", help="the before and the after directory (default: the two latest)")
+    cmp_.add_argument(
+        "dirs", nargs="*", metavar="dir", help="the before and the after directory (default: the two latest)"
+    )
     cmp_.add_argument("--all", action="store_true", help="print the rows that did not move, too")
     cmp_.set_defaults(fn=cmd_compare)
 

@@ -4,9 +4,9 @@ parent was written: the parent's leaving refuses it, by whatever write it left."
 import contextlib
 import random
 
-import pytest
-import gnitz
 import _fk
+import gnitz
+import pytest
 
 _DDL = (
     "CREATE TABLE root (id BIGINT PRIMARY KEY); "
@@ -20,7 +20,10 @@ _PARENT_WRITES = {
     "deleted": ("DELETE FROM parent WHERE id = 1", False),
     "deleted in a transaction": ("BEGIN; INSERT INTO root VALUES (9); DELETE FROM parent WHERE id = 1; COMMIT", False),
     "deleted by a cascade": ("DELETE FROM root WHERE id = 1", False),
-    "deleted and re-inserted": ("BEGIN; DELETE FROM parent WHERE id = 1; INSERT INTO parent VALUES (1, 2); COMMIT", True),
+    "deleted and re-inserted": (
+        "BEGIN; DELETE FROM parent WHERE id = 1; INSERT INTO parent VALUES (1, 2); COMMIT",
+        True,
+    ),
     "deleted, then re-inserted": ("DELETE FROM parent WHERE id = 1; INSERT INTO parent VALUES (1, NULL)", True),
     "updated": ("UPDATE parent SET root_id = 2 WHERE id = 1", True),
     "another row deleted": ("DELETE FROM parent WHERE id = 2", True),
@@ -31,8 +34,9 @@ _PARENT_WRITES = {
 def test_a_proven_reference_follows_its_parent(client, write, valid):
     _fk.seed(client, _DDL, _ROWS)
     # Proven by a probe, then written again and removed, so nothing references the parent.
-    client.execute_sql("INSERT INTO child VALUES (10, 1); INSERT INTO child VALUES (12, 1); "
-                       "DELETE FROM child WHERE cid IN (10, 12)")
+    client.execute_sql(
+        "INSERT INTO child VALUES (10, 1); INSERT INTO child VALUES (12, 1); DELETE FROM child WHERE cid IN (10, 12)"
+    )
 
     client.execute_sql(write)
     with contextlib.nullcontext() if valid else _fk.refused():
@@ -58,18 +62,29 @@ def test_random_writes_agree_with_the_set_of_parents(own_server, keys):
         k = rng.random()
         pid, cid = rng.randrange(1, 9), rng.randrange(1, 13)
         if k < 0.04:
-            return ("INSERT INTO parent VALUES " + ", ".join(f"({i}, NULL)" for i in block),
-                    dup_key if parents.intersection(block) else None, lambda: parents.update(block))
+            return (
+                "INSERT INTO parent VALUES " + ", ".join(f"({i}, NULL)" for i in block),
+                dup_key if parents.intersection(block) else None,
+                lambda: parents.update(block),
+            )
         if k < 0.08:
-            return (f"DELETE FROM parent WHERE id IN ({', '.join(map(str, block))})",
-                    fk if set(children.values()).intersection(block) else None,
-                    lambda: parents.difference_update(block))
+            return (
+                f"DELETE FROM parent WHERE id IN ({', '.join(map(str, block))})",
+                fk if set(children.values()).intersection(block) else None,
+                lambda: parents.difference_update(block),
+            )
         if k < 0.30:
-            return (f"INSERT INTO parent VALUES ({pid}, NULL)", dup_key if pid in parents else None,
-                    lambda: parents.add(pid))
+            return (
+                f"INSERT INTO parent VALUES ({pid}, NULL)",
+                dup_key if pid in parents else None,
+                lambda: parents.add(pid),
+            )
         if k < 0.45:
-            return (f"DELETE FROM parent WHERE id = {pid}", fk if pid in children.values() else None,
-                    lambda: parents.discard(pid))
+            return (
+                f"DELETE FROM parent WHERE id = {pid}",
+                fk if pid in children.values() else None,
+                lambda: parents.discard(pid),
+            )
         if k < 0.85:
             ref = rng.choice(sorted(parents)) if parents and rng.random() < 0.8 else rng.choice([pid, 100, 169])
             dup, dangling = cid in children, ref not in parents
@@ -81,8 +96,11 @@ def test_random_writes_agree_with_the_set_of_parents(own_server, keys):
         conn.execute_sql(_DDL)
         for _ in range(700):
             sql, refusal, apply = step()
-            with (contextlib.nullcontext() if refusal is None
-                  else pytest.raises(gnitz.GnitzIntegrityError, match=f"(?i){refusal}")):
+            with (
+                contextlib.nullcontext()
+                if refusal is None
+                else pytest.raises(gnitz.GnitzIntegrityError, match=f"(?i){refusal}")
+            ):
                 conn.execute_sql(sql)
             if refusal is None:
                 apply()

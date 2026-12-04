@@ -29,9 +29,11 @@ nan, inf = math.nan, math.inf
 # `(i, f, u)` by id: each sign, a zero, an all-NULL row, `u64::MAX` (whose top
 # bit a signed read calls negative), an integer past f64's exact range, and the
 # rounding ties.
-_SEED = ("INSERT INTO t VALUES "
-         f"(1, -7, -2.5, 5), (2, 7, 2.5, {M}), (3, 9, 100.0, 0), (4, 0, 0.0, 7), "
-         f"(5, NULL, NULL, NULL), (6, {B}, 2.665, 1), (7, -1, 2.675, 2), (8, 3, {F8}, 3)")
+_SEED = (
+    "INSERT INTO t VALUES "
+    f"(1, -7, -2.5, 5), (2, 7, 2.5, {M}), (3, 9, 100.0, 0), (4, 0, 0.0, 7), "
+    f"(5, NULL, NULL, NULL), (6, {B}, 2.665, 1), (7, -1, 2.675, 2), (8, 3, {F8}, 3)"
+)
 
 # Each expression against its type and its value on ids 1..8.
 _FUNCTIONS = {
@@ -64,24 +66,18 @@ _FUNCTIONS = {
     "ROUND(f, 2)": (F64, [-2.5, 2.5, 100.0, 0.0, None, 2.66, 2.68, 881469.04]),
     "ROUND(f, -5)": (F64, [-0.0, 0.0, 0.0, 0.0, None, 0.0, 0.0, 900000.0]),
     "SIGN(f)": (F64, [-1.0, 1.0, 1.0, 0.0, None, 1.0, 1.0, 1.0]),
-    "SQRT(f)": (F64, [nan, math.sqrt(2.5), 10.0, 0.0, None, math.sqrt(2.665), math.sqrt(2.675),
-                      math.sqrt(F8)]),
-    "LN(f)": (F64, [nan, math.log(2.5), math.log(100.0), -inf, None, math.log(2.665),
-                    math.log(2.675), math.log(F8)]),
-    "LOG(f)": (F64, [nan, math.log10(2.5), 2.0, -inf, None, math.log10(2.665), math.log10(2.675),
-                     math.log10(F8)]),
-    "EXP(i)": (F64, [math.exp(-7), math.exp(7), math.exp(9), 1.0, None, inf, math.exp(-1),
-                     math.exp(3)]),
+    "SQRT(f)": (F64, [nan, math.sqrt(2.5), 10.0, 0.0, None, math.sqrt(2.665), math.sqrt(2.675), math.sqrt(F8)]),
+    "LN(f)": (F64, [nan, math.log(2.5), math.log(100.0), -inf, None, math.log(2.665), math.log(2.675), math.log(F8)]),
+    "LOG(f)": (F64, [nan, math.log10(2.5), 2.0, -inf, None, math.log10(2.665), math.log10(2.675), math.log10(F8)]),
+    "EXP(i)": (F64, [math.exp(-7), math.exp(7), math.exp(9), 1.0, None, inf, math.exp(-1), math.exp(3)]),
     "POWER(i, 2)": (F64, [49.0, 49.0, 81.0, 0.0, None, 2.0**106, 1.0, 9.0]),
     "POW(f, 0.5)": (F64, [nan, 2.5**0.5, 10.0, 0.0, None, 2.665**0.5, 2.675**0.5, F8**0.5]),
 }
 
 
-def test_every_function_answers_over_each_sign_and_null_and_cancels_on_retraction(
-        client):
+def test_every_function_answers_over_each_sign_and_null_and_cancels_on_retraction(client):
     """Every function over each sign and over NULL, as one bag over the whole
     row. A NaN among the computed cells has to cancel against its own
     re-derivation bit for bit."""
-    client.execute_sql(
-        "CREATE TABLE t (id BIGINT NOT NULL PRIMARY KEY, i BIGINT, f DOUBLE, u BIGINT UNSIGNED)")
+    client.execute_sql("CREATE TABLE t (id BIGINT NOT NULL PRIMARY KEY, i BIGINT, f DOUBLE, u BIGINT UNSIGNED)")
     projected(client, _SEED, _FUNCTIONS)

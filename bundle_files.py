@@ -50,8 +50,7 @@ def default_file_mode():
 def write_atomically(path, write_body):
     """Run `write_body(f)` into a temp file beside `path`, then rename over it, so
     a write that dies partway leaves `path` as it was."""
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)),
-                               prefix=".bundle-", suffix=".tmp")
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), prefix=".bundle-", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             write_body(f)
@@ -74,8 +73,7 @@ def bundle(entries, out):
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__,
-                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("files", nargs="+", metavar="FILE", help="files to concatenate")
     ap.add_argument("-o", "--output", help="output file (default: stdout)")
     args = ap.parse_args()
@@ -105,8 +103,7 @@ def main():
         sys.exit(f"error: cannot read {e.filename}: {e.strerror}")
 
     for f in mangled:
-        print(f"warning: {f} is not valid UTF-8; undecodable bytes replaced with U+FFFD",
-              file=sys.stderr)
+        print(f"warning: {f} is not valid UTF-8; undecodable bytes replaced with U+FFFD", file=sys.stderr)
 
     if args.output:
         try:

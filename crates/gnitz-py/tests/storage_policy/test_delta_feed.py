@@ -18,23 +18,22 @@ leaves an event-loop client free is `client_surface/test_async.py`'s. These
 drive the raw `delta_read` verb, whose refusals a mirror hides, through the
 Python binding.
 """
+
 import asyncio
 import os
 
-import pytest
 import gnitz
-from gnitz import aio
+import pytest
 from _catalog import schema_id
 from _feedviews import GROUPBY, JOIN, LINEAR, SETOP, Subscriber, base_tables, churn, fed_view, mk_feed
 from _read import bag, rows
 from _sql import insert
-
+from gnitz import aio
 
 # ── convergence ──────────────────────────────────────────────────────────────
 
-@pytest.mark.parametrize(
-    "body", [LINEAR, JOIN, GROUPBY, SETOP], ids=["linear", "join", "groupby", "setop"]
-)
+
+@pytest.mark.parametrize("body", [LINEAR, JOIN, GROUPBY, SETOP], ids=["linear", "join", "groupby", "setop"])
 def test_feed_converges_weight_exact(client, body):
     """Bootstrap, then poll, then be pushed the deltas by sync, then poll again
     from the cursor the last sync handed out: the applied copy equals the view as
@@ -181,7 +180,10 @@ async def test_a_sync_waiting_for_a_tick_holds_up_no_request(own_server):
                 await asyncio.wait_for(conn.execute_sql(f"INSERT INTO t VALUES ({i}, 100, 'w')"), 20)
             assert not held.done(), "no tick has taken the writes"
             # A read of the view ticks at once: no follower asked for it.
-            assert bag(rows(client, "SELECT * FROM f")) == {(1, 100, "seed"): 1, **{(i, 100, "w"): 1 for i in range(2, 6)}}
+            assert bag(rows(client, "SELECT * FROM f")) == {
+                (1, 100, "seed"): 1,
+                **{(i, 100, "w"): 1 for i in range(2, 6)},
+            }
             (pushed,) = (await asyncio.wait_for(held, 20)).pushed
             assert (pushed.error, bag(pushed.rows)) == (None, {(i, 100, "w"): 1 for i in range(2, 6)})
 

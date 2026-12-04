@@ -7,6 +7,7 @@ rounds, each with its own exchange rounds. A concurrent poller folds every round
 the feed hands it; a round lost between the two — answered before it ran, then
 skipped by the advanced cursor — shows as a weight the folded copy lacks.
 """
+
 import gnitz
 from _feedviews import JOIN, Subscriber, fed_view
 from _serverproc import MULTI, across
@@ -31,16 +32,16 @@ def test_a_feed_polled_across_two_source_tick_batches_loses_no_round(own_server)
             for r in range(_ROUNDS):
                 keys = range(r * _ROWS, (r + 1) * _ROWS)
                 with client.transaction() as txn:
-                    txn.push(t_id, gnitz.ZSetBatch(t_schema).extend(
-                        [{"id": i, "v": i * 3, "body": f"b{i}"} for i in keys]))
-                    txn.push(u_id, gnitz.ZSetBatch(u_schema).extend(
-                        [{"id": i, "tid": i, "w": i * 7} for i in keys]))
+                    txn.push(
+                        t_id, gnitz.ZSetBatch(t_schema).extend([{"id": i, "v": i * 3, "body": f"b{i}"} for i in keys])
+                    )
+                    txn.push(u_id, gnitz.ZSetBatch(u_schema).extend([{"id": i, "tid": i, "w": i * 7} for i in keys]))
                 # Retractions on both sides, so a lost round is a missing -1 as
                 # well as a missing +1.
-                gone = keys[:_ROWS // 10]
+                gone = keys[: _ROWS // 10]
                 with client.transaction() as txn:
-                    txn.delete(t_id, t_schema, gone[:len(gone) // 2])
-                    txn.delete(u_id, u_schema, gone[len(gone) // 2:])
+                    txn.delete(t_id, t_schema, gone[: len(gone) // 2])
+                    txn.delete(u_id, u_schema, gone[len(gone) // 2 :])
 
         across(write, lambda _: sub.poll())
         joined = sub.assert_converged("the folded feed must equal the view, weights included")

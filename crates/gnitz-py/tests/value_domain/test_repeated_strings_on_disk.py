@@ -33,7 +33,7 @@ def _row(i, tag=""):
 
 def _push(conn, rows):
     tid, schema = conn.resolve_table("t")
-    conn.push(tid, gnitz.ZSetBatch(schema).extend(dict(zip(_COLS, r)) for r in rows))
+    conn.push(tid, gnitz.ZSetBatch(schema).extend(dict(zip(_COLS, r, strict=True)) for r in rows))
 
 
 def test_repeated_strings_survive_the_shards(sweeping):

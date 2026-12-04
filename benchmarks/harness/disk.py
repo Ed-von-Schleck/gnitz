@@ -41,11 +41,13 @@ def snapshot(data_dir, relations, tables, value_bytes, pushed_bytes):
     system = {s["line"] for s in stores if s["relation"] < gnitz.FIRST_USER_TABLE_ID}
     # Stores no checkpoint published.
     unnamed = {(s["relation"], s["store"]) for s in stores if s["level"] == "-"}
-    assert not unnamed & {(s["relation"], s["store"]) for s in stores if s["level"] != "-"}, \
+    assert not unnamed & {(s["relation"], s["store"]) for s in stores if s["level"] != "-"}, (
         "a clean shutdown leaves no published store a shard its manifest does not name"
+    )
     on_disk = read_shards(data_dir, gnitz.FIRST_USER_TABLE_ID)
-    assert sum(s.size for s in on_disk) == sum(s["bytes"] for s in stores if s["line"] not in system), \
+    assert sum(s.size for s in on_disk) == sum(s["bytes"] for s in stores if s["line"] not in system), (
         "the shards read here are the ones the server reports"
+    )
     shards = [s for s in on_disk if (s.relation, s.store) not in unnamed]
     shard_bytes = sum(s.size for s in shards)
 
@@ -66,18 +68,28 @@ def snapshot(data_dir, relations, tables, value_bytes, pushed_bytes):
     for (rel, store), classes in sorted(by_store.items()):
         rows, retractions = classes.pop("rows", 0), classes.pop("retractions", 0)
         files, blocks = classes.pop("files", 0), classes.pop("blocks", 0)
-        store_records.append({
-            "relation": rel, "name": relations.get(rel, (f"relation {rel}", 0))[0], "table": rel in tables,
-            "store": store, "rows": rows,
-            "retractions": retractions, "files": files, "block_bytes": blocks,
-            "bytes": sum(classes.values()), "zstd3": zstd_bytes(blobs[(rel, store)]),
-            "classes": dict(sorted(classes.items())),
-        })
+        store_records.append(
+            {
+                "relation": rel,
+                "name": relations.get(rel, (f"relation {rel}", 0))[0],
+                "table": rel in tables,
+                "store": store,
+                "rows": rows,
+                "retractions": retractions,
+                "files": files,
+                "block_bytes": blocks,
+                "bytes": sum(classes.values()),
+                "zstd3": zstd_bytes(blobs[(rel, store)]),
+                "classes": dict(sorted(classes.items())),
+            }
+        )
 
     identical = sum(int(line.split()[4]) for line in report.splitlines() if line.startswith("identical shards:"))
     return {
-        "value_bytes": value_bytes, "pushed_bytes": pushed_bytes,
-        "shard_bytes": shard_bytes, "unnamed_bytes": sum(s.size for s in on_disk) - shard_bytes,
+        "value_bytes": value_bytes,
+        "pushed_bytes": pushed_bytes,
+        "shard_bytes": shard_bytes,
+        "unnamed_bytes": sum(s.size for s in on_disk) - shard_bytes,
         "identical_bytes": identical,
         "relations": {name: live for name, live in relations.values()},
         "ids": {str(rel): name for rel, (name, _) in relations.items()},
@@ -117,8 +129,10 @@ def written(writes):
 def print_snapshot(title, snap, writes=None):
     """`writes` is the `writes` layer's `{"<relation> <store>": [written, published]}`
     up to this reading, or None."""
-    print(f"\n--- disk, {title}" + (f": {snap['value_bytes']} value bytes live, {snap['pushed_bytes']} pushed"
-                                      if snap["value_bytes"] else ""))
+    print(
+        f"\n--- disk, {title}"
+        + (f": {snap['value_bytes']} value bytes live, {snap['pushed_bytes']} pushed" if snap["value_bytes"] else "")
+    )
     for name, live in list(snap["relations"].items())[:12]:
         print(f"  {name}: {live} rows")
     traced = writes is not None
@@ -129,8 +143,21 @@ def print_snapshot(title, snap, writes=None):
     # A line for a store that only wrote.
     for key, (wrote, published) in only_wrote.items():
         rel, store = key.split(" ", 1)
-        stores.append(dict(relation=int(rel), name=snap["ids"].get(rel, f"relation {rel}"), store=store, rows=0,
-                           retractions=0, files=0, bytes=0, zstd3=0, classes={}, written=wrote, published=published))
+        stores.append(
+            dict(
+                relation=int(rel),
+                name=snap["ids"].get(rel, f"relation {rel}"),
+                store=store,
+                rows=0,
+                retractions=0,
+                files=0,
+                bytes=0,
+                zstd3=0,
+                classes={},
+                written=wrote,
+                published=published,
+            )
+        )
     stores.sort(key=lambda s: (s["relation"], s["store"]))
     report = snap["report"].splitlines()
     if len(stores) > MAX_STORE_LINES:
@@ -138,9 +165,21 @@ def print_snapshot(title, snap, writes=None):
         report = [line for line in report if not line.split(maxsplit=1)[0].isdigit()]
         merged = {}
         for s in stores:
-            m = merged.setdefault((re.sub(r"\d+", "*", s["name"]), s["store"]), dict(
-                s, name=re.sub(r"\d+", "*", s["name"]), rows=0, retractions=0, files=0, bytes=0, zstd3=0,
-                written=0 if traced else None, published=0 if traced else None, classes=defaultdict(int)))
+            m = merged.setdefault(
+                (re.sub(r"\d+", "*", s["name"]), s["store"]),
+                dict(
+                    s,
+                    name=re.sub(r"\d+", "*", s["name"]),
+                    rows=0,
+                    retractions=0,
+                    files=0,
+                    bytes=0,
+                    zstd3=0,
+                    written=0 if traced else None,
+                    published=0 if traced else None,
+                    classes=defaultdict(int),
+                ),
+            )
             for k in ("rows", "retractions", "files", "bytes", "zstd3") + (("written", "published") if traced else ()):
                 m[k] += s[k]
             for c, n in s["classes"].items():
@@ -151,23 +190,41 @@ def print_snapshot(title, snap, writes=None):
     # `retract` is the rows of negative weight; `live` the rows a scan of the relation
     # returns; `written` every shard byte the store wrote to hold `bytes`, and `published`
     # the part of it a manifest named, which is what the store synced.
-    print(f"{'store':<28} {'files':>5} {'rows':>9} {'retract':>8} {'live':>8} {'bytes':>11} {'B/row':>6} "
-          f"{'zstd-3':>6} {'written':>11} {'published':>11}  " + " ".join(f"{c:>16}" for c in classes))
+    print(
+        f"{'store':<28} {'files':>5} {'rows':>9} {'retract':>8} {'live':>8} {'bytes':>11} {'B/row':>6} "
+        f"{'zstd-3':>6} {'written':>11} {'published':>11}  " + " ".join(f"{c:>16}" for c in classes)
+    )
     for s in stores:
         label = f"{s['name']} {s['store']}"
         live = snap["relations"].get(s["name"], "") if s["store"] == "rows" else ""
         cells = " ".join(f"{s['classes'].get(c, 0):>16}" for c in classes)
-        print(f"{label:<28} {s['files']:>5} {s['rows']:>9} {s['retractions']:>8} {live:>8} {s['bytes']:>11} "
-              f"{s['bytes'] / max(s['rows'], 1):>6.1f} {s['zstd3'] / max(s['bytes'], 1):>6.2f} "
-              f"{'' if s['written'] is None else s['written']:>11} "
-              f"{'' if s['published'] is None else s['published']:>11}  {cells}")
+        print(
+            f"{label:<28} {s['files']:>5} {s['rows']:>9} {s['retractions']:>8} {live:>8} {s['bytes']:>11} "
+            f"{s['bytes'] / max(s['rows'], 1):>6.1f} {s['zstd3'] / max(s['bytes'], 1):>6.2f} "
+            f"{'' if s['written'] is None else s['written']:>11} "
+            f"{'' if s['published'] is None else s['published']:>11}  {cells}"
+        )
     wrote, published = written(writes)
-    print((f"shard bytes per value byte: {snap['shard_bytes'] / snap['value_bytes']:.2f}" if snap["value_bytes"]
-           else f"shard bytes: {snap['shard_bytes']}")
-          + ("" if wrote is None else
-             f"; the workers wrote {wrote} shard bytes and published {published}"
-             + (f", {wrote / snap['pushed_bytes']:.2f} and "
-                f"{published / snap['pushed_bytes']:.2f} per value byte pushed" if snap["value_bytes"] else ""))
-          + (f"; {snap['identical_bytes']} bytes are a second copy of an identical shard"
-             if snap["identical_bytes"] else "")
-          + (f"; {snap['unnamed_bytes']} more bytes are spill no manifest names" if snap["unnamed_bytes"] else ""))
+    print(
+        (
+            f"shard bytes per value byte: {snap['shard_bytes'] / snap['value_bytes']:.2f}"
+            if snap["value_bytes"]
+            else f"shard bytes: {snap['shard_bytes']}"
+        )
+        + (
+            ""
+            if wrote is None
+            else f"; the workers wrote {wrote} shard bytes and published {published}"
+            + (
+                f", {wrote / snap['pushed_bytes']:.2f} and {published / snap['pushed_bytes']:.2f} per value byte pushed"
+                if snap["value_bytes"]
+                else ""
+            )
+        )
+        + (
+            f"; {snap['identical_bytes']} bytes are a second copy of an identical shard"
+            if snap["identical_bytes"]
+            else ""
+        )
+        + (f"; {snap['unnamed_bytes']} more bytes are spill no manifest names" if snap["unnamed_bytes"] else "")
+    )

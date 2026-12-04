@@ -11,22 +11,23 @@ with the loop doing the waiting.
 
 import asyncio
 
-import pytest
 import gnitz
-from gnitz import aio
+import pytest
 from _feedviews import churn, fed_view
 from _read import bag, reply, rows, scanned
 from _schemas import KV, kv
-
+from gnitz import aio
 
 # ---------------------------------------------------------------------------
 # One verb set
 # ---------------------------------------------------------------------------
 
+
 def test_the_two_classes_share_every_verb():
     """Every verb is defined once, on the base both classes inherit; what each
     class adds is its lifecycle. A verb written onto one class alone is the
     drift this pins."""
+
     def own(cls):
         return {n for n in vars(cls) if not n.startswith("__")}
 
@@ -41,6 +42,7 @@ def test_the_two_classes_share_every_verb():
 # The verbs of several round trips, on an event loop
 # ---------------------------------------------------------------------------
 
+
 async def test_ddl_sql_and_reads_on_the_loop(aconn):
     """DDL through both surfaces, DML, and every read verb, each awaited: the
     verbs the loop could not run while only a single request could wait."""
@@ -48,7 +50,8 @@ async def test_ddl_sql_and_reads_on_the_loop(aconn):
         "CREATE TABLE t (pk BIGINT UNSIGNED NOT NULL PRIMARY KEY, val BIGINT NOT NULL); "
         "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30); "
         "UPDATE t SET val = 21 WHERE pk = 2; "
-        "DELETE FROM t WHERE pk = 3")
+        "DELETE FROM t WHERE pk = 3"
+    )
     assert [r["type"] for r in results] == ["Ddl", "RowsAffected", "RowsAffected", "RowsAffected"]
 
     tid, schema = await aconn.resolve_table("t")

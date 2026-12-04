@@ -22,12 +22,11 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "tests"))
 
 import pytest  # noqa: E402
-from hypothesis import HealthCheck, Phase, settings  # noqa: E402
-from hypothesis.database import DirectoryBasedExampleDatabase  # noqa: E402
-
 import registry  # noqa: E402
 from _paths import REPO_ROOT  # noqa: E402
 from engines import DuckDBRef, PostgresRef, PostgresServer, Reference, SQLiteRef  # noqa: E402
+from hypothesis import HealthCheck, Phase, settings  # noqa: E402
+from hypothesis.database import DirectoryBasedExampleDatabase  # noqa: E402
 from render import Gnitz  # noqa: E402
 from report import STATS  # noqa: E402
 
@@ -53,8 +52,14 @@ def _settings() -> tuple[settings, float | None]:
     )
     duration = os.environ.get("DIFFTEST_DURATION")
     if duration is None:
-        return settings(max_examples=60, stateful_step_count=30, derandomize=True, database=None,
-                        phases=[Phase.explicit, Phase.generate, Phase.shrink], **common), None
+        return settings(
+            max_examples=60,
+            stateful_step_count=30,
+            derandomize=True,
+            database=None,
+            phases=[Phase.explicit, Phase.generate, Phase.shrink],
+            **common,
+        ), None
     db = DirectoryBasedExampleDatabase(str(ROOT / "hypothesis"))
     return settings(max_examples=50, stateful_step_count=40, derandomize=False, database=db, **common), float(duration)
 

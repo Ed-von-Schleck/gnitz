@@ -45,15 +45,12 @@ _OPERATORS = {
     "CAST(price AS BIGINT)": (I64, [13, 0, 7, -1, 1]),
     "FLOOR(price)": (DEC(0), [D(12), D(0), D(7), D(-1), D(1)]),
     "CEIL(price)": (DEC(0), [D(13), D(1), D(8), D(0), D(2)]),
-    "CAST(price AS DECIMAL(6, 1))": (DEC(1), [D("12.5"), D("0.1"), D("7.1"), D("-0.5"),
-                                              D("1.0")]),
+    "CAST(price AS DECIMAL(6, 1))": (DEC(1), [D("12.5"), D("0.1"), D("7.1"), D("-0.5"), D("1.0")]),
     "CAST(price AS DOUBLE)": (F64, [12.5, 0.1, 7.13, -0.5, 1.01]),
     "-price": (DEC(2), [D("-12.50"), D("-0.10"), D("-7.13"), D("0.50"), D("-1.01")]),
     "price % 1": (DEC(2), [D("0.50"), D("0.10"), D("0.13"), D("-0.50"), D("0.01")]),
-    "GREATEST(price, qty)": (DEC(3), [D("12.500"), D("3.500"), D("7.130"), D("-0.500"),
-                                      D("2.000")]),
-    "CASE WHEN price > 1 THEN price ELSE 0.5 END": (DEC(2), [D("12.50"), D("0.50"), D("7.13"),
-                                                             D("0.50"), D("1.01")]),
+    "GREATEST(price, qty)": (DEC(3), [D("12.500"), D("3.500"), D("7.130"), D("-0.500"), D("2.000")]),
+    "CASE WHEN price > 1 THEN price ELSE 0.5 END": (DEC(2), [D("12.50"), D("0.50"), D("7.13"), D("0.50"), D("1.01")]),
     # A comparison against a computed scale, or a literal list and bounds each
     # parsed at the column's scale.
     "price IN (12.5, 1.01, 7)": (BOOL, [True, False, False, False, True]),
@@ -73,20 +70,25 @@ def test_an_aggregate_keeps_the_class_or_leaves_it_as_rows_cross_a_bound(client,
     and back across a filtered view's bound — one rounding onto just past it —
     and a delete retracts a group's extremum, which is where a scale recomputed
     only on the insert path would drift."""
-    agg = ("SELECT cat, SUM(price) AS s, MIN(price) AS lo, MAX(qty) AS hi, AVG(price) AS a, "
-           "COUNT(*) AS n, SUM(price * qty) AS tot FROM t GROUP BY cat")
+    agg = (
+        "SELECT cat, SUM(price) AS s, MIN(price) AS lo, MAX(qty) AS hi, AVG(price) AS a, "
+        "COUNT(*) AS n, SUM(price * qty) AS tot FROM t GROUP BY cat"
+    )
     client.execute_sql(f"CREATE VIEW agg AS {agg}")
     client.execute_sql("CREATE VIEW cheap AS SELECT id, price FROM t WHERE price <= 1.005")
     types = declared(client, "agg")
-    assert [types[k] for k in ("s", "lo", "hi", "a", "tot")] == \
-        [DEC(2), DEC(2), DEC(3), F64, DEC(5)]
+    assert [types[k] for k in ("s", "lo", "hi", "a", "tot")] == [DEC(2), DEC(2), DEC(3), F64, DEC(5)]
     client.execute_sql(priced)
 
-    assert bag(scanned(client, "agg")) == bag(rows(client, agg)) == {
-        (1, D("12.60"), D("0.10"), D("3.500"), 6.3, 2, D("37.85000")): 1,
-        (2, D("6.63"), D("-0.50"), D("0.001"), 3.315, 2, D("0.00713")): 1,
-        (3, D("1.01"), D("1.01"), D("2.000"), 1.01, 1, D("2.02000")): 1,
-    }
+    assert (
+        bag(scanned(client, "agg"))
+        == bag(rows(client, agg))
+        == {
+            (1, D("12.60"), D("0.10"), D("3.500"), 6.3, 2, D("37.85000")): 1,
+            (2, D("6.63"), D("-0.50"), D("0.001"), 3.315, 2, D("0.00713")): 1,
+            (3, D("1.01"), D("1.01"), D("2.000"), 1.01, 1, D("2.02000")): 1,
+        }
+    )
     assert bag(scanned(client, "cheap")) == {(2, D("0.10")): 1, (4, D("-0.50")): 1}
 
     # 1.005 rounds to 1.01 at scale 2, so it lands just above the bound.
@@ -103,11 +105,15 @@ def test_an_aggregate_keeps_the_class_or_leaves_it_as_rows_cross_a_bound(client,
         (5, 3, D("0.50"), D("2.000")): 1,
     }
     assert bag(scanned(client, "cheap")) == {(5, D("0.50")): 1}
-    assert bag(scanned(client, "agg")) == bag(rows(client, agg)) == {
-        (1, D("1.01"), D("1.01"), D("3.500"), 1.01, 1, D("3.53500")): 1,
-        (2, D("10.13"), D("3.00"), D("7.130"), 5.065, 2, D("50.83690")): 1,
-        (3, D("0.50"), D("0.50"), D("2.000"), 0.5, 1, D("1.00000")): 1,
-    }
+    assert (
+        bag(scanned(client, "agg"))
+        == bag(rows(client, agg))
+        == {
+            (1, D("1.01"), D("1.01"), D("3.500"), 1.01, 1, D("3.53500")): 1,
+            (2, D("10.13"), D("3.00"), D("7.130"), 5.065, 2, D("50.83690")): 1,
+            (3, D("0.50"), D("0.50"), D("2.000"), 0.5, 1, D("1.00000")): 1,
+        }
+    )
 
 
 # ── a fractional literal is a DECIMAL ────────────────────────────────────────
@@ -155,8 +161,8 @@ _LITERALS = {
 
 def test_a_fractional_literal_is_a_decimal_at_its_written_scale(client):
     client.execute_sql(
-        "CREATE TABLE t (id BIGINT NOT NULL PRIMARY KEY, a BIGINT NOT NULL, "
-        "f DOUBLE NOT NULL, n BIGINT)")
+        "CREATE TABLE t (id BIGINT NOT NULL PRIMARY KEY, a BIGINT NOT NULL, f DOUBLE NOT NULL, n BIGINT)"
+    )
     projected(client, _LITERAL_SEED, _LITERALS)
 
 
@@ -167,11 +173,10 @@ def test_a_fractional_literal_aggregates_and_unions_as_a_decimal(client):
     rows arrive and after some leave; the aggregate is read ad hoc too, which a
     set operation is not."""
     client.execute_sql(
-        "CREATE TABLE t (id BIGINT NOT NULL PRIMARY KEY, a BIGINT NOT NULL, "
-        "f DOUBLE NOT NULL, n BIGINT)")
+        "CREATE TABLE t (id BIGINT NOT NULL PRIMARY KEY, a BIGINT NOT NULL, f DOUBLE NOT NULL, n BIGINT)"
+    )
     bodies = {
-        "agg": "SELECT SUM(0.5) AS s, MAX(a * 0.1) AS hi, MIN(a + 0.25) AS lo, AVG(1.5) AS m, "
-               "COUNT(*) AS c FROM t",
+        "agg": "SELECT SUM(0.5) AS s, MAX(a * 0.1) AS hi, MIN(a + 0.25) AS lo, AVG(1.5) AS m, COUNT(*) AS c FROM t",
         "u": "SELECT id, a * 0.5 AS x FROM t WHERE a > 0 UNION ALL SELECT id + 10, 0.5 FROM t",
     }
     for name, body in bodies.items():
@@ -180,8 +185,7 @@ def test_a_fractional_literal_aggregates_and_unions_as_a_decimal(client):
     for name, body in bodies.items():
         client.execute_sql(f"CREATE VIEW {name}_b AS {body}")
 
-    assert [declared(client, "agg_m")[k] for k in ("s", "hi", "lo", "m")] == \
-        [DEC(1), DEC(1), DEC(2), F64]
+    assert [declared(client, "agg_m")[k] for k in ("s", "hi", "lo", "m")] == [DEC(1), DEC(1), DEC(2), F64]
     assert declared(client, "u_m")["x"] == DEC(1)
 
     def held(wants):
@@ -191,19 +195,21 @@ def test_a_fractional_literal_aggregates_and_unions_as_a_decimal(client):
             assert bag(scanned(client, f"{name}_b")) == want, body
         assert bag(rows(client, bodies["agg"])) == wants["agg"]
 
-    held({
-        "agg": {(D("1.5"), D("0.3"), D("-2.75"), 1.5, 3): 1},
-        "u": {(1, D("1.5")): 1, (3, D("0.5")): 1, (11, D("0.5")): 1, (12, D("0.5")): 1,
-              (13, D("0.5")): 1},
-    })
+    held(
+        {
+            "agg": {(D("1.5"), D("0.3"), D("-2.75"), 1.5, 3): 1},
+            "u": {(1, D("1.5")): 1, (3, D("0.5")): 1, (11, D("0.5")): 1, (12, D("0.5")): 1, (13, D("0.5")): 1},
+        }
+    )
     client.execute_sql("DELETE FROM t WHERE id = 2")
-    held({
-        "agg": {(D("1.0"), D("0.3"), D("1.25"), 1.5, 2): 1},
-        "u": {(1, D("1.5")): 1, (3, D("0.5")): 1, (11, D("0.5")): 1, (13, D("0.5")): 1},
-    })
+    held(
+        {
+            "agg": {(D("1.0"), D("0.3"), D("1.25"), 1.5, 2): 1},
+            "u": {(1, D("1.5")): 1, (3, D("0.5")): 1, (11, D("0.5")): 1, (13, D("0.5")): 1},
+        }
+    )
     # A SELECT with no FROM computes its literals exactly too.
-    assert bag(rows(client, "SELECT 0.1 + 0.2 AS x, 0.1 + CAST(0.2 AS DOUBLE) AS y")) == \
-        {(D("0.3"), 0.1 + 0.2): 1}
+    assert bag(rows(client, "SELECT 0.1 + 0.2 AS x, 0.1 + CAST(0.2 AS DOUBLE) AS y")) == {(D("0.3"), 0.1 + 0.2): 1}
 
 
 def test_a_fractional_literal_is_assigned_into_every_numeric_column(client):
@@ -211,12 +217,10 @@ def test_a_fractional_literal_is_assigned_into_every_numeric_column(client):
     into a DOUBLE as its binary64 value, into a DECIMAL at the column's scale
     and into an integer rounded half away from zero. A DOUBLE column times a
     literal stays float arithmetic."""
+    client.execute_sql("CREATE TABLE w (id BIGINT NOT NULL PRIMARY KEY, f DOUBLE, i INT, b BIGINT, d DECIMAL(10, 2))")
     client.execute_sql(
-        "CREATE TABLE w (id BIGINT NOT NULL PRIMARY KEY, f DOUBLE, i INT, b BIGINT, "
-        "d DECIMAL(10, 2))")
-    client.execute_sql(
-        "INSERT INTO w VALUES (1, 0.1, 2.5, -2.5, 1.005), (2, 3.0, 0.4, 7, 0.125), "
-        "(3, 1e3, 1e1, 1.5e1, 2.5e-1)")
+        "INSERT INTO w VALUES (1, 0.1, 2.5, -2.5, 1.005), (2, 3.0, 0.4, 7, 0.125), (3, 1e3, 1e1, 1.5e1, 2.5e-1)"
+    )
     assert bag(rows(client, "SELECT * FROM w")) == {
         (1, 0.1, 3, -3, D("1.01")): 1,
         (2, 3.0, 0, 7, D("0.13")): 1,

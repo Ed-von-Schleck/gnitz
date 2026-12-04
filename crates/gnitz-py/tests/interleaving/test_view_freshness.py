@@ -31,8 +31,9 @@ def test_a_seek_reflects_every_acked_push_under_concurrent_ddl(client, peer):
     the lock across a drain and the writer-preferring DDL never waits one out."""
     tid = client.create_table("t", KV)
     client.create_table("t2", KV)
-    client.execute_sql("CREATE VIEW v1 AS SELECT * FROM t WHERE val >= 0; "
-                       "CREATE VIEW v2 AS SELECT * FROM v1 WHERE val >= 0")
+    client.execute_sql(
+        "CREATE VIEW v1 AS SELECT * FROM t WHERE val >= 0; CREATE VIEW v2 AS SELECT * FROM v1 WHERE val >= 0"
+    )
     (v1, v1_schema), (v2, v2_schema) = (client.resolve_table(v) for v in ("v1", "v2"))
     churner, b = peer(), peer()
 
@@ -89,7 +90,8 @@ def test_a_failed_tick_fails_its_read_and_stays_pending(own_server):
         client.execute_sql(
             "CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL); "
             "CREATE VIEW v AS SELECT pk, val FROM t WHERE val > 5; "
-            "INSERT INTO t VALUES (1, 10), (2, 20), (3, 1)")
+            "INSERT INTO t VALUES (1, 10), (2, 20), (3, 1)"
+        )
 
         with pytest.raises(gnitz.GnitzRefusedError):
             scanned(client, "v")

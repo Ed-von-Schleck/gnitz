@@ -4,6 +4,7 @@ stops the reader mid-reply (see `_childproc`):
 
 Prints `go` just before it sends the scan, then the row count it read.
 """
+
 import sys
 
 import gnitz

@@ -4,12 +4,12 @@ rows have reached it by the time the DDL is acknowledged.
 The per-DDL deltas of such a view are `storage_policy/test_delta_feed.py`'s.
 """
 
-import pytest
 import gnitz
-from gnitz.testing import fresh_schema
+import pytest
 from _catalog import family, schema_id
 from _read import bag, scanned
 from _uid import uid
+from gnitz.testing import fresh_schema
 
 _ID = {"tables": "table_id", "views": "view_id"}
 
@@ -17,7 +17,8 @@ _ID = {"tables": "table_id", "views": "view_id"}
 def _over(client, fam, name):
     """`name`: a view over `fam`'s rows of the client's schema."""
     client.execute_sql(
-        f"CREATE VIEW {name} AS SELECT {_ID[fam]}, name FROM _system.{fam} WHERE schema_id = {schema_id(client)}")
+        f"CREATE VIEW {name} AS SELECT {_ID[fam]}, name FROM _system.{fam} WHERE schema_id = {schema_id(client)}"
+    )
 
 
 def _names(client, view, fam):
@@ -53,8 +54,7 @@ def test_a_view_over_columns_tracks_add_and_drop_column(client):
     column's row to its hidden form — a retraction and an insert under one key."""
     client.execute_sql("CREATE TABLE t (id BIGINT NOT NULL PRIMARY KEY, a BIGINT NOT NULL)")
     tid = client.resolve_table("t")[0]
-    client.execute_sql(
-        f"CREATE VIEW cv AS SELECT col_idx, name, is_hidden FROM _system.columns WHERE owner_id = {tid}")
+    client.execute_sql(f"CREATE VIEW cv AS SELECT col_idx, name, is_hidden FROM _system.columns WHERE owner_id = {tid}")
 
     def check(*want):
         got = bag(scanned(client, "cv"))
@@ -75,13 +75,13 @@ def test_a_family_joins_a_keyed_table_changed_from_both_sides(client):
         "CREATE TABLE notes (table_id BIGINT UNSIGNED NOT NULL PRIMARY KEY, owner BIGINT NOT NULL); "
         "CREATE VIEW owned AS SELECT t.name, n.owner FROM _system.tables t "
         f"JOIN notes n ON t.table_id = n.table_id WHERE t.schema_id = {schema_id(client)}; "
-        "CREATE TABLE a (id BIGINT NOT NULL PRIMARY KEY); CREATE TABLE b (id BIGINT NOT NULL PRIMARY KEY)")
+        "CREATE TABLE a (id BIGINT NOT NULL PRIMARY KEY); CREATE TABLE b (id BIGINT NOT NULL PRIMARY KEY)"
+    )
     a, b = client.resolve_table("a")[0], client.resolve_table("b")[0]
     client.execute_sql(f"INSERT INTO notes VALUES ({a}, 7), ({b}, 8)")
     assert bag(scanned(client, "owned")) == {("a", 7): 1, ("b", 8): 1}
 
-    client.execute_sql(
-        f"ALTER TABLE a RENAME TO c; DROP TABLE b; UPDATE notes SET owner = 9 WHERE table_id = {a}")
+    client.execute_sql(f"ALTER TABLE a RENAME TO c; DROP TABLE b; UPDATE notes SET owner = 9 WHERE table_id = {a}")
     assert bag(scanned(client, "owned")) == {("c", 9): 1}
 
     client.execute_sql("CREATE TABLE d (id BIGINT NOT NULL PRIMARY KEY)")
@@ -95,7 +95,8 @@ def test_a_cascade_that_takes_a_catalog_view_leaves_the_others_exact(client, ser
     ticked into the view that stays — and into the views over that one."""
     _over(client, "tables", "tv")
     client.execute_sql(
-        "CREATE VIEW names AS SELECT table_id, name FROM tv; CREATE VIEW n AS SELECT COUNT(*) AS n FROM tv")
+        "CREATE VIEW names AS SELECT table_id, name FROM tv; CREATE VIEW n AS SELECT COUNT(*) AS n FROM tv"
+    )
     with fresh_schema(server, "o" + uid()) as conn:
         _over(conn, "tables", "theirs")
         conn.execute_sql("CREATE TABLE x (id BIGINT NOT NULL PRIMARY KEY)")
@@ -112,8 +113,7 @@ def test_a_cascade_that_takes_a_catalog_view_leaves_the_others_exact(client, ser
 def test_a_catalog_view_created_after_the_last_one_was_dropped_is_exact(client, server):
     """No view scans a family once the cascade is through, and the next one to
     is exact from its backfill on, through the ticks after it."""
-    client.execute_sql(
-        "CREATE TABLE y (id BIGINT NOT NULL PRIMARY KEY, v BIGINT NOT NULL); CREATE INDEX iy ON y (v)")
+    client.execute_sql("CREATE TABLE y (id BIGINT NOT NULL PRIMARY KEY, v BIGINT NOT NULL); CREATE INDEX iy ON y (v)")
     with fresh_schema(server, "o" + uid()) as conn:
         conn.execute_sql("CREATE TABLE x (id BIGINT NOT NULL PRIMARY KEY, v BIGINT NOT NULL)")
         conn.execute_sql("CREATE INDEX ON x (v)")
@@ -137,7 +137,8 @@ def test_a_catalog_view_created_after_dropping_an_indexed_one_is_exact(client):
         "CREATE TABLE y (id BIGINT NOT NULL PRIMARY KEY, v BIGINT NOT NULL); "
         "CREATE INDEX iy ON y (v); "
         "CREATE VIEW sv AS SELECT index_id, owner_id FROM _system.indices; "
-        "CREATE INDEX isv ON sv (owner_id)")
+        "CREATE INDEX isv ON sv (owner_id)"
+    )
     client.execute_sql("DROP VIEW sv")
     client.execute_sql("CREATE VIEW sv2 AS SELECT index_id, owner_id FROM _system.indices")
     got = bag(scanned(client, "sv2"))
@@ -151,8 +152,8 @@ def test_a_failed_bundle_leaves_every_catalog_view_unchanged(client):
     _over(client, "tables", "tv")
     _over(client, "views", "vv")
     client.execute_sql(
-        "CREATE VIEW cols AS SELECT COUNT(*) AS n FROM _system.columns; "
-        "CREATE TABLE a (id BIGINT NOT NULL PRIMARY KEY)")
+        "CREATE VIEW cols AS SELECT COUNT(*) AS n FROM _system.columns; CREATE TABLE a (id BIGINT NOT NULL PRIMARY KEY)"
+    )
 
     def snapshot():
         n = len(family(client, "columns", "owner_id", "col_idx"))
@@ -163,8 +164,7 @@ def test_a_failed_bundle_leaves_every_catalog_view_unchanged(client):
     for stmt, refusal in [
         ("CREATE VIEW sv AS SELECT * FROM _system.sequences", "holds no set a view can scan"),
         ("CREATE TABLE _system.mine (id BIGINT NOT NULL PRIMARY KEY)", "system schema takes no relation"),
-        ("CREATE VIEW _system.mine AS SELECT table_id, name FROM _system.tables",
-         "system schema takes no relation"),
+        ("CREATE VIEW _system.mine AS SELECT table_id, name FROM _system.tables", "system schema takes no relation"),
     ]:
         with pytest.raises(gnitz.GnitzRefusedError, match=refusal):
             client.execute_sql(stmt)

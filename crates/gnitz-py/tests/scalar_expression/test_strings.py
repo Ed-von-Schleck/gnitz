@@ -31,9 +31,11 @@ G, L, P = "  Grüße  ", "a-long-value-past-twelve", "abbaXabba"
 
 # `(s, n)` by id: padded multi-byte, multi-byte, past the inline boundary, a
 # trim-set target, empty, a NULL subject and a NULL count.
-_SEED = ("INSERT INTO t VALUES (1, '  Grüße  ', 2), (2, 'héllo', 2), "
-         "(3, 'a-long-value-past-twelve', 0), (4, 'abbaXabba', -1), (5, '', 1), (6, NULL, 1), "
-         "(7, 'x', NULL)")
+_SEED = (
+    "INSERT INTO t VALUES (1, '  Grüße  ', 2), (2, 'héllo', 2), "
+    "(3, 'a-long-value-past-twelve', 0), (4, 'abbaXabba', -1), (5, '', 1), (6, NULL, 1), "
+    "(7, 'x', NULL)"
+)
 
 # Each expression against its type and its value on ids 1..7.
 _FUNCTIONS = {
@@ -63,10 +65,8 @@ _FUNCTIONS = {
     # An empty pattern and an empty fill leave the subject alone; a pad narrower
     # than its subject truncates, and a non-positive width is the empty string.
     "REPLACE(s, '', 'z')": (STR, [G, "héllo", L, P, "", None, "x"]),
-    "LPAD(s, 8, 'xy')": (STR, ["  Grüße ", "xyxhéllo", "a-long-v", "abbaXabb", "xyxyxyxy", None,
-                               "xyxyxyxx"]),
-    "RPAD(s, 8)": (STR, ["  Grüße ", "héllo   ", "a-long-v", "abbaXabb", "        ", None,
-                         "x       "]),
+    "LPAD(s, 8, 'xy')": (STR, ["  Grüße ", "xyxhéllo", "a-long-v", "abbaXabb", "xyxyxyxy", None, "xyxyxyxx"]),
+    "RPAD(s, 8)": (STR, ["  Grüße ", "héllo   ", "a-long-v", "abbaXabb", "        ", None, "x       "]),
     "LPAD(s, 30, '')": (STR, [G, "héllo", L, P, "", None, "x"]),
     "LPAD(s, -3)": (STR, ["", "", "", "", "", None, ""]),
     # Fields number from one at either end, so field 0 is NULL; an empty
@@ -86,11 +86,9 @@ _FUNCTIONS = {
     "COALESCE(s, 'none')": (STR, [G, "héllo", L, P, "", "none", "x"]),
     # Computed operands chain through the arena, including when the outer
     # call's other argument is computed too.
-    "REPLACE(UPPER(s), 'X', LOWER('YY'))": (STR, ["  GRüßE  ", "HéLLO", L.upper(), "ABBAyyABBA",
-                                                  "", None, "yy"]),
+    "REPLACE(UPPER(s), 'X', LOWER('YY'))": (STR, ["  GRüßE  ", "HéLLO", L.upper(), "ABBAyyABBA", "", None, "yy"]),
     "UPPER(SUBSTRING(TRIM(s), 1, 3))": (STR, ["GRü", "HéL", "A-L", "ABB", "", None, "X"]),
-    "LEFT(REVERSE(s), LENGTH(s) - 1)": (STR, ["  eßürG ", "ollé", L[::-1][:-1], "abbaXabb", "",
-                                              None, ""]),
+    "LEFT(REVERSE(s), LENGTH(s) - 1)": (STR, ["  eßürG ", "ollé", L[::-1][:-1], "abbaXabb", "", None, ""]),
     "STRPOS(CONCAT(s, s), RIGHT(s, 1))": (I64, [1, 5, 12, 1, 1, None, 1]),
 }
 
@@ -116,32 +114,50 @@ def test_a_retraction_re_derives_every_string_and_cancels_it(client):
     Every check is a bag over the whole row: a retraction whose bytes differ
     leaves its own row at -1 beside the stale one at +1, which a bag keyed on
     `id` alone sums back to 1."""
-    client.execute_sql(
-        "CREATE TABLE t (id BIGINT NOT NULL PRIMARY KEY, s TEXT NOT NULL, k BIGINT NOT NULL)")
+    client.execute_sql("CREATE TABLE t (id BIGINT NOT NULL PRIMARY KEY, s TEXT NOT NULL, k BIGINT NOT NULL)")
     client.execute_sql(
         "CREATE VIEW v AS SELECT id, UPPER(s) AS u, LENGTH(s) AS n, OCTET_LENGTH(s) AS b, "
         "SUBSTRING(TRIM(s) FROM 1 FOR 4) AS head, SUBSTRING(s FROM 2) AS tail, "
         "REVERSE(s) AS rv, LPAD(s, 30, '.') AS lp, SPLIT_PART(s, '-', k) AS sp, "
-        "CONCAT(s, '-', k) AS tag FROM t")
+        "CONCAT(s, '-', k) AS tag FROM t"
+    )
     client.execute_sql("CREATE VIEW v2 AS SELECT id, LENGTH(u) AS n, LOWER(u) AS back FROM v")
     # Both sides of the 12-byte boundary, scripts outside Latin-1, an
     # astral-plane character and the empty string.
-    corpus = {1: (" a-long-value-past-twelve ", 2), 2: ("abc", 1), 3: ("exactly12chr", 1),
-              4: ("thirteen-char", 2), 5: ("Grüße-Österreich", 2), 6: ("日本語-テキスト", 1),
-              7: ("🙂-мир", 2), 8: ("", 1)}
+    corpus = {
+        1: (" a-long-value-past-twelve ", 2),
+        2: ("abc", 1),
+        3: ("exactly12chr", 1),
+        4: ("thirteen-char", 2),
+        5: ("Grüße-Österreich", 2),
+        6: ("日本語-テキスト", 1),
+        7: ("🙂-мир", 2),
+        8: ("", 1),
+    }
     insert(client, "t", [(i, s, k) for i, (s, k) in corpus.items()])
 
     def check():
         want = {}
         for i, (s, k) in corpus.items():
             parts = s.split("-")
-            want[(i, _ascii(s, str.upper), len(s), len(s.encode()), s.strip()[:4], s[1:],
-                  s[::-1], s.rjust(30, ".")[:30], parts[k - 1] if k <= len(parts) else "",
-                  f"{s}-{k}")] = 1
+            want[
+                (
+                    i,
+                    _ascii(s, str.upper),
+                    len(s),
+                    len(s.encode()),
+                    s.strip()[:4],
+                    s[1:],
+                    s[::-1],
+                    s.rjust(30, ".")[:30],
+                    parts[k - 1] if k <= len(parts) else "",
+                    f"{s}-{k}",
+                )
+            ] = 1
         assert bag(scanned(client, "v")) == want
         assert bag(scanned(client, "v2")) == {
-            (i, len(s), _ascii(_ascii(s, str.upper), str.lower)): 1
-            for i, (s, _) in corpus.items()}
+            (i, len(s), _ascii(_ascii(s, str.upper), str.lower)): 1 for i, (s, _) in corpus.items()
+        }
 
     check()
     client.execute_sql("UPDATE t SET k = 3 WHERE id = 1")
@@ -185,17 +201,18 @@ def test_a_string_comparison_orders_by_bytes_on_every_spelling(client):
     """One fused opcode carries all six operators over a column and a constant,
     and the order is the cells' plain byte order at any length. A NULL never
     matches, and never matches the negation either."""
-    client.execute_sql(
-        "CREATE TABLE t (id BIGINT NOT NULL PRIMARY KEY, name TEXT, other TEXT NOT NULL)")
+    client.execute_sql("CREATE TABLE t (id BIGINT NOT NULL PRIMARY KEY, name TEXT, other TEXT NOT NULL)")
     held = filtered(client, _COMPARISONS)
     client.execute_sql(
         "INSERT INTO t VALUES (1, 'alice', 'b'), (2, 'bob', 'bob'), (3, 'charlie', 'abc'), "
-        "(4, 'dave', 'dave!'), (5, 'aa', 'a'), (6, 'ab', 'ab'), (7, 'ba', 'bz'), (8, NULL, 'x')")
+        "(4, 'dave', 'dave!'), (5, 'aa', 'a'), (6, 'ab', 'ab'), (7, 'ba', 'bz'), (8, NULL, 'x')"
+    )
     assert held() == _COMPARISONS
 
     # Rows 2 and 8 trade places: every view retracts the one it held and admits
     # the other.
-    client.execute_sql("UPDATE t SET name = NULL, other = 'x' WHERE id = 2; "
-                       "UPDATE t SET name = 'bob', other = 'bob' WHERE id = 8")
+    client.execute_sql(
+        "UPDATE t SET name = NULL, other = 'x' WHERE id = 2; UPDATE t SET name = 'bob', other = 'bob' WHERE id = 8"
+    )
     swap = {2: 8, 8: 2}
     assert held() == {p: {swap.get(k, k) for k in ids} for p, ids in _COMPARISONS.items()}

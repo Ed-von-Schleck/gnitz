@@ -12,13 +12,14 @@ Run with GNITZ_WORKERS=4: a GROUP BY shards each group whole onto one worker and
 a global aggregate funnels or combines per-worker partials, so both routing
 decisions are only real at W > 1.
 """
+
 import math
 from collections import Counter
 
 import gnitz
 import pytest
-
-from _read import bag, canon, rows as select_rows, scanned
+from _read import bag, canon, scanned
+from _read import rows as select_rows
 from _shapes import agg, groups
 from _sql import churn, inserting, values
 
@@ -35,8 +36,17 @@ _LONG1, _LONG2 = "long-heap-backed-key-1", "long-heap-backed-key-2"
 _GROUPED_CHURN = [
     # g=10's `a` averages to 7/3, g=20's `n` is all NULL, and only g=30 passes
     # `a > 100`; `s` is inline for "ab" and heap-backed for the long keys.
-    inserting("t", {1: (10, "ab", 1, 5), 2: (10, "ab", 2, None), 3: (10, _LONG1, 4, 15),
-                    4: (20, _LONG2, 5, None), 5: (30, "ab", 200, None), 6: (30, _LONG1, 300, None)}),
+    inserting(
+        "t",
+        {
+            1: (10, "ab", 1, 5),
+            2: (10, "ab", 2, None),
+            3: (10, _LONG1, 4, 15),
+            4: (20, _LONG2, 5, None),
+            5: (30, "ab", 200, None),
+            6: (30, _LONG1, 300, None),
+        },
+    ),
     ("UPDATE t SET a = 9 WHERE pk = 3", "t", {3: (10, _LONG1, 9, 15)}),
     # The extremum's holder leaves: MIN/MAX recompute the next-best from history.
     ("DELETE FROM t WHERE pk = 3", "t", {3: None}),
@@ -65,34 +75,44 @@ def test_a_grouped_reduce_tracks_every_aggregate_through_churn(client):
         "CREATE VIEW every AS SELECT g, COUNT(*) AS c, SUM(a) AS sa, AVG(a) AS aa, "
         "MIN(a) AS mina, MAX(a) AS maxa, COUNT(n) AS cn, COUNT(ALL n) AS can, SUM(n) AS sn, "
         "AVG(n) AS an, MIN(n) AS minn, MAX(n) AS maxn FROM t GROUP BY g; "
-        + "; ".join(f"CREATE VIEW lone_{f} AS SELECT g, {f}(n) AS m FROM t GROUP BY g"
-                    for f in ("count", "sum", "avg", "min")) + "; "
+        + "; ".join(
+            f"CREATE VIEW lone_{f} AS SELECT g, {f}(n) AS m FROM t GROUP BY g" for f in ("count", "sum", "avg", "min")
+        )
+        + "; "
         "CREATE VIEW by_s AS SELECT s, AVG(a) AS aa, SUM(n) AS sn FROM t GROUP BY s; "
         "CREATE VIEW by_gs AS SELECT g, s, COUNT(*) AS c, AVG(a) AS aa FROM t GROUP BY g, s; "
         "CREATE VIEW filtered AS SELECT g, COUNT(*) AS c, SUM(a) AS sa FROM t "
-        "WHERE a > 100 GROUP BY g")
+        "WHERE a > 100 GROUP BY g"
+    )
 
     state = {"t": {}}
     for sql in churn(client, state, _GROUPED_CHURN):
         rows = state["t"]
-        by_g = {g: (len(rs), _fold(r[2] for r in rs), _fold(r[3] for r in rs))
-                for g, rs in groups(rows.values(), lambda r: r[0]).items()}
+        by_g = {
+            g: (len(rs), _fold(r[2] for r in rs), _fold(r[3] for r in rs))
+            for g, rs in groups(rows.values(), lambda r: r[0]).items()
+        }
 
-        assert bag(scanned(client, "every"), "g", "c", "sa", "aa", "mina", "maxa", "cn",
-                   "can", "sn", "an", "minn", "maxn") == {
-            (g, c, *fa[1:], fn[0], *fn): 1 for g, (c, fa, fn) in by_g.items()}, sql
+        assert bag(
+            scanned(client, "every"), "g", "c", "sa", "aa", "mina", "maxa", "cn", "can", "sn", "an", "minn", "maxn"
+        ) == {(g, c, *fa[1:], fn[0], *fn): 1 for g, (c, fa, fn) in by_g.items()}, sql
         for f, i in (("count", 0), ("sum", 1), ("avg", 2), ("min", 3)):
-            assert bag(scanned(client, f"lone_{f}"), "g", "m") == {
-                (g, fn[i]): 1 for g, (_, _, fn) in by_g.items()}, (sql, f)
+            assert bag(scanned(client, f"lone_{f}"), "g", "m") == {(g, fn[i]): 1 for g, (_, _, fn) in by_g.items()}, (
+                sql,
+                f,
+            )
         assert bag(scanned(client, "by_s"), "s", "aa", "sn") == {
             (s, _fold(r[2] for r in rs)[2], _fold(r[3] for r in rs)[1]): 1
-            for s, rs in groups(rows.values(), lambda r: r[1]).items()}, sql
+            for s, rs in groups(rows.values(), lambda r: r[1]).items()
+        }, sql
         assert bag(scanned(client, "by_gs"), "g", "s", "c", "aa") == {
             (g, s, len(rs), _fold(r[2] for r in rs)[2]): 1
-            for (g, s), rs in groups(rows.values(), lambda r: r[:2]).items()}, sql
+            for (g, s), rs in groups(rows.values(), lambda r: r[:2]).items()
+        }, sql
         assert bag(scanned(client, "filtered"), "g", "c", "sa") == {
             (g, len(rs), sum(r[2] for r in rs)): 1
-            for g, rs in groups([r for r in rows.values() if r[2] > 100], lambda r: r[0]).items()}, sql
+            for g, rs in groups([r for r in rows.values() if r[2] > 100], lambda r: r[0]).items()
+        }, sql
 
 
 def test_a_reduce_over_a_derived_delta_sees_only_net_changes(client):
@@ -106,24 +126,29 @@ def test_a_reduce_over_a_derived_delta_sees_only_net_changes(client):
         "CREATE VIEW d AS SELECT DISTINCT g, k FROM e; "
         "CREATE VIEW dc AS SELECT g, COUNT(*) AS c FROM d GROUP BY g; "
         "CREATE VIEW iv AS SELECT g, SUM(k) AS s FROM e GROUP BY g; "
-        "CREATE VIEW ov AS SELECT s, COUNT(*) AS c FROM iv GROUP BY s")
+        "CREATE VIEW ov AS SELECT s, COUNT(*) AS c FROM iv GROUP BY s"
+    )
 
     rows = {}
-    for sql in churn(client, {"e": rows}, [
-        inserting("e", {1: (1, 7), 2: (1, 7), 3: (1, 8), 4: (2, 9), 5: (2, 10)}),
-        ("DELETE FROM e WHERE pk = 1", "e", {1: None}),
-        ("DELETE FROM e WHERE pk = 2", "e", {2: None}),
-        inserting("e", {6: (2, 9)}),
-        ("UPDATE e SET k = 9 WHERE pk = 5", "e", {5: (2, 9)}),
-        # One epoch retracting a pair from one group and inserting it into another.
-        ("UPDATE e SET g = 1 WHERE pk = 4", "e", {4: (1, 9)}),
-        ("DELETE FROM e WHERE g = 2", "e", {5: None, 6: None}),
-    ]):
+    for sql in churn(
+        client,
+        {"e": rows},
+        [
+            inserting("e", {1: (1, 7), 2: (1, 7), 3: (1, 8), 4: (2, 9), 5: (2, 10)}),
+            ("DELETE FROM e WHERE pk = 1", "e", {1: None}),
+            ("DELETE FROM e WHERE pk = 2", "e", {2: None}),
+            inserting("e", {6: (2, 9)}),
+            ("UPDATE e SET k = 9 WHERE pk = 5", "e", {5: (2, 9)}),
+            # One epoch retracting a pair from one group and inserting it into another.
+            ("UPDATE e SET g = 1 WHERE pk = 4", "e", {4: (1, 9)}),
+            ("DELETE FROM e WHERE g = 2", "e", {5: None, 6: None}),
+        ],
+    ):
         by_g = groups(rows.values(), lambda r: r[0])
-        assert bag(scanned(client, "dc"), "g", "c") == {
-            (g, len({k for _, k in rs})): 1 for g, rs in by_g.items()}, sql
+        assert bag(scanned(client, "dc"), "g", "c") == {(g, len({k for _, k in rs})): 1 for g, rs in by_g.items()}, sql
         assert bag(scanned(client, "ov"), "s", "c") == {
-            sc: 1 for sc in Counter(sum(k for _, k in rs) for rs in by_g.values()).items()}, sql
+            sc: 1 for sc in Counter(sum(k for _, k in rs) for rs in by_g.values()).items()
+        }, sql
 
 
 # HAVING predicate -> the groups it admits before and after pk 1 leaves. Over
@@ -169,8 +194,10 @@ def test_having_filters_groups_on_the_grouped_relation(client):
         "CREATE TABLE h (pk BIGINT NOT NULL PRIMARY KEY, k BIGINT NOT NULL, v BIGINT, "
         "w SMALLINT NOT NULL); "
         "CREATE TABLE h2 (a BIGINT NOT NULL, b BIGINT NOT NULL, PRIMARY KEY (a, b)); "
-        + "; ".join(f"CREATE VIEW p{i} AS SELECT k, COUNT(*) AS c FROM h GROUP BY k HAVING {p}"
-                    for i, p in enumerate(_HAVING)) + "; "
+        + "; ".join(
+            f"CREATE VIEW p{i} AS SELECT k, COUNT(*) AS c FROM h GROUP BY k HAVING {p}" for i, p in enumerate(_HAVING)
+        )
+        + "; "
         "CREATE VIEW unprojected_key AS SELECT k, COUNT(*) AS c FROM h GROUP BY k, v HAVING v > 0; "
         "CREATE VIEW aliased AS SELECT k AS x, COUNT(*) AS c FROM h GROUP BY k HAVING k > 25; "
         "CREATE VIEW unprojected_agg AS SELECT k FROM h GROUP BY k HAVING COUNT(*) > 1; "
@@ -181,18 +208,20 @@ def test_having_filters_groups_on_the_grouped_relation(client):
         "CREATE VIEW narrow AS SELECT k, MAX(w) AS m FROM h GROUP BY k HAVING MAX(w) > 1000; "
         "INSERT INTO h VALUES (1, 10, 5, 900), (2, 10, NULL, 1500), (3, 20, NULL, 30000), "
         "(4, 30, 0, 1000), (5, 40, 5, -32768), (6, 40, -5, 7); "
-        "INSERT INTO h2 VALUES (5, 6), (5, 7)")
+        "INSERT INTO h2 VALUES (5, 6), (5, 7)"
+    )
 
     # (statement, each group's COUNT(*), the groups holding a positive `v`).
-    for step, (sql, counts, positive) in enumerate([
-        (None, {10: 2, 20: 1, 30: 1, 40: 2}, (10, 40)),
-        ("DELETE FROM h WHERE pk = 1", {10: 1, 20: 1, 30: 1, 40: 2}, (40,)),
-    ]):
+    for step, (sql, counts, positive) in enumerate(
+        [
+            (None, {10: 2, 20: 1, 30: 1, 40: 2}, (10, 40)),
+            ("DELETE FROM h WHERE pk = 1", {10: 1, 20: 1, 30: 1, 40: 2}, (40,)),
+        ]
+    ):
         if sql:
             client.execute_sql(sql)
         for i, (pred, admitted) in enumerate(_HAVING.items()):
-            assert bag(scanned(client, f"p{i}"), "k", "c") == {
-                (k, counts[k]): 1 for k in admitted[step]}, (step, pred)
+            assert bag(scanned(client, f"p{i}"), "k", "c") == {(k, counts[k]): 1 for k in admitted[step]}, (step, pred)
         assert bag(scanned(client, "unprojected_key"), "k", "c") == {(k, 1): 1 for k in positive}
         assert bag(scanned(client, "aliased"), "x", "c") == {(30, 1): 1, (40, 2): 1}
         assert bag(scanned(client, "unprojected_agg"), "k") == {(k,): 1 for k, c in counts.items() if c > 1}
@@ -227,36 +256,43 @@ def test_a_global_aggregate_is_one_row_over_any_source(client):
         "CREATE VIEW count_not_null AS SELECT COUNT(a) AS ca FROM (SELECT pk, a FROM t) d; "
         "CREATE VIEW computed AS SELECT COUNT(*) + 1 AS c, SUM(a * 2) AS s, 'x' AS lit FROM t; "
         "CREATE VIEW having_count AS SELECT COUNT(*) AS c FROM t HAVING COUNT(*) > 2; "
-        "CREATE VIEW having_zero AS SELECT SUM(a) AS s FROM t HAVING SUM(a) = 0")
+        "CREATE VIEW having_zero AS SELECT SUM(a) AS s FROM t HAVING SUM(a) = 0"
+    )
 
     mixed = {pk: ((pk * 7) % 50, None if pk % 3 == 0 else pk) for pk in range(10, 50)}
     rows = {}
-    for sql in churn(client, {"t": rows}, [
-        (None, {}),
-        # A genuine zero sum, with `n` fresh and all NULL.
-        inserting("t", {1: (5, None), 2: (-5, None)}),
-        inserting("t", mixed),
-        ("UPDATE t SET a = 100 WHERE pk = 15", "t", {15: (100, mixed[15][1])}),
-        ("UPDATE t SET n = 9 WHERE pk = 12", "t", {12: (mixed[12][0], 9)}),
-        ("DELETE FROM t WHERE pk IN (1, " + ", ".join(map(str, range(11, 50, 2))) + ")",
-         "t", {pk: None for pk in [1, *range(11, 50, 2)]}),
-        ("DELETE FROM t", "t", {pk: None for pk in [2, *range(10, 50, 2)]}),
-        inserting("t", {99: (3, 4)}),
-    ]):
+    for sql in churn(
+        client,
+        {"t": rows},
+        [
+            (None, {}),
+            # A genuine zero sum, with `n` fresh and all NULL.
+            inserting("t", {1: (5, None), 2: (-5, None)}),
+            inserting("t", mixed),
+            ("UPDATE t SET a = 100 WHERE pk = 15", "t", {15: (100, mixed[15][1])}),
+            ("UPDATE t SET n = 9 WHERE pk = 12", "t", {12: (mixed[12][0], 9)}),
+            (
+                "DELETE FROM t WHERE pk IN (1, " + ", ".join(map(str, range(11, 50, 2))) + ")",
+                "t",
+                {pk: None for pk in [1, *range(11, 50, 2)]},
+            ),
+            ("DELETE FROM t", "t", {pk: None for pk in [2, *range(10, 50, 2)]}),
+            inserting("t", {99: (3, 4)}),
+        ],
+    ):
         c = len(rows)
         _, sa, aa, lo, hi = _fold(a for a, _ in rows.values())
         fn = _fold(n for _, n in rows.values())
 
-        assert bag(scanned(client, "funnel"), "c", "sa", "aa", "lo", "hi") == \
-            {(c, sa, aa, lo, hi): 1}, sql
-        assert bag(scanned(client, "two_phase"), "c", "sa", "aa", "cn") == \
-            {(c, sa, aa, fn[0]): 1}, sql
+        assert bag(scanned(client, "funnel"), "c", "sa", "aa", "lo", "hi") == {(c, sa, aa, lo, hi): 1}, sql
+        assert bag(scanned(client, "two_phase"), "c", "sa", "aa", "cn") == {(c, sa, aa, fn[0]): 1}, sql
         assert bag(scanned(client, "nullable"), "cn", "sn", "an", "lo", "hi") == {fn: 1}, sql
         assert bag(scanned(client, "lone_count"), "cn") == {(fn[0],): 1}, sql
         assert bag(scanned(client, "lone_sum"), "sa") == {(sa,): 1}, sql
         assert bag(scanned(client, "count_not_null"), "ca") == {(c,): 1}, sql
-        assert bag(scanned(client, "computed"), "c", "s", "lit") == \
-            {(c + 1, None if sa is None else 2 * sa, "x"): 1}, sql
+        assert bag(scanned(client, "computed"), "c", "s", "lit") == {(c + 1, None if sa is None else 2 * sa, "x"): 1}, (
+            sql
+        )
         assert bag(scanned(client, "having_count"), "c") == ({(c,): 1} if c > 2 else {}), sql
         assert bag(scanned(client, "having_zero"), "s") == ({(0,): 1} if sa == 0 else {}), sql
 
@@ -279,36 +315,49 @@ def test_a_distinct_aggregate_is_distinct_composed_into_the_aggregate(client):
         "COUNT(DISTINCT u) AS n FROM ev WHERE k < 30 GROUP BY k; "
         "CREATE VIEW computed AS SELECT COUNT(DISTINCT u % 2) AS n FROM ev GROUP BY k * 2; "
         "CREATE VIEW plain AS SELECT k, MAX(DISTINCT u) AS mu, MIN(DISTINCT pk) AS lo, "
-        "COUNT(*) AS c FROM ev GROUP BY k")
+        "COUNT(*) AS c FROM ev GROUP BY k"
+    )
 
     rows = {}
-    for sql in churn(client, {"ev": rows}, [
-        inserting("ev", {1: (10, 7, "a"), 2: (10, 7, "b"), 3: (10, 8, "a"), 4: (20, 7, "a"),
-                         5: (20, None, "a"), 6: (30, None, "c")}),
-        ("DELETE FROM ev WHERE pk = 1", "ev", {1: None}),
-        ("DELETE FROM ev WHERE pk = 2", "ev", {2: None}),
-        ("UPDATE ev SET k = 10 WHERE pk = 4", "ev", {4: (10, 7, "a")}),
-        inserting("ev", {7: (20, 1, "z")}),
-        ("DELETE FROM ev WHERE pk = 6", "ev", {6: None}),
-    ]):
-        by_k = {k: (rs, {r[1] for r in rs} - {None})
-                for k, rs in groups(rows.values(), lambda r: r[0]).items()}
+    for sql in churn(
+        client,
+        {"ev": rows},
+        [
+            inserting(
+                "ev",
+                {
+                    1: (10, 7, "a"),
+                    2: (10, 7, "b"),
+                    3: (10, 8, "a"),
+                    4: (20, 7, "a"),
+                    5: (20, None, "a"),
+                    6: (30, None, "c"),
+                },
+            ),
+            ("DELETE FROM ev WHERE pk = 1", "ev", {1: None}),
+            ("DELETE FROM ev WHERE pk = 2", "ev", {2: None}),
+            ("UPDATE ev SET k = 10 WHERE pk = 4", "ev", {4: (10, 7, "a")}),
+            inserting("ev", {7: (20, 1, "z")}),
+            ("DELETE FROM ev WHERE pk = 6", "ev", {6: None}),
+        ],
+    ):
+        by_k = {k: (rs, {r[1] for r in rs} - {None}) for k, rs in groups(rows.values(), lambda r: r[0]).items()}
 
-        assert bag(scanned(client, "per_k"), "k", "n") == {
-            (k, len(us)): 1 for k, (_, us) in by_k.items()}, sql
-        assert bag(scanned(client, "overall"), "n") == {
-            (len({r[2] for r in rows.values()}),): 1}, sql
+        assert bag(scanned(client, "per_k"), "k", "n") == {(k, len(us)): 1 for k, (_, us) in by_k.items()}, sql
+        assert bag(scanned(client, "overall"), "n") == {(len({r[2] for r in rows.values()}),): 1}, sql
         assert bag(scanned(client, "in_having"), "k", "n") == {
-            (k, len({r[2] for r in rs})): 1 for k, (rs, _) in by_k.items()
-            if len({r[2] for r in rs}) > 1}, sql
+            (k, len({r[2] for r in rs})): 1 for k, (rs, _) in by_k.items() if len({r[2] for r in rs}) > 1
+        }, sql
         assert bag(scanned(client, "shared"), "k", "su", "mu", "n") == {
-            (k, sum(us) if us else None, max(us, default=None), len(us)): 1
-            for k, (_, us) in by_k.items() if k < 30}, sql
+            (k, sum(us) if us else None, max(us, default=None), len(us)): 1 for k, (_, us) in by_k.items() if k < 30
+        }, sql
         assert bag(scanned(client, "computed"), "n") == Counter(
-            (len({u % 2 for u in us}),) for _, us in by_k.values()), sql
+            (len({u % 2 for u in us}),) for _, us in by_k.values()
+        ), sql
         assert bag(scanned(client, "plain"), "k", "mu", "lo", "c") == {
             (k, max(us, default=None), min(pk for pk, r in rows.items() if r[0] == k), len(rs)): 1
-            for k, (rs, us) in by_k.items()}, sql
+            for k, (rs, us) in by_k.items()
+        }, sql
 
 
 def test_a_plain_aggregate_beside_a_distinct_one_reads_the_rows(client):
@@ -325,43 +374,78 @@ def test_a_plain_aggregate_beside_a_distinct_one_reads_the_rows(client):
         "CREATE VIEW overall AS SELECT COUNT(DISTINCT u) AS d, COUNT(*) AS c, SUM(u) AS su FROM ev; "
         "CREATE VIEW in_having AS SELECT k, COUNT(DISTINCT u) AS d FROM ev GROUP BY k "
         "HAVING SUM(u) > 10; "
-        "CREATE VIEW keyed AS SELECT pk, SUM(DISTINCT u) AS sd, SUM(u) AS su FROM ev GROUP BY pk")
+        "CREATE VIEW keyed AS SELECT pk, SUM(DISTINCT u) AS sd, SUM(u) AS su FROM ev GROUP BY pk"
+    )
     assert bag(scanned(client, "overall"), "d", "c", "su") == {(0, 0, None): 1}
 
     rows = {}
-    for sql in churn(client, {"ev": rows}, [
-        inserting("ev", {1: (10, 7, 0.5), 2: (10, 7, None), 3: (10, 8, 2.0), 4: (None, 7, 1.0),
-                         5: (None, None, None), 6: (20, None, 4.0)}),
-        ("DELETE FROM ev WHERE pk = 1", "ev", {1: None}),
-        ("UPDATE ev SET u = 9 WHERE pk = 2", "ev", {2: (10, 9, None)}),
-        ("UPDATE ev SET k = 20 WHERE pk = 3", "ev", {3: (20, 8, 2.0)}),
-        inserting("ev", {7: (None, 7, -1.0)}),
-        ("DELETE FROM ev WHERE pk = 6", "ev", {6: None}),
-    ]):
+    for sql in churn(
+        client,
+        {"ev": rows},
+        [
+            inserting(
+                "ev",
+                {
+                    1: (10, 7, 0.5),
+                    2: (10, 7, None),
+                    3: (10, 8, 2.0),
+                    4: (None, 7, 1.0),
+                    5: (None, None, None),
+                    6: (20, None, 4.0),
+                },
+            ),
+            ("DELETE FROM ev WHERE pk = 1", "ev", {1: None}),
+            ("UPDATE ev SET u = 9 WHERE pk = 2", "ev", {2: (10, 9, None)}),
+            ("UPDATE ev SET k = 20 WHERE pk = 3", "ev", {3: (20, 8, 2.0)}),
+            inserting("ev", {7: (None, 7, -1.0)}),
+            ("DELETE FROM ev WHERE pk = 6", "ev", {6: None}),
+        ],
+    ):
         by_k = groups(rows.values(), lambda r: r[0])
         want = {}
         for k, rs in by_k.items():
             us = [r[1] for r in rs if r[1] is not None]
             fs = [r[2] for r in rs if r[2] is not None]
-            want[(k, len(set(us)), len(rs), len(us), sum(us) if us else None,
-                  sum(set(us)) if us else None, min(us, default=None), max(fs, default=None))] = 1
+            want[
+                (
+                    k,
+                    len(set(us)),
+                    len(rs),
+                    len(us),
+                    sum(us) if us else None,
+                    sum(set(us)) if us else None,
+                    min(us, default=None),
+                    max(fs, default=None),
+                )
+            ] = 1
         assert bag(scanned(client, "mixed"), "k", "d", "c", "cu", "su", "sd", "lo", "hf") == want, sql
         us = [r[1] for r in rows.values() if r[1] is not None]
         assert bag(scanned(client, "overall"), "d", "c", "su") == {
-            (len(set(us)), len(rows), sum(us) if us else None): 1}, sql
-        assert bag(scanned(client, "keyed"), "pk", "sd", "su") == {
-            (pk, r[1], r[1]): 1 for pk, r in rows.items()}, sql
+            (len(set(us)), len(rows), sum(us) if us else None): 1
+        }, sql
+        assert bag(scanned(client, "keyed"), "pk", "sd", "su") == {(pk, r[1], r[1]): 1 for pk, r in rows.items()}, sql
         assert bag(scanned(client, "in_having"), "k", "d") == {
-            (k, len({r[1] for r in rs} - {None})): 1 for k, rs in by_k.items()
-            if sum(r[1] for r in rs if r[1] is not None) > 10}, sql
+            (k, len({r[1] for r in rs} - {None})): 1
+            for k, rs in by_k.items()
+            if sum(r[1] for r in rs if r[1] is not None) > 10
+        }, sql
 
 
 # (statement, table, {pk: (k, a, b, s, f)}). `k` is a nullable TEXT group key,
 # `a` a nullable DISTINCT argument, `b` and `s` NOT NULL ones; the floats are
 # dyadic, so a sum of them is exact in any order.
 _DISTINCT_CHURN = [
-    inserting("ev", {1: ("x", 1, 1, "p", 0.5), 2: ("x", 1, 2, "q", None), 3: ("x", None, 2, "p", 2.0),
-                     4: ("y", 3, 5, "p", 0.25), 5: (None, 3, 5, "r", 1.0), 6: (None, None, 7, "r", None)}),
+    inserting(
+        "ev",
+        {
+            1: ("x", 1, 1, "p", 0.5),
+            2: ("x", 1, 2, "q", None),
+            3: ("x", None, 2, "p", 2.0),
+            4: ("y", 3, 5, "p", 0.25),
+            5: (None, 3, 5, "r", 1.0),
+            6: (None, None, 7, "r", None),
+        },
+    ),
     # `a` = 1 keeps a carrier in "x"; `b` = 1 loses its last one.
     ("DELETE FROM ev WHERE pk = 1", "ev", {1: None}),
     ("DELETE FROM ev WHERE pk = 2", "ev", {2: None}),
@@ -377,16 +461,16 @@ _DISTINCT_CHURN = [
 
 _DISTINCT_BODIES = {
     "multi": "SELECT k, COUNT(DISTINCT a) AS da, COUNT(DISTINCT b) AS db, SUM(DISTINCT b) AS sb, "
-             "COUNT(DISTINCT s) AS ds, COUNT(*) AS c, SUM(a) AS sa, MIN(s) AS lo, MAX(b) AS hi, "
-             "AVG(f) AS af, SUM(f) AS sf FROM ev GROUP BY k",
+    "COUNT(DISTINCT s) AS ds, COUNT(*) AS c, SUM(a) AS sa, MIN(s) AS lo, MAX(b) AS hi, "
+    "AVG(f) AS af, SUM(f) AS sf FROM ev GROUP BY k",
     "two": "SELECT COUNT(DISTINCT a) AS da, COUNT(DISTINCT b) AS db FROM ev",
     "mixed": "SELECT COUNT(DISTINCT a) AS da, SUM(DISTINCT b) AS sb, COUNT(*) AS c, MAX(f) AS mf FROM ev",
     "having": "SELECT k, COUNT(DISTINCT a) AS da, COUNT(DISTINCT b) AS db FROM ev GROUP BY k "
-              "HAVING COUNT(DISTINCT a) < COUNT(DISTINCT b)",
+    "HAVING COUNT(DISTINCT a) < COUNT(DISTINCT b)",
     "filtered": "SELECT k, COUNT(DISTINCT a) FILTER (WHERE b > 1) AS fa, COUNT(DISTINCT a) AS da, "
-                "SUM(DISTINCT b) FILTER (WHERE s <> 'p') AS fb FROM ev GROUP BY k",
+    "SUM(DISTINCT b) FILTER (WHERE s <> 'p') AS fb FROM ev GROUP BY k",
     "averaged": "SELECT k, AVG(DISTINCT b) AS ab, AVG(DISTINCT a) AS aa, MIN(DISTINCT a) AS ma, "
-                "COUNT(DISTINCT s) AS ds FROM ev GROUP BY k",
+    "COUNT(DISTINCT s) AS ds FROM ev GROUP BY k",
 }
 
 _DISTINCT_COLS = {
@@ -411,19 +495,55 @@ def _distinct_want(rows):
 
     everything = list(rows.values())
     return {
-        "multi": {(k, len(distinct(col(rs, 1))), len(distinct(col(rs, 2))), sum(distinct(col(rs, 2))),
-                   len(distinct(col(rs, 3))), len(rs), agg("SUM", col(rs, 1)), min(col(rs, 3)),
-                   max(col(rs, 2)), agg("AVG", col(rs, 4)), agg("SUM", col(rs, 4))): 1
-                  for k, rs in by_k.items()},
+        "multi": {
+            (
+                k,
+                len(distinct(col(rs, 1))),
+                len(distinct(col(rs, 2))),
+                sum(distinct(col(rs, 2))),
+                len(distinct(col(rs, 3))),
+                len(rs),
+                agg("SUM", col(rs, 1)),
+                min(col(rs, 3)),
+                max(col(rs, 2)),
+                agg("AVG", col(rs, 4)),
+                agg("SUM", col(rs, 4)),
+            ): 1
+            for k, rs in by_k.items()
+        },
         "two": {(len(distinct(col(everything, 1))), len(distinct(col(everything, 2)))): 1},
-        "mixed": {(len(distinct(col(everything, 1))), agg("SUM", distinct(col(everything, 2))),
-                   len(everything), agg("MAX", col(everything, 4))): 1},
-        "having": {(k, len(distinct(col(rs, 1))), len(distinct(col(rs, 2)))): 1 for k, rs in by_k.items()
-                   if len(distinct(col(rs, 1))) < len(distinct(col(rs, 2)))},
-        "filtered": {(k, len(distinct(r[1] for r in rs if r[2] > 1)), len(distinct(col(rs, 1))),
-                      agg("SUM", distinct(r[2] for r in rs if r[3] != "p"))): 1 for k, rs in by_k.items()},
-        "averaged": {(k, agg("AVG", distinct(col(rs, 2))), agg("AVG", distinct(col(rs, 1))),
-                      agg("MIN", col(rs, 1)), len(distinct(col(rs, 3)))): 1 for k, rs in by_k.items()},
+        "mixed": {
+            (
+                len(distinct(col(everything, 1))),
+                agg("SUM", distinct(col(everything, 2))),
+                len(everything),
+                agg("MAX", col(everything, 4)),
+            ): 1
+        },
+        "having": {
+            (k, len(distinct(col(rs, 1))), len(distinct(col(rs, 2)))): 1
+            for k, rs in by_k.items()
+            if len(distinct(col(rs, 1))) < len(distinct(col(rs, 2)))
+        },
+        "filtered": {
+            (
+                k,
+                len(distinct(r[1] for r in rs if r[2] > 1)),
+                len(distinct(col(rs, 1))),
+                agg("SUM", distinct(r[2] for r in rs if r[3] != "p")),
+            ): 1
+            for k, rs in by_k.items()
+        },
+        "averaged": {
+            (
+                k,
+                agg("AVG", distinct(col(rs, 2))),
+                agg("AVG", distinct(col(rs, 1))),
+                agg("MIN", col(rs, 1)),
+                len(distinct(col(rs, 3))),
+            ): 1
+            for k, rs in by_k.items()
+        },
     }
 
 
@@ -439,7 +559,8 @@ def test_distinct_aggregates_over_several_arguments_each_read_their_own_set(clie
     client.execute_sql(
         "CREATE TABLE ev (pk BIGINT NOT NULL PRIMARY KEY, k TEXT, a BIGINT, b BIGINT NOT NULL, "
         "s TEXT NOT NULL, f DOUBLE); "
-        + "; ".join(f"CREATE VIEW {name} AS {body}" for name, body in _DISTINCT_BODIES.items()))
+        + "; ".join(f"CREATE VIEW {name} AS {body}" for name, body in _DISTINCT_BODIES.items())
+    )
     assert bag(scanned(client, "two"), "da", "db") == {(0, 0): 1}
     assert bag(scanned(client, "mixed"), "da", "sb", "c", "mf") == {(0, None, 0, None): 1}
 
@@ -475,18 +596,17 @@ def test_a_compound_group_key_is_emitted_in_source_key_order(client):
         "CREATE VIEW g4 AS SELECT a, b, c, d, COUNT(*) AS n, MIN(v) AS lo, MAX(v) AS hi "
         "FROM t4 GROUP BY a, b, c, d; "
         "INSERT INTO t2 VALUES (1, 7, 100), (2, 8, 200), (3, 1, 300); "
-        f"INSERT INTO t4 VALUES {values(quads)}")
+        f"INSERT INTO t4 VALUES {values(quads)}"
+    )
 
-    assert bag(scanned(client, "perm"), "ka", "kb", "s") == {
-        (1, 7, 100): 1, (2, 8, 200): 1, (3, 1, 300): 1}
+    assert bag(scanned(client, "perm"), "ka", "kb", "s") == {(1, 7, 100): 1, (2, 8, 200): 1, (3, 1, 300): 1}
     # A `b > 1` mis-binding would keep (1,7) and (2,8) instead.
     assert bag(scanned(client, "hav"), "ka", "kb", "s") == {(2, 8, 200): 1, (3, 1, 300): 1}
 
     cols = ("a", "b", "c", "d", "n", "lo", "hi")
     assert bag(scanned(client, "g4"), *cols) == {(*q[:4], 1, q[4], q[4]): 1 for q in quads}
     client.execute_sql("DELETE FROM t4 WHERE a = 1 AND b = 1 AND c = 1 AND d = 2")
-    assert bag(scanned(client, "g4"), *cols) == {
-        (*q[:4], 1, q[4], q[4]): 1 for q in quads if q[3] != 2}
+    assert bag(scanned(client, "g4"), *cols) == {(*q[:4], 1, q[4], q[4]): 1 for q in quads if q[3] != 2}
 
 
 def _ln(x):
@@ -512,8 +632,7 @@ def _ieee(kind, f, xs):
 # (statement, table, {pk: (g, x)}). No group holds more than two irrational
 # finite terms of a sum, so the engine's summation order cannot move its bits.
 _NON_FINITE_CHURN = [
-    inserting("t", {1: (1, 1.0), 2: (1, 0.0), 3: (1, 4.0), 4: (2, -1.0), 5: (2, 16.0),
-                    6: (3, 4.0)}),
+    inserting("t", {1: (1, 1.0), 2: (1, 0.0), 3: (1, 4.0), 4: (2, -1.0), 5: (2, 16.0), 6: (3, 4.0)}),
     ("DELETE FROM t WHERE pk = 2", "t", {2: None}),
     ("DELETE FROM t WHERE pk = 4", "t", {4: None}),
     ("UPDATE t SET x = 0.0 WHERE pk = 5", "t", {5: (2, 0.0)}),
@@ -530,25 +649,25 @@ def test_a_float_sum_returns_to_finite_once_its_non_finite_rows_leave(client):
     and the sum of the rows left once it is retracted: a retraction never
     leaves `inf - inf` behind. `x * 1e308 * 10.0` overflows to the infinity of
     `x`'s sign. Held in a grouped view, a global view and an ad-hoc read."""
-    body = ("SELECT g, SUM(SQRT(x)) AS sq, SUM(LN(x)) AS l, AVG(LN(x)) AS al, "
-            "SUM(x * 1e308 * 10.0) AS o FROM t GROUP BY g")
+    body = (
+        "SELECT g, SUM(SQRT(x)) AS sq, SUM(LN(x)) AS l, AVG(LN(x)) AS al, SUM(x * 1e308 * 10.0) AS o FROM t GROUP BY g"
+    )
     client.execute_sql(
         "CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, g BIGINT NOT NULL, x DOUBLE NOT NULL); "
         f"CREATE VIEW grouped AS {body}; "
-        "CREATE VIEW global AS SELECT SUM(SQRT(x)) AS sq, AVG(x * 1e308 * 10.0) AS ao FROM t")
+        "CREATE VIEW global AS SELECT SUM(SQRT(x)) AS sq, AVG(x * 1e308 * 10.0) AS ao FROM t"
+    )
 
     rows = {}
     for sql in churn(client, {"t": rows}, _NON_FINITE_CHURN):
         want = {}
         for g, rs in groups(rows.values(), lambda r: r[0]).items():
             xs = [x for _, x in rs]
-            want[(g, _ieee("SUM", _sqrt, xs), _ieee("SUM", _ln, xs), _ieee("AVG", _ln, xs),
-                  _ieee("SUM", _ovf, xs))] = 1
+            want[(g, _ieee("SUM", _sqrt, xs), _ieee("SUM", _ln, xs), _ieee("AVG", _ln, xs), _ieee("SUM", _ovf, xs))] = 1
         assert bag(scanned(client, "grouped"), "g", "sq", "l", "al", "o") == want, sql
         assert bag(select_rows(client, body), "g", "sq", "l", "al", "o") == want, sql
         xs = [x for _, x in rows.values()]
-        assert bag(scanned(client, "global"), "sq", "ao") == {
-            (_ieee("SUM", _sqrt, xs), _ieee("AVG", _ovf, xs)): 1}, sql
+        assert bag(scanned(client, "global"), "sq", "ao") == {(_ieee("SUM", _sqrt, xs), _ieee("AVG", _ovf, xs)): 1}, sql
 
 
 def test_an_aggregate_filter_folds_only_the_rows_it_admits(client):
@@ -574,47 +693,78 @@ def test_an_aggregate_filter_folds_only_the_rows_it_admits(client):
         "CREATE VIEW global_f AS SELECT COUNT(*) FILTER (WHERE n > 2) AS cf, "
         "SUM(a) FILTER (WHERE n > 2) AS saf FROM t; "
         "CREATE VIEW win_f AS SELECT pk, SUM(a) FILTER (WHERE n > 2) OVER (PARTITION BY g) AS w, "
-        "COUNT(*) FILTER (WHERE n > 2) OVER (PARTITION BY g) AS wc FROM t")
+        "COUNT(*) FILTER (WHERE n > 2) OVER (PARTITION BY g) AS wc FROM t"
+    )
 
     def passes(r):
         return r[2] is not None and r[2] > 2
 
     rows = {}
-    for sql in churn(client, {"t": rows}, [
-        (None, {}),
-        inserting("t", {1: (1, 10, 5), 2: (1, 20, None), 3: (1, 30, 1), 4: (1, 10, 7),
-                        5: (2, 40, None), 6: (2, 60, 0), 7: (3, 70, 9), 8: (3, 80, 3)}),
-        # g=1's only MAX holder that passes leaves; g=3's `n` falls below the filter.
-        ("DELETE FROM t WHERE pk = 4", "t", {4: None}),
-        ("UPDATE t SET n = 2 WHERE pk = 8", "t", {8: (3, 80, 2)}),
-        # g=2's first passing row arrives, then leaves again.
-        inserting("t", {9: (2, 45, 4)}),
-        ("UPDATE t SET n = NULL WHERE pk = 9", "t", {9: (2, 45, None)}),
-        inserting("t", {10: (1, 10, 8)}),
-    ]):
+    for sql in churn(
+        client,
+        {"t": rows},
+        [
+            (None, {}),
+            inserting(
+                "t",
+                {
+                    1: (1, 10, 5),
+                    2: (1, 20, None),
+                    3: (1, 30, 1),
+                    4: (1, 10, 7),
+                    5: (2, 40, None),
+                    6: (2, 60, 0),
+                    7: (3, 70, 9),
+                    8: (3, 80, 3),
+                },
+            ),
+            # g=1's only MAX holder that passes leaves; g=3's `n` falls below the filter.
+            ("DELETE FROM t WHERE pk = 4", "t", {4: None}),
+            ("UPDATE t SET n = 2 WHERE pk = 8", "t", {8: (3, 80, 2)}),
+            # g=2's first passing row arrives, then leaves again.
+            inserting("t", {9: (2, 45, 4)}),
+            ("UPDATE t SET n = NULL WHERE pk = 9", "t", {9: (2, 45, None)}),
+            inserting("t", {10: (1, 10, 8)}),
+        ],
+    ):
         by_g = groups(([pk, *r] for pk, r in rows.items()), lambda r: r[1])
         want = {}
         for g, rs in by_g.items():
             rs = [tuple(r[1:]) for r in rs]
             fa = [r[1] for r in rs if passes(r)]
-            want[g] = (len(rs), len(fa), agg("SUM", [r[1] for r in rs]), agg("SUM", fa),
-                       agg("AVG", fa), agg("MIN", fa), agg("MAX", fa),
-                       agg("COUNT", [r[2] for r in rs if r[1] < 50]), len(set(fa)))
-        assert bag(scanned(client, "f"), "g", "c", "cf", "sa", "saf", "aaf", "lof", "hif",
-                   "cnf", "daf") == {(g, *v): 1 for g, v in want.items()}, sql
-        assert bag(select_rows(client, "SELECT g, COUNT(*) AS c, COUNT(*) FILTER (WHERE n > 2) AS cf, "
-                               "SUM(a) FILTER (WHERE n > 2) AS saf FROM t GROUP BY g"),
-                   "g", "c", "cf", "saf") == {(g, v[0], v[1], v[3]): 1 for g, v in want.items()}, sql
-        assert bag(scanned(client, "only_filtered"), "g", "saf") == \
-            {(g, v[3]): 1 for g, v in want.items()}, sql
-        assert bag(scanned(client, "having_f"), "g", "cf") == \
-            {(g, v[1]): 1 for g, v in want.items() if v[1] > 1}, sql
+            want[g] = (
+                len(rs),
+                len(fa),
+                agg("SUM", [r[1] for r in rs]),
+                agg("SUM", fa),
+                agg("AVG", fa),
+                agg("MIN", fa),
+                agg("MAX", fa),
+                agg("COUNT", [r[2] for r in rs if r[1] < 50]),
+                len(set(fa)),
+            )
+        assert bag(scanned(client, "f"), "g", "c", "cf", "sa", "saf", "aaf", "lof", "hif", "cnf", "daf") == {
+            (g, *v): 1 for g, v in want.items()
+        }, sql
+        assert bag(
+            select_rows(
+                client,
+                "SELECT g, COUNT(*) AS c, COUNT(*) FILTER (WHERE n > 2) AS cf, "
+                "SUM(a) FILTER (WHERE n > 2) AS saf FROM t GROUP BY g",
+            ),
+            "g",
+            "c",
+            "cf",
+            "saf",
+        ) == {(g, v[0], v[1], v[3]): 1 for g, v in want.items()}, sql
+        assert bag(scanned(client, "only_filtered"), "g", "saf") == {(g, v[3]): 1 for g, v in want.items()}, sql
+        assert bag(scanned(client, "having_f"), "g", "cf") == {(g, v[1]): 1 for g, v in want.items() if v[1] > 1}, sql
         every = [r[1] for r in rows.values() if passes(r)]
-        assert bag(scanned(client, "global_f"), "cf", "saf") == \
-            {(len(every), agg("SUM", every)): 1}, sql
+        assert bag(scanned(client, "global_f"), "cf", "saf") == {(len(every), agg("SUM", every)): 1}, sql
         win = {g: [r[1] for r in (tuple(x[1:]) for x in rs) if passes(r)] for g, rs in by_g.items()}
-        assert bag(scanned(client, "win_f"), "pk", "w", "wc") == \
-            {(pk, agg("SUM", win[r[0]]), len(win[r[0]])): 1 for pk, r in rows.items()}, sql
+        assert bag(scanned(client, "win_f"), "pk", "w", "wc") == {
+            (pk, agg("SUM", win[r[0]]), len(win[r[0]])): 1 for pk, r in rows.items()
+        }, sql
 
 
 def test_bool_and_or_fold_the_truth_of_every_surface(client):
@@ -637,48 +787,75 @@ def test_bool_and_or_fold_the_truth_of_every_surface(client):
         "CREATE VIEW hav AS SELECT g FROM t GROUP BY g HAVING BOOL_OR(n); "
         "CREATE VIEW sub AS SELECT g, (SELECT BOOL_AND(n) FROM t WHERE t.g = gs.g) AS an FROM gs; "
         "CREATE VIEW win AS SELECT pk, BOOL_AND(b) OVER (PARTITION BY g) AS wab, "
-        "BOOL_OR(n) OVER (PARTITION BY g ORDER BY pk) AS ron FROM t")
+        "BOOL_OR(n) OVER (PARTITION BY g ORDER BY pk) AS ron FROM t"
+    )
 
     rows = {}
-    for sql in churn(client, {"t": rows}, [
-        (None, {}),
-        inserting("t", {1: (1, True, True), 2: (1, True, None), 3: (1, False, False),
-                        4: (2, True, None), 5: (2, True, None), 6: (3, False, False),
-                        7: (3, False, True)}),
-        # g=1's one false `b` leaves, and with it its one non-NULL false `n`.
-        ("DELETE FROM t WHERE pk = 3", "t", {3: None}),
-        # g=3's one true `n` turns false.
-        ("UPDATE t SET n = FALSE WHERE pk = 7", "t", {7: (3, False, False)}),
-        # g=2's first non-NULL `n` arrives, then leaves again.
-        inserting("t", {8: (2, False, True)}),
-        ("UPDATE t SET n = NULL WHERE pk = 8", "t", {8: (2, False, None)}),
-        ("DELETE FROM t WHERE g = 3", "t", {6: None, 7: None}),
-        inserting("t", {9: (1, True, False)}),
-    ]):
+    for sql in churn(
+        client,
+        {"t": rows},
+        [
+            (None, {}),
+            inserting(
+                "t",
+                {
+                    1: (1, True, True),
+                    2: (1, True, None),
+                    3: (1, False, False),
+                    4: (2, True, None),
+                    5: (2, True, None),
+                    6: (3, False, False),
+                    7: (3, False, True),
+                },
+            ),
+            # g=1's one false `b` leaves, and with it its one non-NULL false `n`.
+            ("DELETE FROM t WHERE pk = 3", "t", {3: None}),
+            # g=3's one true `n` turns false.
+            ("UPDATE t SET n = FALSE WHERE pk = 7", "t", {7: (3, False, False)}),
+            # g=2's first non-NULL `n` arrives, then leaves again.
+            inserting("t", {8: (2, False, True)}),
+            ("UPDATE t SET n = NULL WHERE pk = 8", "t", {8: (2, False, None)}),
+            ("DELETE FROM t WHERE g = 3", "t", {6: None, 7: None}),
+            inserting("t", {9: (1, True, False)}),
+        ],
+    ):
         by_g = groups(([pk, *r] for pk, r in rows.items()), lambda r: r[1])
         want = {}
         for g, rs in by_g.items():
             bs, ns = [r[2] for r in rs], [r[3] for r in rs]
-            want[g] = (agg("BOOL_AND", bs), agg("BOOL_OR", bs), agg("BOOL_AND", ns),
-                       agg("BOOL_OR", ns), agg("BOOL_AND", [r[3] for r in rs if r[0] > 2]),
-                       agg("BOOL_OR", ns), len({v for v in ns if v is not None}), agg("COUNT", ns))
-        assert bag(scanned(client, "f"), "g", "ab", "ob", "an", "on_", "anf", "ond", "cdn", "cn") == \
-            {(g, *v): 1 for g, v in want.items()}, sql
-        assert bag(select_rows(client, "SELECT g, BOOL_AND(b) AS ab, BOOL_OR(n) AS on_ FROM t GROUP BY g"),
-                   "g", "ab", "on_") == {(g, v[0], v[3]): 1 for g, v in want.items()}, sql
-        assert bag(scanned(client, "glob"), "ab", "on_") == \
-            {(agg("BOOL_AND", [r[1] for r in rows.values()]),
-              agg("BOOL_OR", [r[2] for r in rows.values()])): 1}, sql
+            want[g] = (
+                agg("BOOL_AND", bs),
+                agg("BOOL_OR", bs),
+                agg("BOOL_AND", ns),
+                agg("BOOL_OR", ns),
+                agg("BOOL_AND", [r[3] for r in rs if r[0] > 2]),
+                agg("BOOL_OR", ns),
+                len({v for v in ns if v is not None}),
+                agg("COUNT", ns),
+            )
+        assert bag(scanned(client, "f"), "g", "ab", "ob", "an", "on_", "anf", "ond", "cdn", "cn") == {
+            (g, *v): 1 for g, v in want.items()
+        }, sql
+        assert bag(
+            select_rows(client, "SELECT g, BOOL_AND(b) AS ab, BOOL_OR(n) AS on_ FROM t GROUP BY g"), "g", "ab", "on_"
+        ) == {(g, v[0], v[3]): 1 for g, v in want.items()}, sql
+        assert bag(scanned(client, "glob"), "ab", "on_") == {
+            (agg("BOOL_AND", [r[1] for r in rows.values()]), agg("BOOL_OR", [r[2] for r in rows.values()])): 1
+        }, sql
         assert bag(scanned(client, "hav"), "g") == {(g,): 1 for g, v in want.items() if v[3]}, sql
-        assert bag(scanned(client, "sub"), "g", "an") == \
-            {(g, want[g][2] if g in want else None): 1 for g in (1, 2, 3, 4)}, sql
+        assert bag(scanned(client, "sub"), "g", "an") == {
+            (g, want[g][2] if g in want else None): 1 for g in (1, 2, 3, 4)
+        }, sql
         assert bag(scanned(client, "win"), "pk", "wab", "ron") == {
             (pk, want[r[0]][0], agg("BOOL_OR", [x[2] for p, x in rows.items() if x[0] == r[0] and p <= pk])): 1
-            for pk, r in rows.items()}, sql
+            for pk, r in rows.items()
+        }, sql
 
-    for bad, why in [("SELECT g, BOOL_AND(pk) FROM t GROUP BY g", "BOOL_AND: not supported on BIGINT"),
-                     ("SELECT g, BOOL_OR(pk) OVER (PARTITION BY g) FROM t", "BOOL_OR: not supported on BIGINT"),
-                     ("SELECT g, SUM(b) FROM t GROUP BY g", "SUM: not supported on BOOLEAN"),
-                     ("SELECT AVG(n) FROM t", "AVG: not supported on BOOLEAN")]:
+    for bad, why in [
+        ("SELECT g, BOOL_AND(pk) FROM t GROUP BY g", "BOOL_AND: not supported on BIGINT"),
+        ("SELECT g, BOOL_OR(pk) OVER (PARTITION BY g) FROM t", "BOOL_OR: not supported on BIGINT"),
+        ("SELECT g, SUM(b) FROM t GROUP BY g", "SUM: not supported on BOOLEAN"),
+        ("SELECT AVG(n) FROM t", "AVG: not supported on BOOLEAN"),
+    ]:
         with pytest.raises(gnitz.GnitzRefusedError, match=why):
             client.execute_sql(f"CREATE VIEW bad AS {bad}")

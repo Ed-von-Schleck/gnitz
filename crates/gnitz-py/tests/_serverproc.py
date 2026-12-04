@@ -21,6 +21,7 @@ preexec_fn runs after fork in a single-fork-safe context; we only invoke
 already-resolved libc + raw syscalls (no allocation-heavy work, no dlopen — libc
 is loaded at import time, before the fork).
 """
+
 import ctypes
 import os
 import re
@@ -32,7 +33,6 @@ import time
 
 import gnitz
 import pytest
-
 from _paths import REPO_ROOT
 
 # Every loop polling at this has its own deadline; the interval is granularity.
@@ -148,7 +148,8 @@ def await_group_exit(proc):
             return
         if time.monotonic() > deadline:
             raise RuntimeError(
-                f"server group {proc.pid} still running {_GROUP_EXIT_TIMEOUT_S}s after its master exited")
+                f"server group {proc.pid} still running {_GROUP_EXIT_TIMEOUT_S}s after its master exited"
+            )
         time.sleep(_READY_POLL_S)
 
 
@@ -158,7 +159,7 @@ def kill_group(proc):
     `start_new_session`, or this reaches the caller too."""
     try:
         os.killpg(proc.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
+    except ProcessLookupError, PermissionError:
         pass
     proc.wait()
     await_group_exit(proc)
@@ -170,9 +171,7 @@ def await_log(proc, read_log, marker, timeout):
     deadline = time.time() + timeout
     while time.time() < deadline:
         if proc.poll() is not None:
-            raise RuntimeError(
-                f"server exited rc={proc.returncode} before logging {marker!r}\n"
-                f"{read_log()[-4096:]}")
+            raise RuntimeError(f"server exited rc={proc.returncode} before logging {marker!r}\n{read_log()[-4096:]}")
         line = next((ln for ln in read_log().splitlines() if marker in ln), None)
         if line is not None:
             return line
@@ -251,11 +250,19 @@ def disk_usage(data_dir):
     for line in report.splitlines():
         f = line.split(maxsplit=8)
         if f and f[0].isdigit():
-            stores.append({
-                "relation": int(f[0]), "store": f[1], "level": f[2], "files": int(f[3]),
-                "skeletons": int(f[4]), "rows": int(f[5]), "bytes": int(f[6]),
-                "regions": f[8] if len(f) > 8 else "", "line": line,
-            })
+            stores.append(
+                {
+                    "relation": int(f[0]),
+                    "store": f[1],
+                    "level": f[2],
+                    "files": int(f[3]),
+                    "skeletons": int(f[4]),
+                    "rows": int(f[5]),
+                    "bytes": int(f[6]),
+                    "regions": f[8] if len(f) > 8 else "",
+                    "line": line,
+                }
+            )
     return report, stores
 
 
@@ -300,8 +307,8 @@ class ServerProc:
 
     def _popen(self, spawn_env, extra_args=()):
         env = server_env()
-        env.update(self.extra_env)     # config of this server, every boot
-        env.update(spawn_env or {})    # this boot only
+        env.update(self.extra_env)  # config of this server, every boot
+        env.update(spawn_env or {})  # this boot only
         # A `GNITZ_INJECT_*` var names a `#[cfg(debug_assertions)]` seam a release
         # build folds away, leaving the test asserting against an ordinary healthy
         # run. Read off the prefix here rather than at the call site, so no boot
@@ -314,10 +321,20 @@ class ServerProc:
         log = open(self.log_path, "ab")
         try:
             return subprocess.Popen(
-                [server_binary(), self.data_dir, self.sock_path, f"--workers={self.workers}",
-                 "--tls-listen=127.0.0.1:0", *self.extra_args, *extra_args],
-                stdout=log, stderr=log, env=env,
-                start_new_session=True, preexec_fn=server_preexec,
+                [
+                    server_binary(),
+                    self.data_dir,
+                    self.sock_path,
+                    f"--workers={self.workers}",
+                    "--tls-listen=127.0.0.1:0",
+                    *self.extra_args,
+                    *extra_args,
+                ],
+                stdout=log,
+                stderr=log,
+                env=env,
+                start_new_session=True,
+                preexec_fn=server_preexec,
             )
         finally:
             log.close()
@@ -365,8 +382,9 @@ class ServerProc:
             if rc is not None:
                 self.stop()
                 assert rc != 0, f"the boot exited cleanly\n{self.log_tail()}"
-                assert marker in self.log_text() or any(marker in t for t in self.worker_log_texts()), \
+                assert marker in self.log_text() or any(marker in t for t in self.worker_log_texts()), (
                     f"the boot died without logging {marker!r}, rc={rc}\n{self.log_tail()}"
+                )
                 return rc
             if gnitz._native.READY_LINE in self.log_text():
                 self.stop()
@@ -408,7 +426,7 @@ class ServerProc:
             self.proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             self.stop()
-            raise RuntimeError("server did not exit; expected an injected abort")
+            raise RuntimeError("server did not exit; expected an injected abort") from None
         await_group_exit(self.proc)
         rc = self.proc.returncode
         self.proc = None
@@ -465,7 +483,7 @@ class ServerProc:
                 with open(f"/proc/{name}/stat") as f:
                     ppid = int(f.read().rsplit(")", 1)[1].split()[1])
                 log = os.readlink(f"/proc/{name}/fd/1")
-            except (FileNotFoundError, ProcessLookupError, PermissionError, IndexError):
+            except FileNotFoundError, ProcessLookupError, PermissionError, IndexError:
                 continue
             m = re.search(r"worker_(\d+)\.log$", log)
             if ppid == self.proc.pid and m:
@@ -521,8 +539,8 @@ class ServerProc:
 # Deadlock ceilings, NOT performance budgets: a deadlock never completes, so any
 # finite ceiling catches it, and these are generous so a slow-but-completing run
 # never flakes. Tightening them to "speed up the tests" only reintroduces that.
-HANG_TIMEOUT = 180   # join ceiling for a group of threads
-START_TIMEOUT = 60   # thread waiting for the first concurrent write to land
+HANG_TIMEOUT = 180  # join ceiling for a group of threads
+START_TIMEOUT = 60  # thread waiting for the first concurrent write to land
 
 
 class _Spawned(threading.Thread):
@@ -531,7 +549,7 @@ class _Spawned(threading.Thread):
     def run(self):
         try:
             super().run()
-        except BaseException as e:  # noqa: BLE001 — re-raised by `join_or_fail`
+        except BaseException as e:  # re-raised by `join_or_fail`
             self.error = e
 
 

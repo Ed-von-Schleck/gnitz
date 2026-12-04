@@ -14,8 +14,8 @@ import glob
 import os
 import shutil
 
-import pytest
 import gnitz
+import pytest
 from _read import bag, scanned
 from _serverproc import RECOVERY_STAGES
 from _sql import insert
@@ -27,8 +27,7 @@ def _checkpoint_cut(srv):
     barrier runs a full checkpoint sequence."""
     srv.start()
     with gnitz.connect(srv.target) as conn:
-        conn.execute_sql(
-            "CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL)")
+        conn.execute_sql("CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL)")
         conn.execute_sql("CREATE VIEW v AS SELECT pk, val * 2 AS dbl FROM t")
     _tail(srv, range(1, 6))
     srv.stop_graceful()
@@ -54,14 +53,10 @@ def test_a_stream_fed_view_rebuilds_alone_and_counts_the_tail_once(own_server):
     too, ahead of the tick that brings it, would hold every tail row at weight 2."""
     own_server.start()
     with gnitz.connect(own_server.target) as conn:
-        conn.execute_sql(
-            "CREATE TABLE t (id BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL)")
-        conn.execute_sql(
-            "CREATE TABLE s (id BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL) "
-            "WITH (stream = true)")
+        conn.execute_sql("CREATE TABLE t (id BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL)")
+        conn.execute_sql("CREATE TABLE s (id BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL) WITH (stream = true)")
         conn.execute_sql("CREATE VIEW ok AS SELECT id, val FROM t")
-        conn.execute_sql(
-            "CREATE VIEW mixed AS SELECT id FROM t UNION ALL SELECT id FROM s")
+        conn.execute_sql("CREATE VIEW mixed AS SELECT id FROM t UNION ALL SELECT id FROM s")
     _tail(own_server, range(1, 6))
     own_server.restart(graceful=True)
     _tail(own_server, range(6, 11))
@@ -69,10 +64,8 @@ def test_a_stream_fed_view_rebuilds_alone_and_counts_the_tail_once(own_server):
     own_server.restart()
     assert own_server.rebuilt_view_count() == 1, "the stream-fed view alone rebuilds"
     with gnitz.connect(own_server.target) as conn:
-        assert bag(scanned(conn, "mixed"), "id") == {(k,): 1 for k in range(1, 11)}, \
-            "cut + tail, each row once"
-        assert bag(scanned(conn, "ok"), "id", "val") == {
-            (k, k * 10): 1 for k in range(1, 11)}
+        assert bag(scanned(conn, "mixed"), "id") == {(k,): 1 for k in range(1, 11)}, "cut + tail, each row once"
+        assert bag(scanned(conn, "ok"), "id", "val") == {(k, k * 10): 1 for k in range(1, 11)}
 
 
 @pytest.mark.parametrize("stage", RECOVERY_STAGES)
@@ -98,12 +91,11 @@ def test_a_crash_in_the_recovery_window_leaves_the_view_exact(tail, stage, own_s
         own_server.stop()
 
     own_server.start_expecting_exit(
-        f"injected recovery panic at {stage}",
-        extra_env={"GNITZ_INJECT_RECOVERY_PANIC": stage})
+        f"injected recovery panic at {stage}", extra_env={"GNITZ_INJECT_RECOVERY_PANIC": stage}
+    )
 
     own_server.start()
-    assert own_server.rebuilt_view_count() == int(tail), \
-        "a stale view must be rebuilt, and only a stale one"
+    assert own_server.rebuilt_view_count() == int(tail), "a stale view must be rebuilt, and only a stale one"
     _assert_doubled(own_server, keys, "a stale resume would show only the cut")
     _tail(own_server, range(11, 16))
     own_server.restart()
@@ -173,15 +165,15 @@ def test_a_checkpoint_cut_resumes_and_replays_only_the_tail(own_server):
     _tail(own_server, range(6, 11))
     _assert_doubled(own_server, range(1, 11), "the resumed view must keep ticking")
     own_server.restart()
-    assert own_server.rebuilt_view_count() == 0, \
-        "a valid checkpoint must be resumed and the tail replayed onto it"
+    assert own_server.rebuilt_view_count() == 0, "a valid checkpoint must be resumed and the tail replayed onto it"
     _assert_doubled(own_server, range(1, 11), "cut + tail, each row once")
     own_server.stop_graceful()
     restamped = _manifests(own_server)
     assert restamped.keys() == cut.keys()
     moved = {path for path in cut if restamped[path] != cut[path]}
-    assert any(path.startswith(f"_relations/{view_id}/") for path in moved), \
+    assert any(path.startswith(f"_relations/{view_id}/") for path in moved), (
         f"a replayed tail must restamp the view; rewritten: {sorted(moved)}"
+    )
 
 
 def test_a_checkpoint_with_no_push_behind_it_publishes_new_derived_state_resumably(own_server):
@@ -228,9 +220,7 @@ def test_a_replaced_view_resumes_with_its_new_body(own_server):
     serving the NEW body, and the retired id is gone rather than merely shadowed."""
     own_server.start()
     with gnitz.connect(own_server.target) as conn:
-        conn.execute_sql(
-            "CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, a BIGINT NOT NULL, "
-            "b BIGINT NOT NULL)")
+        conn.execute_sql("CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, a BIGINT NOT NULL, b BIGINT NOT NULL)")
         conn.execute_sql("INSERT INTO t VALUES (1, 10, 100)")
         conn.execute_sql("CREATE VIEW r AS SELECT pk, a FROM t")
         retired, _ = conn.resolve_table("r")
@@ -246,5 +236,4 @@ def test_a_replaced_view_resumes_with_its_new_body(own_server):
             conn.scan(retired, schema)
         assert bag(scanned(conn, "r"), "pk", "b") == {(1, 100): 1}, "must resume with the new body"
         conn.execute_sql("INSERT INTO t VALUES (2, 20, 200)")
-        assert bag(scanned(conn, "r"), "pk", "b") == {(1, 100): 1, (2, 200): 1}, \
-            "not maintained after the restart"
+        assert bag(scanned(conn, "r"), "pk", "b") == {(1, 100): 1, (2, 200): 1}, "not maintained after the restart"

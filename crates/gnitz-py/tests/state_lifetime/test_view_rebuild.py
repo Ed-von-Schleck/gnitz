@@ -14,8 +14,8 @@ anchored to its expected bag before the restart, so the before/after equality is
 the fact this file adds.
 """
 
-import pytest
 import gnitz
+import pytest
 from _read import bag, scanned
 from _serverproc import MULTI, TINY_SCAN_CHUNKS
 from _shapes import SHAPES, views_ddl
@@ -78,10 +78,10 @@ def test_every_view_shape_comes_back_with_the_same_zset(cut, own_server):
     if cut == "flushed":
         assert own_server.sal_checkpoints() > armed, (
             "no checkpoint fired during the build, so the base is still SAL-only "
-            "and this cut is the `tail` cut under another name")
+            "and this cut is the `tail` cut under another name"
+        )
 
-    live = {f"{shape}.{view}": want for shape, (_, _, views) in SHAPES.items()
-            for view, (_, _, want) in views.items()}
+    live = {f"{shape}.{view}": want for shape, (_, _, views) in SHAPES.items() for view, (_, _, want) in views.items()}
     assert before == live, "the pre-crash value is wrong"
 
     own_server.restart(graceful=graceful, workers=rebooted_at)
@@ -92,7 +92,8 @@ def test_every_view_shape_comes_back_with_the_same_zset(cut, own_server):
 
     diverged = {k: (before[k], after[k]) for k in before if before[k] != after[k]}
     assert not diverged, "views diverged across the restart:\n" + "\n".join(
-        f"  {k}: before={b} after={a}" for k, (b, a) in diverged.items())
+        f"  {k}: before={b} after={a}" for k, (b, a) in diverged.items()
+    )
 
 
 _CB_TABLES, _CB_ROWS, _CB_VIEWS = SHAPES["cluster_by_prefix"]
@@ -110,13 +111,17 @@ _TICKS = {
         "INSERT INTO a VALUES (1, 10); INSERT INTO b VALUES (2, 10)",
         "SELECT val FROM a UNION ALL SELECT val FROM b",
         {(10,): 2},
-        [("INSERT INTO a VALUES (3, 30); INSERT INTO b VALUES (4, 40)",
-          {(10,): 2, (30,): 1, (40,): 1})]),
+        [("INSERT INTO a VALUES (3, 30); INSERT INTO b VALUES (4, 40)", {(10,): 2, (30,): 1, (40,): 1})],
+    ),
     # An insert must land in the store the boot opened, not in one addressed by a
     # re-derived full-PK key.
     "cluster_by_prefix": (
-        _CB_TABLES, _CB_ROWS, _CB_BODY, _CB,
-        [(f"INSERT INTO cbt VALUES {values(_CB_MORE)}", _CB | dict.fromkeys(_CB_MORE, 1))]),
+        _CB_TABLES,
+        _CB_ROWS,
+        _CB_BODY,
+        _CB,
+        [(f"INSERT INTO cbt VALUES {values(_CB_MORE)}", _CB | dict.fromkeys(_CB_MORE, 1))],
+    ),
     # MIN/MAX keeps its value in an index of order-preserving images, one column
     # per arm the image has — a signed narrow int (sign-flipped), a full-width
     # unsigned (identity), both float widths (`total_cmp` order) — and must decode
@@ -131,27 +136,31 @@ _TICKS = {
         "SELECT grp, MIN(i32) AS i32_lo, MAX(i32) AS i32_hi, MIN(u64) AS u64_lo, MAX(u64) AS u64_hi, "
         "MIN(f32) AS f32_lo, MAX(f32) AS f32_hi, MIN(f64) AS f64_lo, MAX(f64) AS f64_hi FROM t GROUP BY grp",
         {(7, -2147483648, 100000, 1, 9223372036854775809, -2.25, 4.0, -2.25, 4.0): 1},
-        [("DELETE FROM t WHERE pk = 1",
-          {(7, 256, 100000, 256, 9223372036854775809, 1.5, 4.0, 1.5, 4.0): 1})]),
+        [("DELETE FROM t WHERE pk = 1", {(7, 256, 100000, 256, 9223372036854775809, 1.5, 4.0, 1.5, 4.0): 1})],
+    ),
     # The index below the cut must promote the next row into the window.
     "top_n": (
         "CREATE TABLE s (id BIGINT NOT NULL PRIMARY KEY, score BIGINT)",
         "INSERT INTO s VALUES (1, 10), (2, 30), (3, 20)",
         "SELECT id, score FROM s ORDER BY score DESC LIMIT 2",
         {(2, 30): 1, (3, 20): 1},
-        [("DELETE FROM s WHERE id = 2", {(3, 20): 1, (1, 10): 1})]),
+        [("DELETE FROM s WHERE id = 2", {(3, 20): 1, (1, 10): 1})],
+    ),
     # A window's index of every input row is its whole history: a new row ranks
     # behind the rows written before it, and a retraction moves the rows behind it.
     "window": (
         "CREATE TABLE s (id BIGINT NOT NULL PRIMARY KEY, grp BIGINT NOT NULL, score BIGINT NOT NULL)",
         "INSERT INTO s VALUES (1, 0, 10), (2, 0, 30), (3, 0, 20), (4, 1, 5)",
-        "SELECT id, RANK() OVER w AS r, SUM(score) OVER w AS s FROM s "
-        "WINDOW w AS (PARTITION BY grp ORDER BY score)",
+        "SELECT id, RANK() OVER w AS r, SUM(score) OVER w AS s FROM s WINDOW w AS (PARTITION BY grp ORDER BY score)",
         {(1, 1, 10): 1, (2, 3, 60): 1, (3, 2, 30): 1, (4, 1, 5): 1},
-        [("INSERT INTO s VALUES (5, 0, 25)",
-          {(1, 1, 10): 1, (2, 4, 85): 1, (3, 2, 30): 1, (4, 1, 5): 1, (5, 3, 55): 1}),
-         ("DELETE FROM s WHERE id = 1",
-          {(2, 3, 75): 1, (3, 1, 20): 1, (4, 1, 5): 1, (5, 2, 45): 1})]),
+        [
+            (
+                "INSERT INTO s VALUES (5, 0, 25)",
+                {(1, 1, 10): 1, (2, 4, 85): 1, (3, 2, 30): 1, (4, 1, 5): 1, (5, 3, 55): 1},
+            ),
+            ("DELETE FROM s WHERE id = 1", {(2, 3, 75): 1, (3, 1, 20): 1, (4, 1, 5): 1, (5, 2, 45): 1}),
+        ],
+    ),
     # Exactly one worker owns a global aggregate's row: emptying the input leaves
     # `n = 0` once — not no row, and not one per worker.
     "global_count": (
@@ -159,7 +168,8 @@ _TICKS = {
         f"INSERT INTO t VALUES {values((k, k) for k in range(24))}",
         "SELECT COUNT(*) AS n FROM t",
         {(24,): 1},
-        [("DELETE FROM t WHERE pk >= 0", {(0,): 1})]),
+        [("DELETE FROM t WHERE pk >= 0", {(0,): 1})],
+    ),
 }
 
 

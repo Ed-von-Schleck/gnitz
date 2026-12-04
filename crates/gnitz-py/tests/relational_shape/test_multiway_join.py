@@ -14,6 +14,7 @@ nothing reads being updated, an outer step whose null-fill sits inside a hidden
 segment, and a chain wide enough that pruning is what keeps it under the column
 cap.
 """
+
 from collections import Counter
 
 from _read import bag, scanned
@@ -68,7 +69,8 @@ def test_a_chain_resolves_every_relation_below_each_step(client):
         "FROM a FULL JOIN b ON a.k = b.id JOIN c ON a.k = c.id; "
         f"CREATE VIEW range_step AS SELECT a.id AS aid, c.id AS cid {ab} JOIN c ON a.v < c.k; "
         "CREATE VIEW residual AS SELECT a.id AS aid, c.v AS cv "
-        "FROM a JOIN b ON a.k = b.id AND a.p > b.q JOIN c ON a.v = c.id")
+        "FROM a JOIN b ON a.k = b.id AND a.p > b.q JOIN c ON a.v = c.id"
+    )
 
     state = {"a": {}, "b": {}, "c": {}}
     for sql in churn(client, state, _CHURN):
@@ -80,18 +82,23 @@ def test_a_chain_resolves_every_relation_below_each_step(client):
             assert bag(scanned(client, name), "aid", "cv") == direct, (sql, name)
         assert bag(scanned(client, "aliased"), "x") == Counter((i,) for i, _ in direct.elements()), sql
         assert bag(scanned(client, "deep"), "av", "bv", "cv") == Counter(
-            (a[i][1], bv, c[a[i][1]][1]) for i, (_, bv, _) in via_b.items()
-            if a[i][1] in c and c[a[i][1]][1] > 50), sql
+            (a[i][1], bv, c[a[i][1]][1]) for i, (_, bv, _) in via_b.items() if a[i][1] in c and c[a[i][1]][1] > 50
+        ), sql
         assert bag(scanned(client, "first_left"), "aid", "bid", "cv") == Counter(
-            (i, k if k in b else None, c[v][1]) for i, (k, v, *_) in a.items() if v in c), sql
+            (i, k if k in b else None, c[v][1]) for i, (k, v, *_) in a.items() if v in c
+        ), sql
         assert bag(scanned(client, "last_left"), "aid", "cid") == Counter(
-            (i, bk if bk in c else None) for i, (bk, *_) in via_b.items()), sql
+            (i, bk if bk in c else None) for i, (bk, *_) in via_b.items()
+        ), sql
         assert bag(scanned(client, "full_mid"), "ak", "bv", "cv") == Counter(
-            (k, b[k][1] if k in b else None, c[k][1]) for k, *_ in a.values() if k in c), sql
+            (k, b[k][1] if k in b else None, c[k][1]) for k, *_ in a.values() if k in c
+        ), sql
         assert bag(scanned(client, "range_step"), "aid", "cid") == Counter(
-            (i, ci) for i in via_b for ci, (ck, _) in c.items() if a[i][1] < ck), sql
+            (i, ci) for i in via_b for ci, (ck, _) in c.items() if a[i][1] < ck
+        ), sql
         assert bag(scanned(client, "residual"), "aid", "cv") == Counter(
-            (i, c[a[i][1]][1]) for i, (_, _, q) in via_b.items() if a[i][2] > q and a[i][1] in c), sql
+            (i, c[a[i][1]][1]) for i, (_, _, q) in via_b.items() if a[i][2] > q and a[i][1] in c
+        ), sql
 
 
 def test_a_deep_or_wide_chain_compiles_and_maintains(client):
@@ -104,16 +111,23 @@ def test_a_deep_or_wide_chain_compiles_and_maintains(client):
     zeros = ", ".join("0" for _ in range(16))
     joins = " ".join(f"JOIN t{i} ON t{i - 1}.k = t{i}.id" for i in range(1, n))
     client.execute_sql(
-        "; ".join(f"CREATE TABLE t{i} (id BIGINT NOT NULL PRIMARY KEY, k BIGINT NOT NULL, "
-                  "v BIGINT NOT NULL)" for i in range(n)) + "; "
+        "; ".join(
+            f"CREATE TABLE t{i} (id BIGINT NOT NULL PRIMARY KEY, k BIGINT NOT NULL, v BIGINT NOT NULL)"
+            for i in range(n)
+        )
+        + "; "
         f"CREATE VIEW deep AS SELECT t0.id AS x, t{n - 1}.v AS y FROM t0 {joins}; "
-        + "; ".join(f"CREATE TABLE {t} (id BIGINT NOT NULL PRIMARY KEY, {key} BIGINT NOT NULL, {pads})"
-                    for t, key in (("wa", "k1"), ("wb", "k2"), ("wc", "k3"), ("wd", "val"))) + "; "
+        + "; ".join(
+            f"CREATE TABLE {t} (id BIGINT NOT NULL PRIMARY KEY, {key} BIGINT NOT NULL, {pads})"
+            for t, key in (("wa", "k1"), ("wb", "k2"), ("wc", "k3"), ("wd", "val"))
+        )
+        + "; "
         "CREATE VIEW wide AS SELECT wa.id AS aid, wd.val AS dval FROM wa JOIN wb ON wa.k1 = wb.id "
         "JOIN wc ON wb.k2 = wc.id JOIN wd ON wc.k3 = wd.id; "
         + "; ".join(f"INSERT INTO t{i} VALUES (1, {1 if i < n - 1 else 0}, {100 + i})" for i in range(n))
         + f"; INSERT INTO wd VALUES (30, 42, {zeros}); INSERT INTO wc VALUES (20, 30, {zeros}); "
-        f"INSERT INTO wb VALUES (10, 20, {zeros}); INSERT INTO wa VALUES (1, 10, {zeros})")
+        f"INSERT INTO wb VALUES (10, 20, {zeros}); INSERT INTO wa VALUES (1, 10, {zeros})"
+    )
     assert bag(scanned(client, "deep"), "x", "y") == {(1, 100 + n - 1): 1}
     assert bag(scanned(client, "wide"), "aid", "dval") == {(1, 42): 1}
 

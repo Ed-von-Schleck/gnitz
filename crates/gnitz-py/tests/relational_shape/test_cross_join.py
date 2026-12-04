@@ -12,6 +12,7 @@ W× duplication as correct.
 Run with GNITZ_WORKERS=4 — the broadcast and the trace's own-PK exchange are what
 keep the product from multiplying.
 """
+
 from _read import bag, scanned
 from _sql import churn, inserting
 
@@ -34,8 +35,11 @@ _LONG = "two-one-" + "x" * 40
 
 # (statement, table, {pk: row}); a `None` row deletes the pk.
 _CHURN = [
-    (f"INSERT INTO c VALUES (1, 1, 'one-one'), (1, 2, 'one-two'), (2, 1, '{_LONG}')",
-     "c", {(1, 1): "one-one", (1, 2): "one-two", (2, 1): _LONG}),
+    (
+        f"INSERT INTO c VALUES (1, 1, 'one-one'), (1, 2, 'one-two'), (2, 1, '{_LONG}')",
+        "c",
+        {(1, 1): "one-one", (1, 2): "one-two", (2, 1): _LONG},
+    ),
     inserting("t", {1: 1, 2: 2, 3: 0}),
     inserting("u", {10: 0, 20: 1}),
     inserting("t", {4: 4}),
@@ -61,15 +65,19 @@ def test_each_delta_adds_or_retracts_exactly_its_pairs(client):
         "CREATE TABLE t (id BIGINT NOT NULL PRIMARY KEY, v BIGINT NOT NULL); "
         "CREATE TABLE u (id BIGINT NOT NULL PRIMARY KEY, w BIGINT NOT NULL); "
         "CREATE TABLE c (a BIGINT NOT NULL, b BIGINT NOT NULL, s TEXT NOT NULL, PRIMARY KEY (a, b)); "
-        + "; ".join(f"CREATE VIEW {n} AS SELECT t.id AS tid, t.v AS tv, u.id AS uid, u.w AS uw {body}"
-                    for n, (body, _) in _SPELLINGS.items()) + "; "
+        + "; ".join(
+            f"CREATE VIEW {n} AS SELECT t.id AS tid, t.v AS tv, u.id AS uid, u.w AS uw {body}"
+            for n, (body, _) in _SPELLINGS.items()
+        )
+        + "; "
         "CREATE VIEW sq AS SELECT x.id AS xid, y.id AS yid FROM t x, t y; "
         "CREATE VIEW offdiag AS SELECT x.id AS xid, y.id AS yid FROM t x CROSS JOIN t y "
         "WHERE x.id <> y.id; "
         "CREATE VIEW tri AS SELECT t.id AS tid, u.id AS uid, c.a AS ca, c.b AS cb FROM t, u, c; "
         "CREATE VIEW star AS SELECT * FROM c CROSS JOIN u; "
         "CREATE VIEW x AS SELECT t.id AS tid, u.w AS uw FROM t CROSS JOIN u; "
-        "CREATE VIEW g AS SELECT tid, COUNT(*) AS n, SUM(uw) AS s FROM x GROUP BY tid")
+        "CREATE VIEW g AS SELECT tid, COUNT(*) AS n, SUM(uw) AS s FROM x GROUP BY tid"
+    )
 
     state = {"t": {}, "u": {}, "c": {}}
     for sql in churn(client, state, _CHURN):
@@ -77,30 +85,40 @@ def test_each_delta_adds_or_retracts_exactly_its_pairs(client):
 
         for name, (_, admits) in _SPELLINGS.items():
             assert bag(scanned(client, name), "tid", "tv", "uid", "uw") == {
-                (ti, tv, ui, uw): 1 for ti, tv in t.items() for ui, uw in u.items()
-                if admits(tv, uw)}, (sql, name)
-        assert bag(scanned(client, "sq"), "xid", "yid") == \
-            {(x, y): 1 for x in t for y in t}, sql
-        assert bag(scanned(client, "offdiag"), "xid", "yid") == \
-            {(x, y): 1 for x in t for y in t if x != y}, sql
-        assert bag(scanned(client, "tri"), "tid", "uid", "ca", "cb") == \
-            {(ti, ui, a, b): 1 for ti in t for ui in u for a, b in c}, sql
+                (ti, tv, ui, uw): 1 for ti, tv in t.items() for ui, uw in u.items() if admits(tv, uw)
+            }, (sql, name)
+        assert bag(scanned(client, "sq"), "xid", "yid") == {(x, y): 1 for x in t for y in t}, sql
+        assert bag(scanned(client, "offdiag"), "xid", "yid") == {(x, y): 1 for x in t for y in t if x != y}, sql
+        assert bag(scanned(client, "tri"), "tid", "uid", "ca", "cb") == {
+            (ti, ui, a, b): 1 for ti in t for ui in u for a, b in c
+        }, sql
         assert bag(scanned(client, "star")) == {
-            (a, b, s, ui, uw): 1 for (a, b), s in c.items() for ui, uw in u.items()}, sql
+            (a, b, s, ui, uw): 1 for (a, b), s in c.items() for ui, uw in u.items()
+        }, sql
         assert bag(scanned(client, "g"), "tid", "n", "s") == (
-            {(ti, len(u), sum(u.values())): 1 for ti in t} if u else {}), sql
+            {(ti, len(u), sum(u.values())): 1 for ti in t} if u else {}
+        ), sql
 
 
 # view -> (body, its columns, its rows from (m, a, c)): `m` is b's MAX, None once
 # b is empty, `a` `{id: v}`, `c` a set of ids. The one-row side is the step's left
 # operand.
 _ONE_ROW_LEFT = {
-    "lx": ("SELECT s.m, a.id AS aid FROM (SELECT MAX(w) AS m FROM b) s CROSS JOIN a", ("m", "aid"),
-           lambda m, a, c: [(m, i) for i in a]),
-    "lr": ("SELECT s.m, a.id AS aid FROM (SELECT MAX(w) AS m FROM b) s JOIN a ON s.m > a.v", ("m", "aid"),
-           lambda m, a, c: [(m, i) for i, v in a.items() if m is not None and m > v]),
-    "l3": ("SELECT s.m, a.id AS aid, c.id AS cid FROM (SELECT MAX(w) AS m FROM b) s, a, c", ("m", "aid", "cid"),
-           lambda m, a, c: [(m, i, k) for i in a for k in c]),
+    "lx": (
+        "SELECT s.m, a.id AS aid FROM (SELECT MAX(w) AS m FROM b) s CROSS JOIN a",
+        ("m", "aid"),
+        lambda m, a, c: [(m, i) for i in a],
+    ),
+    "lr": (
+        "SELECT s.m, a.id AS aid FROM (SELECT MAX(w) AS m FROM b) s JOIN a ON s.m > a.v",
+        ("m", "aid"),
+        lambda m, a, c: [(m, i) for i, v in a.items() if m is not None and m > v],
+    ),
+    "l3": (
+        "SELECT s.m, a.id AS aid, c.id AS cid FROM (SELECT MAX(w) AS m FROM b) s, a, c",
+        ("m", "aid", "cid"),
+        lambda m, a, c: [(m, i, k) for i in a for k in c],
+    ),
 }
 
 
@@ -115,34 +133,39 @@ def test_a_one_row_left_side_pairs_each_row_once(client):
         "CREATE TABLE a (id BIGINT NOT NULL PRIMARY KEY, v BIGINT NOT NULL); "
         "CREATE TABLE b (id BIGINT NOT NULL PRIMARY KEY, w BIGINT NOT NULL); "
         "CREATE TABLE c (id BIGINT NOT NULL PRIMARY KEY, x BIGINT NOT NULL); "
-        + "; ".join(f"CREATE VIEW {n} AS {body}" for n, (body, _, _) in _ONE_ROW_LEFT.items()))
+        + "; ".join(f"CREATE VIEW {n} AS {body}" for n, (body, _, _) in _ONE_ROW_LEFT.items())
+    )
 
     def make_twins(client):
         client.execute_sql("; ".join(f"CREATE VIEW {n}_twin AS {body}" for n, (body, _, _) in _ONE_ROW_LEFT.items()))
 
     twins = False
     state = {"a": {}, "b": {}, "c": {}}
-    for sql in churn(client, state, [
-        (None, {}),
-        inserting("a", {1: 3, 2: 8, 3: 5, 4: 12, 5: 0}),
-        inserting("c", {10: 0, 20: 0}),
-        inserting("b", {1: 6, 2: 4}),
-        (make_twins, {}),
-        # The other side churns under a fixed aggregate.
-        inserting("a", {6: 1, 7: 20}),
-        ("DELETE FROM a WHERE id = 2", "a", {2: None}),
-        ("UPDATE a SET v = 2 WHERE id = 4", "a", {4: 2}),
-        # The aggregate's value moves up, then back down.
-        inserting("b", {3: 9}),
-        ("UPDATE b SET w = 1 WHERE id = 3", "b", {3: 1}),
-        ("DELETE FROM b WHERE id = 1", "b", {1: None}),
-        inserting("c", {30: 0}),
-        # Its source empties, then fills again.
-        ("DELETE FROM b", "b", {2: None, 3: None}),
-        inserting("a", {8: 4}),
-        inserting("b", {4: 7}),
-        ("DELETE FROM a WHERE id = 1 OR id = 7", "a", {1: None, 7: None}),
-    ]):
+    for sql in churn(
+        client,
+        state,
+        [
+            (None, {}),
+            inserting("a", {1: 3, 2: 8, 3: 5, 4: 12, 5: 0}),
+            inserting("c", {10: 0, 20: 0}),
+            inserting("b", {1: 6, 2: 4}),
+            (make_twins, {}),
+            # The other side churns under a fixed aggregate.
+            inserting("a", {6: 1, 7: 20}),
+            ("DELETE FROM a WHERE id = 2", "a", {2: None}),
+            ("UPDATE a SET v = 2 WHERE id = 4", "a", {4: 2}),
+            # The aggregate's value moves up, then back down.
+            inserting("b", {3: 9}),
+            ("UPDATE b SET w = 1 WHERE id = 3", "b", {3: 1}),
+            ("DELETE FROM b WHERE id = 1", "b", {1: None}),
+            inserting("c", {30: 0}),
+            # Its source empties, then fills again.
+            ("DELETE FROM b", "b", {2: None, 3: None}),
+            inserting("a", {8: 4}),
+            inserting("b", {4: 7}),
+            ("DELETE FROM a WHERE id = 1 OR id = 7", "a", {1: None, 7: None}),
+        ],
+    ):
         twins = twins or sql is make_twins
         b = state["b"]
         m = max(b.values()) if b else None

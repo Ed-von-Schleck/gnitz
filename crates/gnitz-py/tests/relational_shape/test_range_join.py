@@ -14,6 +14,7 @@ orientations are test_outer_join.py's.
 Run with GNITZ_WORKERS=4: the broadcast and the eq-prefix scatter both collapse
 to nothing at one worker.
 """
+
 import operator
 from collections import Counter
 
@@ -65,22 +66,26 @@ def test_a_range_join_is_the_product_its_predicate_admits_through_churn(client):
         f"CREATE VIEW band_x1 AS {x1} JOIN b ON d.k = b.k AND d.x1 <= b.y; "
         f"CREATE VIEW left_x1 AS {x1} LEFT JOIN b ON d.k = b.k AND d.x1 <= b.y; "
         f"CREATE VIEW pure_x1 AS {x1} JOIN b ON d.x1 < b.y; "
-        "CREATE VIEW per_a AS SELECT aid, COUNT(*) AS n FROM pure_lt GROUP BY aid")
+        "CREATE VIEW per_a AS SELECT aid, COUNT(*) AS n FROM pure_lt GROUP BY aid"
+    )
 
     state = {"a": {}, "b": {}}
     for sql in churn(client, state, _CHURN):
 
         def pairs(admits):
-            return [(ai, bi) for ai, ar in state["a"].items() for bi, br in state["b"].items()
-                    if admits(ar, br)]
+            return [(ai, bi) for ai, ar in state["a"].items() for bi, br in state["b"].items() if admits(ar, br)]
 
         for n, (_, f) in _PURE.items():
-            assert bag(scanned(client, f"pure_{n}"), "aid", "bid") == \
-                dict.fromkeys(pairs(lambda ar, br: f(ar[2], br[2])), 1), (sql, n)
+            assert bag(scanned(client, f"pure_{n}"), "aid", "bid") == dict.fromkeys(
+                pairs(lambda ar, br: f(ar[2], br[2])), 1
+            ), (sql, n)
         assert bag(scanned(client, "band"), "aid", "bid") == dict.fromkeys(
-            pairs(lambda ar, br: _EQ(ar[0], br[0]) and _LE(ar[2], br[2])), 1), sql
+            pairs(lambda ar, br: _EQ(ar[0], br[0]) and _LE(ar[2], br[2])), 1
+        ), sql
         assert bag(scanned(client, "band2"), "aid", "bid") == dict.fromkeys(
-            pairs(lambda ar, br: _EQ(ar[0], br[0]) and ar[1] == br[1] and _LE(ar[2], br[2])), 1), sql
+            pairs(lambda ar, br: _EQ(ar[0], br[0]) and ar[1] == br[1] and _LE(ar[2], br[2])), 1
+        ), sql
+
         def x1(ar):
             return None if ar[2] is None else ar[2] + 1
 
@@ -88,11 +93,14 @@ def test_a_range_join_is_the_product_its_predicate_admits_through_churn(client):
         assert bag(scanned(client, "band_x1"), "aid", "bid") == dict.fromkeys(band_x1, 1), sql
         matched = {ai for ai, _ in band_x1}
         assert bag(scanned(client, "left_x1"), "aid", "bid") == dict.fromkeys(
-            band_x1 + [(ai, None) for ai in state["a"] if ai not in matched], 1), sql
+            band_x1 + [(ai, None) for ai in state["a"] if ai not in matched], 1
+        ), sql
         assert bag(scanned(client, "pure_x1"), "aid", "bid") == dict.fromkeys(
-            pairs(lambda ar, br: _PURE["lt"][1](x1(ar), br[2])), 1), sql
+            pairs(lambda ar, br: _PURE["lt"][1](x1(ar), br[2])), 1
+        ), sql
         assert bag(scanned(client, "per_a"), "aid", "n") == dict.fromkeys(
-            Counter(ai for ai, _ in pairs(lambda ar, br: _PURE["lt"][1](ar[2], br[2]))).items(), 1), sql
+            Counter(ai for ai, _ in pairs(lambda ar, br: _PURE["lt"][1](ar[2], br[2]))).items(), 1
+        ), sql
 
 
 def test_the_pair_pk_is_the_source_keys_at_their_own_width(client):
@@ -111,15 +119,16 @@ def test_the_pair_pk_is_the_source_keys_at_their_own_width(client):
         f"INSERT INTO ra VALUES {values((x,) for x in range(1, 16))}; "
         f"INSERT INTO rb VALUES {values((y,) for y in range(5, 20))}; "
         f"INSERT INTO pa VALUES {values((i, i * 2, i * 7 % 19) for i in range(1, 13))}; "
-        f"INSERT INTO pb VALUES {values((i, i * 3, i * 5 % 19) for i in range(1, 13))}")
+        f"INSERT INTO pb VALUES {values((i, i * 3, i * 5 % 19) for i in range(1, 13))}"
+    )
     assert bag(scanned(client, "on_pk"), "aid", "bid") == {
-        (x, y): 1 for x in range(1, 16) for y in range(5, 20) if x < y}
+        (x, y): 1 for x in range(1, 16) for y in range(5, 20) if x < y
+    }
 
     def expect(b_ids):
         want = {(i, i * 2, j, j * 3): 1 for i in range(1, 13) for j in b_ids if i * 7 % 19 < j * 5 % 19}
         assert bag(scanned(client, "wide"), "ak1", "ak2", "bk1", "bk2") == want
-        assert bag(scanned(client, "wide", hidden=True),
-                   "_pair_pk_0", "_pair_pk_1", "_pair_pk_2", "_pair_pk_3") == want
+        assert bag(scanned(client, "wide", hidden=True), "_pair_pk_0", "_pair_pk_1", "_pair_pk_2", "_pair_pk_3") == want
 
     expect(range(1, 13))
     client.execute_sql("DELETE FROM pb WHERE k1 = 3 AND k2 = 9")

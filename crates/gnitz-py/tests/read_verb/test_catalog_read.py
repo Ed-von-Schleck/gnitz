@@ -14,7 +14,16 @@ def test_a_family_reads_as_the_scan_of_its_id(client):
     assert bag(rows(client, "SELECT table_id, name FROM _SYSTEM.Tables")) == want
     assert set(want.values()) == {1}
     assert {name for (tid, name) in want if tid < gnitz.FIRST_USER_TABLE_ID} == {
-        "schemas", "tables", "views", "columns", "indices", "circuits", "sequences", "clock", "storage"}
+        "schemas",
+        "tables",
+        "views",
+        "columns",
+        "indices",
+        "circuits",
+        "sequences",
+        "clock",
+        "storage",
+    }
 
 
 def test_a_family_takes_every_sink(client):
@@ -22,26 +31,28 @@ def test_a_family_takes_every_sink(client):
     client.execute_sql(
         "CREATE TABLE a (id BIGINT NOT NULL PRIMARY KEY, x BIGINT NOT NULL); "
         "CREATE TABLE b (id BIGINT NOT NULL PRIMARY KEY, x BIGINT NOT NULL, y BIGINT); "
-        "CREATE TABLE c (id BIGINT NOT NULL PRIMARY KEY)")
+        "CREATE TABLE c (id BIGINT NOT NULL PRIMARY KEY)"
+    )
     sid = schema_id(client)
     ids = {n: client.resolve_table(n)[0] for n in "abc"}
-    assert family(client, "tables", "name", where=f"schema_id = {sid}") == {
-        ("a",): 1, ("b",): 1, ("c",): 1}
-    assert family(client, "tables", "table_id", where=f"schema_id = {sid} AND name = 'b'") == {
-        (ids["b"],): 1}
+    assert family(client, "tables", "name", where=f"schema_id = {sid}") == {("a",): 1, ("b",): 1, ("c",): 1}
+    assert family(client, "tables", "table_id", where=f"schema_id = {sid} AND name = 'b'") == {(ids["b"],): 1}
     assert family(client, "columns", "col_idx", "name", where=f"owner_id = {ids['b']}") == {
-        (0, "id"): 1, (1, "x"): 1, (2, "y"): 1}
+        (0, "id"): 1,
+        (1, "x"): 1,
+        (2, "y"): 1,
+    }
     assert family(client, "schemas", "name", where=f"schema_id = {sid}") == {(client.schema,): 1}
 
     owners = ", ".join(str(i) for i in ids.values())
     assert bag(rows(client, f"SELECT COUNT(*) AS n FROM _system.tables WHERE schema_id = {sid}")) == {(3,): 1}
-    assert bag(rows(
-        client,
-        f"SELECT owner_id, COUNT(*) AS n FROM _system.columns WHERE owner_id IN ({owners}) GROUP BY owner_id",
-    )) == {(ids["a"], 2): 1, (ids["b"], 3): 1, (ids["c"], 1): 1}
-    top = rows(
-        client,
-        f"SELECT name FROM _system.tables WHERE schema_id = {sid} ORDER BY name DESC LIMIT 2")
+    assert bag(
+        rows(
+            client,
+            f"SELECT owner_id, COUNT(*) AS n FROM _system.columns WHERE owner_id IN ({owners}) GROUP BY owner_id",
+        )
+    ) == {(ids["a"], 2): 1, (ids["b"], 3): 1, (ids["c"], 1): 1}
+    top = rows(client, f"SELECT name FROM _system.tables WHERE schema_id = {sid} ORDER BY name DESC LIMIT 2")
     assert ordered(top, "name") == [(("c",), 1), (("b",), 1)]
 
 

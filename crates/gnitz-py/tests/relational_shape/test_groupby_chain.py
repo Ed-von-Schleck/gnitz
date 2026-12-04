@@ -14,6 +14,7 @@ Every assertion is a weighted bag: a chain that emitted a group twice, or left a
 retracted row behind at weight 0, would pass a row-set comparison. The outer-join
 form is test_outer_join.py's.
 """
+
 from operator import itemgetter
 
 import gnitz
@@ -72,9 +73,11 @@ def test_a_reduce_and_a_join_compose_in_either_order_through_churn(client):
         "CREATE TABLE customers (id BIGINT NOT NULL PRIMARY KEY, name TEXT NOT NULL, "
         "region BIGINT NOT NULL, amt BIGINT NOT NULL); "
         "CREATE TABLE zones (id BIGINT NOT NULL PRIMARY KEY, grp BIGINT NOT NULL); "
-        + "; ".join(f"CREATE VIEW {v}" for v in _VIEWS) + "; "
+        + "; ".join(f"CREATE VIEW {v}" for v in _VIEWS)
+        + "; "
         f"INSERT INTO customers VALUES {values((i, *r) for i, r in _CUSTOMERS.items())}; "
-        f"INSERT INTO zones VALUES {values(_ZONES.items())}")
+        f"INSERT INTO zones VALUES {values(_ZONES.items())}"
+    )
 
     state = {"orders": {}, "customers": dict(_CUSTOMERS)}
     for sql in churn(client, state, _CHURN):
@@ -84,21 +87,25 @@ def test_a_reduce_and_a_join_compose_in_either_order_through_churn(client):
 
         totals = grouped(orders.values(), lambda o: o[0], lambda o: o[1])
         assert bag(scanned(client, "cte_then_join"), "nm", "tot") == {
-            (customers[cid][0], t): 1 for cid, t in totals if cid in customers}, sql
+            (customers[cid][0], t): 1 for cid, t in totals if cid in customers
+        }, sql
         assert bag(scanned(client, "two_ctes"), "so", "sc") == {
-            (t, customers[cid][2]): 1 for cid, t in totals if cid in customers}, sql
+            (t, customers[cid][2]): 1 for cid, t in totals if cid in customers
+        }, sql
         assert bag(scanned(client, "by_region"), "reg", "total") == grouped(joined, region, amt), sql
         assert bag(scanned(client, "filtered"), "reg", "n", "s") == grouped(
-            [j for j in joined if j[1] > 40], region, lambda j: 1, amt), sql
+            [j for j in joined if j[1] > 40], region, lambda j: 1, amt
+        ), sql
         assert bag(scanned(client, "by_order_id"), "reg", "n") == grouped(
-            [j for j in joined if j[0] > 1], region, lambda j: 1), sql
+            [j for j in joined if j[0] > 1], region, lambda j: 1
+        ), sql
         assert bag(scanned(client, "global"), "s") == {(sum(j[1] for j in joined) if joined else None,): 1}, sql
         assert bag(scanned(client, "extremes"), "reg", "lo", "hi") == {
-            (r, min(map(amt, js)), max(map(amt, js))): 1 for r, js in groups(joined, region).items()}, sql
+            (r, min(map(amt, js)), max(map(amt, js))): 1 for r, js in groups(joined, region).items()
+        }, sql
         assert bag(scanned(client, "counted"), "n") == {(len(joined),): 1}, sql
         assert bag(scanned(client, "regions"), "reg") == {(region(j),): 1 for j in joined}, sql
-        assert bag(scanned(client, "star"), "grp", "total") == grouped(
-            joined, lambda j: _ZONES[region(j)], amt), sql
+        assert bag(scanned(client, "star"), "grp", "total") == grouped(joined, lambda j: _ZONES[region(j)], amt), sql
         assert bag(scanned(client, "star_distinct"), "grp") == {(_ZONES[region(j)],): 1 for j in joined}, sql
 
 
@@ -114,13 +121,12 @@ def test_a_reduce_over_a_fan_out_join_keeps_each_group_apart(client):
         "CREATE VIEW agg AS SELECT g, MIN(x) AS lo, MAX(y) AS hi, COUNT(*) AS c FROM j GROUP BY g; "
         "INSERT INTO fact VALUES (1), (2); "
         "INSERT INTO dim VALUES (1, 1, 10, 5, 100), (2, 1, 20, 7, 200), (3, 2, 10, 3, 50), "
-        "(4, 2, 20, 9, 300)")
-    assert bag(scanned(client, "agg"), "g", "lo", "hi", "c") == {
-        (10, 3, 100, 2): 1, (20, 7, 300, 2): 1}
+        "(4, 2, 20, 9, 300)"
+    )
+    assert bag(scanned(client, "agg"), "g", "lo", "hi", "c") == {(10, 3, 100, 2): 1, (20, 7, 300, 2): 1}
     # g=10's MIN holder goes: it recomputes to 5, never to g=20's smaller entry.
     client.execute_sql("DELETE FROM dim WHERE did = 3")
-    assert bag(scanned(client, "agg"), "g", "lo", "hi", "c") == {
-        (10, 5, 100, 1): 1, (20, 7, 300, 2): 1}
+    assert bag(scanned(client, "agg"), "g", "lo", "hi", "c") == {(10, 5, 100, 1): 1, (20, 7, 300, 2): 1}
 
 
 def test_a_computed_group_input_is_declared_as_the_value_it_computes(client):
@@ -133,20 +139,27 @@ def test_a_computed_group_input_is_declared_as_the_value_it_computes(client):
     which the view reads as NULL and the SELECT is refused."""
     client.execute_sql(
         "CREATE TABLE n (id BIGINT NOT NULL PRIMARY KEY, g BIGINT NOT NULL, q INT UNSIGNED NOT NULL, "
-        "i INT NOT NULL, x BIGINT NOT NULL)")
+        "i INT NOT NULL, x BIGINT NOT NULL)"
+    )
     bodies = {
         "neg_sum": ("SELECT g, SUM(-CAST(q AS BIGINT)) AS s FROM n GROUP BY g", ("g", "s")),
         "neg_key": ("SELECT -i AS k, COUNT(*) AS c FROM n GROUP BY -i", ("k", "c")),
         "real_sum": ("SELECT g, SUM(CAST(x AS REAL)) AS s FROM n GROUP BY g", ("g", "s")),
-        "narrow_key": ("SELECT CAST(x AS SMALLINT) AS k, COUNT(*) AS c FROM n GROUP BY CAST(x AS SMALLINT)",
-                       ("k", "c")),
+        "narrow_key": (
+            "SELECT CAST(x AS SMALLINT) AS k, COUNT(*) AS c FROM n GROUP BY CAST(x AS SMALLINT)",
+            ("k", "c"),
+        ),
     }
     for view, (body, _) in bodies.items():
         client.execute_sql(f"CREATE VIEW {view} AS {body}")
 
     ty = gnitz.TypeCode
-    for view, col, want in (("neg_sum", "s", ty.I64), ("neg_key", "k", ty.I32), ("real_sum", "s", ty.F64),
-                            ("narrow_key", "k", ty.I16)):
+    for view, col, want in (
+        ("neg_sum", "s", ty.I64),
+        ("neg_key", "k", ty.I32),
+        ("real_sum", "s", ty.F64),
+        ("narrow_key", "k", ty.I16),
+    ):
         assert declared(client, view)[col] == (want, 0), view
 
     def check(expected):
@@ -160,18 +173,22 @@ def test_a_computed_group_input_is_declared_as_the_value_it_computes(client):
                 assert got == bag(rows(client, body), *cols), view
 
     client.execute_sql(
-        "INSERT INTO n VALUES (1, 1, 4000000000, -2147483648, 5), (2, 1, 3, 7, 70000), "
-        "(3, 2, 10, -2147483648, -3)")
-    check({
-        "neg_sum": {(1, -4000000003): 1, (2, -10): 1},
-        "neg_key": {(None, 2): 1, (-7, 1): 1},
-        "real_sum": {(1, 70005.0): 1, (2, -3.0): 1},
-        "narrow_key": {(5, 1): 1, (None, 1): 1, (-3, 1): 1},
-    })
+        "INSERT INTO n VALUES (1, 1, 4000000000, -2147483648, 5), (2, 1, 3, 7, 70000), (3, 2, 10, -2147483648, -3)"
+    )
+    check(
+        {
+            "neg_sum": {(1, -4000000003): 1, (2, -10): 1},
+            "neg_key": {(None, 2): 1, (-7, 1): 1},
+            "real_sum": {(1, 70005.0): 1, (2, -3.0): 1},
+            "narrow_key": {(5, 1): 1, (None, 1): 1, (-3, 1): 1},
+        }
+    )
     client.execute_sql("DELETE FROM n WHERE id = 1")
-    check({
-        "neg_sum": {(1, -3): 1, (2, -10): 1},
-        "neg_key": {(None, 1): 1, (-7, 1): 1},
-        "real_sum": {(1, 70000.0): 1, (2, -3.0): 1},
-        "narrow_key": {(None, 1): 1, (-3, 1): 1},
-    })
+    check(
+        {
+            "neg_sum": {(1, -3): 1, (2, -10): 1},
+            "neg_key": {(None, 1): 1, (-7, 1): 1},
+            "real_sum": {(1, 70000.0): 1, (2, -3.0): 1},
+            "narrow_key": {(None, 1): 1, (-3, 1): 1},
+        }
+    )

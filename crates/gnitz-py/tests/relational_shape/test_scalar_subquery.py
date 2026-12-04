@@ -23,6 +23,7 @@ retracting the old leaves both present, which a value lookup would not see.
 
 Run with GNITZ_WORKERS=4 — a global reduce funnels, a grouped one exchanges.
 """
+
 import operator
 
 from _read import bag, scanned
@@ -46,8 +47,7 @@ _VIEWS = [
     "(SELECT SUM(w) FILTER (WHERE b.w > 5) FROM b WHERE b.k = a.k) AS s, "
     "(SELECT MAX(w) FILTER (WHERE w > 5) FROM b) AS g FROM a",
     f"at_least_two AS SELECT a.id FROM a WHERE {_COUNT} >= 2",
-    f"mixed AS SELECT a.id, CASE WHEN {_COUNT} > 0 THEN 1 ELSE 0 END AS hit FROM a "
-    f"WHERE a.v > 0 OR {_SUM} > 100",
+    f"mixed AS SELECT a.id, CASE WHEN {_COUNT} > 0 THEN 1 ELSE 0 END AS hit FROM a WHERE a.v > 0 OR {_SUM} > 100",
     # The inner relation is the outer one under another alias.
     "own_group AS SELECT a1.id FROM a a1 WHERE a1.v >= (SELECT SUM(a2.v) FROM a a2 WHERE a2.k = a1.k)",
     f"stacked AS SELECT a.id, {_SUM} AS sb, (SELECT SUM(x) FROM c WHERE c.k = a.k) AS sc FROM a",
@@ -129,8 +129,10 @@ def test_a_scalar_subquery_reads_its_groups_ground_value_through_churn(client):
         "CREATE TABLE c (id BIGINT NOT NULL PRIMARY KEY, k BIGINT NOT NULL, x BIGINT NOT NULL); "
         "CREATE TABLE d (id BIGINT NOT NULL PRIMARY KEY, y BIGINT); "
         "CREATE TABLE n (id BIGINT NOT NULL PRIMARY KEY, k BIGINT NOT NULL, i INT NOT NULL, f FLOAT NOT NULL); "
-        + "; ".join(f"CREATE VIEW {v}" for v in _VIEWS) + "; "
-        + f"INSERT INTO a VALUES {values((i, *r) for i, r in a.items())}")
+        + "; ".join(f"CREATE VIEW {v}" for v in _VIEWS)
+        + "; "
+        + f"INSERT INTO a VALUES {values((i, *r) for i, r in a.items())}"
+    )
 
     state = {"b": {}, "c": {}, "d": {}, "n": {}}
     for sql in churn(client, state, _CHURN):
@@ -144,36 +146,40 @@ def test_a_scalar_subquery_reads_its_groups_ground_value_through_churn(client):
             return {(i,): 1 for i, (k, v) in a.items() if keep(i, k, v)}
 
         assert bag(scanned(client, "proj"), "id", "c", "s", "mn", "mx", "av") == {
-            (i, *(agg(f, g) for f in ("COUNT", "SUM", "MIN", "MAX", "AVG"))): 1 for i, g in ws.items()}, sql
-        assert bag(scanned(client, "filtered"), "id", "c") == {
-            (i, sum(w > 5 for w in g)): 1 for i, g in ws.items()}, sql
+            (i, *(agg(f, g) for f in ("COUNT", "SUM", "MIN", "MAX", "AVG"))): 1 for i, g in ws.items()
+        }, sql
+        assert bag(scanned(client, "filtered"), "id", "c") == {(i, sum(w > 5 for w in g)): 1 for i, g in ws.items()}, (
+            sql
+        )
         big = {i: [w for w in g if w > 5] for i, g in ws.items()}
         assert bag(scanned(client, "agg_filter"), "id", "c", "s", "g") == {
-            (i, len(g), agg("SUM", g), max((w for w in every_w if w > 5), default=None)): 1
-            for i, g in big.items()}, sql
+            (i, len(g), agg("SUM", g), max((w for w in every_w if w > 5), default=None)): 1 for i, g in big.items()
+        }, sql
         assert bag(scanned(client, "at_least_two"), "id") == ids(lambda i, k, v: len(ws[i]) >= 2), sql
         assert bag(scanned(client, "mixed"), "id", "hit") == {
-            (i, int(bool(ws[i]))): 1 for i, (_, v) in a.items() if v > 0 or _GT(agg("SUM", ws[i]), 100)}, sql
+            (i, int(bool(ws[i]))): 1 for i, (_, v) in a.items() if v > 0 or _GT(agg("SUM", ws[i]), 100)
+        }, sql
         assert bag(scanned(client, "own_group"), "id") == ids(
-            lambda i, k, v: v >= sum(ov for ok, ov in a.values() if ok == k)), sql
+            lambda i, k, v: v >= sum(ov for ok, ov in a.values() if ok == k)
+        ), sql
         assert bag(scanned(client, "stacked"), "id", "sb", "sc") == {
-            (i, agg("SUM", ws[i]), agg("SUM", [x for ck, x in c.values() if ck == k])): 1
-            for i, (k, _) in a.items()}, sql
+            (i, agg("SUM", ws[i]), agg("SUM", [x for ck, x in c.values() if ck == k])): 1 for i, (k, _) in a.items()
+        }, sql
         assert bag(scanned(client, "coalesced"), "id", "c") == {(i, len(g)): 1 for i, g in ws.items()}, sql
         for name in ("not_null", "global_not_null"):
             assert bag(scanned(client, name), "id") == ids(lambda i, k, v: True), (sql, name)
         b_keys = {bk for bk, _ in b.values()}
         assert bag(scanned(client, "eq_any"), "id") == ids(lambda i, k, v: k in b_keys), sql
         assert bag(scanned(client, "ne_all"), "id") == ids(lambda i, k, v: k not in b_keys), sql
-        lt_any = lambda i, k, v: bool(ws[i]) and v < max(ws[i])  # noqa: E731
+        lt_any = lambda i, k, v: bool(ws[i]) and v < max(ws[i])
         assert bag(scanned(client, "lt_any"), "id") == ids(lt_any), sql
-        assert bag(scanned(client, "ge_all"), "id") == ids(
-            lambda i, k, v: not ws[i] or v >= max(ws[i])), sql
+        assert bag(scanned(client, "ge_all"), "id") == ids(lambda i, k, v: not ws[i] or v >= max(ws[i])), sql
         assert bag(scanned(client, "not_lt_any"), "id") == ids(lambda i, k, v: not lt_any(i, k, v)), sql
         for name in ("global_lt_any", "lt_max"):
             assert bag(scanned(client, name), "id") == ids(lambda i, k, v: _GT(top, v)), (sql, name)
         assert bag(scanned(client, "composed"), "id", "c") == {
-            (i, len(ws[i])): 1 for i, (_, v) in a.items() if _GT(top, v)}, sql
+            (i, len(ws[i])): 1 for i, (_, v) in a.items() if _GT(top, v)
+        }, sql
         assert bag(scanned(client, "eq_min"), "id") == ids(lambda i, k, v: _EQ(v, low)), sql
         assert bag(scanned(client, "eq_count"), "id") == ids(lambda i, k, v: v == len(b)), sql
         assert bag(scanned(client, "eq_sum"), "id") == ids(lambda i, k, v: _EQ(v, dsum)), sql
@@ -182,18 +188,19 @@ def test_a_scalar_subquery_reads_its_groups_ground_value_through_churn(client):
         assert bag(scanned(client, "ne_count"), "id") == ids(lambda i, k, v: v != len(b)), sql
         assert bag(scanned(client, "global_ge_all"), "id") == ids(lambda i, k, v: top is None or v >= top), sql
         assert bag(scanned(client, "not_global_lt_any"), "id") == ids(lambda i, k, v: not _GT(top, v)), sql
-        eq_all = lambda i, k, v: all(w == v for w in ws[i])  # noqa: E731
+        eq_all = lambda i, k, v: all(w == v for w in ws[i])
         assert bag(scanned(client, "eq_all"), "id") == ids(eq_all), sql
         assert bag(scanned(client, "ne_any"), "id") == ids(lambda i, k, v: not eq_all(i, k, v)), sql
-        global_eq_all = lambda i, k, v: all(bk == k for bk in b_keys)  # noqa: E731
+        global_eq_all = lambda i, k, v: all(bk == k for bk in b_keys)
         assert bag(scanned(client, "global_eq_all"), "id") == ids(global_eq_all), sql
-        assert bag(scanned(client, "not_global_eq_all"), "id") == ids(
-            lambda i, k, v: not global_eq_all(i, k, v)), sql
+        assert bag(scanned(client, "not_global_eq_all"), "id") == ids(lambda i, k, v: not global_eq_all(i, k, v)), sql
         assert bag(scanned(client, "avg_cmp"), "id") == ids(
-            lambda i, k, v: bool(every_w) and v < sum(every_w) / len(every_w)), sql
+            lambda i, k, v: bool(every_w) and v < sum(every_w) / len(every_w)
+        ), sql
         assert bag(scanned(client, "or_global"), "id") == ids(lambda i, k, v: v == 0 or _GT(v, low)), sql
         assert bag(scanned(client, "shifted"), "id") == ids(lambda i, k, v: _GT(top, v + 1)), sql
         ns = {i: [(ni, nf) for nk, ni, nf in state["n"].values() if nk == k] for i, (k, _) in a.items()}
         assert bag(scanned(client, "narrow"), "id", "mi", "mf") == {
             (i, max((ni for ni, _ in g), default=None), min((nf for _, nf in g), default=None)): 1
-            for i, g in ns.items()}, sql
+            for i, g in ns.items()
+        }, sql

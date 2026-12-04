@@ -46,7 +46,7 @@ INTEGRATION := --features gnitz-sql/integration --features gnitz-core/integratio
                --features gnitz-dump/integration --features gnitz-mirror/integration
 
 .PHONY: all help \
-        test rust-engine-test fmt fmt-check clippy check verify \
+        test rust-engine-test fmt fmt-check clippy check py-fmt py-lint verify \
         server release-server checked-server pyext pyext-release e2e e2e-tls e2e-release \
         e2e-checked e2e-debug e2e-follower release-test difftest \
         clean distclean \
@@ -88,7 +88,13 @@ clippy: ## Lint the workspace incl. integration tests; warnings are errors
 check: ## Fast type-check without producing binaries
 	cd crates && cargo check --workspace
 
-verify: fmt-check clippy test ## Pre-commit gate: format + lint + tests
+py-fmt: ## Format and auto-fix every Python file of the repo
+	cd crates/gnitz-py && uv run ruff format ../.. && uv run ruff check --fix ../..
+
+py-lint: ## Check Python formatting and lint without writing
+	cd crates/gnitz-py && uv run ruff format --check ../.. && uv run ruff check ../..
+
+verify: fmt-check clippy py-lint test ## Pre-commit gate: format + lint + tests
 
 # ---------------------------------------------------------------------------
 # Build & end-to-end

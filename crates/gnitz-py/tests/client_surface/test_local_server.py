@@ -14,7 +14,6 @@ from pathlib import Path
 
 import gnitz
 import pytest
-
 from _read import bag, reply, rows
 from _serverproc import server_binary, server_env
 
@@ -31,8 +30,7 @@ def server_bin(monkeypatch):
 
 @pytest.mark.parametrize("flag", ["--help", "-h"])
 def test_help_goes_to_stdout(flag):
-    out = subprocess.run([server_binary(), flag], capture_output=True, text=True,
-                         env=server_env(), timeout=30)
+    out = subprocess.run([server_binary(), flag], capture_output=True, text=True, env=server_env(), timeout=30)
     assert out.returncode == 0
     assert out.stdout.startswith("gnitz-server —")
     assert out.stderr == ""
@@ -123,7 +121,9 @@ def test_a_server_nothing_stopped_stops_as_the_interpreter_exits(server_bin):
     script = "import gnitz; print(gnitz.local_server().target)"
     out = subprocess.run(
         [sys.executable, "-c", script],
-        capture_output=True, text=True, check=True,
+        capture_output=True,
+        text=True,
+        check=True,
         env={**os.environ, "GNITZ_SERVER_BIN": server_bin},
     )
     target = out.stdout.strip()

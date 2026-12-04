@@ -1,8 +1,8 @@
 """A view that reaches a system family is rebuilt at every boot, and is then
 exact over the catalog the boot recovered."""
 
-import pytest
 import gnitz
+import pytest
 from _read import bag, rows, scanned
 from _serverproc import MULTI, RECOVERY_STAGES
 
@@ -14,15 +14,15 @@ CATALOG_VIEWS = 3
 def _setup(srv, workers=None):
     srv.start(workers=workers)
     with gnitz.connect(srv.target) as conn:
-        conn.execute_sql(
-            "CREATE TABLE notes (table_id BIGINT UNSIGNED NOT NULL PRIMARY KEY, owner BIGINT NOT NULL)")
+        conn.execute_sql("CREATE TABLE notes (table_id BIGINT UNSIGNED NOT NULL PRIMARY KEY, owner BIGINT NOT NULL)")
         conn.execute_sql(
             "CREATE VIEW cat AS SELECT table_id, name FROM _system.tables "
-            f"WHERE table_id >= {gnitz.FIRST_USER_TABLE_ID}")
+            f"WHERE table_id >= {gnitz.FIRST_USER_TABLE_ID}"
+        )
         conn.execute_sql("CREATE VIEW over AS SELECT COUNT(*) AS n FROM cat")
         conn.execute_sql(
-            "CREATE VIEW joined AS SELECT t.name, n.owner FROM _system.tables t "
-            "JOIN notes n ON t.table_id = n.table_id")
+            "CREATE VIEW joined AS SELECT t.name, n.owner FROM _system.tables t JOIN notes n ON t.table_id = n.table_id"
+        )
         conn.execute_sql("CREATE VIEW plain AS SELECT table_id, owner * 2 AS dbl FROM notes")
         _make(conn, ["a", "b"])
 
@@ -37,9 +37,9 @@ def _make(conn, names):
 def _assert_exact(srv, ctx):
     """Every view equals what its body reads now, each row at weight 1."""
     with gnitz.connect(srv.target) as conn:
-        tables = bag(rows(
-            conn,
-            f"SELECT table_id, name FROM _system.tables WHERE table_id >= {gnitz.FIRST_USER_TABLE_ID}"))
+        tables = bag(
+            rows(conn, f"SELECT table_id, name FROM _system.tables WHERE table_id >= {gnitz.FIRST_USER_TABLE_ID}")
+        )
         notes = bag(rows(conn, "SELECT table_id, owner FROM notes"))
         assert set(tables.values()) == {1} and set(notes.values()) == {1}, ctx
         assert bag(scanned(conn, "cat"), "table_id", "name") == tables, ctx
@@ -47,9 +47,9 @@ def _assert_exact(srv, ctx):
         names = {tid: name for (tid, name) in tables}
         # A note outlives a dropped table, and then joins nothing.
         assert bag(scanned(conn, "joined"), "name", "owner") == {
-            (names[tid], owner): 1 for (tid, owner) in notes if tid in names}, ctx
-        assert bag(scanned(conn, "plain"), "table_id", "dbl") == {
-            (tid, owner * 2): 1 for (tid, owner) in notes}, ctx
+            (names[tid], owner): 1 for (tid, owner) in notes if tid in names
+        }, ctx
+        assert bag(scanned(conn, "plain"), "table_id", "dbl") == {(tid, owner * 2): 1 for (tid, owner) in notes}, ctx
         return sorted(names.values())
 
 
@@ -77,7 +77,7 @@ def test_every_boot_rebuilds_the_catalog_views_over_the_whole_catalog(own_server
     with gnitz.connect(own_server.target) as conn:
         _make(conn, ["d"])
         conn.execute_sql(f"DROP TABLE {want[0]}")
-    assert _assert_exact(own_server, "live after the crash") == sorted(want[1:] + ["d"])
+    assert _assert_exact(own_server, "live after the crash") == sorted([*want[1:], "d"])
 
 
 @pytest.mark.parametrize("stage", RECOVERY_STAGES)
@@ -90,7 +90,8 @@ def test_a_crash_in_the_recovery_window_leaves_the_catalog_views_exact(stage, ow
     own_server.stop()
 
     own_server.start_expecting_exit(
-        f"injected recovery panic at {stage}", extra_env={"GNITZ_INJECT_RECOVERY_PANIC": stage})
+        f"injected recovery panic at {stage}", extra_env={"GNITZ_INJECT_RECOVERY_PANIC": stage}
+    )
 
     own_server.start()
     assert _assert_exact(own_server, f"after a crash at {stage}") == ["b", "c", "notes"]

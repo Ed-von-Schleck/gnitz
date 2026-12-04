@@ -18,16 +18,14 @@ two workers arrives twice at weight 1 — exactly what a botched re-slice or a
 duplicated replicated copy produces, and exactly what keying by PK would hide.
 """
 
-import pytest
 import gnitz
+import pytest
 from _read import bag, scanned
 from _sql import insert
 
 
 def _replicated_dim(conn):
-    conn.execute_sql(
-        "CREATE TABLE dim (pk BIGINT NOT NULL PRIMARY KEY, v BIGINT NOT NULL) "
-        "WITH (replicated = true)")
+    conn.execute_sql("CREATE TABLE dim (pk BIGINT NOT NULL PRIMARY KEY, v BIGINT NOT NULL) WITH (replicated = true)")
 
 
 def _join_over_dim(conn):
@@ -39,11 +37,8 @@ def _join_over_dim(conn):
     invisible to a plain SELECT. `fact JOIN dim` skips the exchange on both sides
     and cogroups against each worker's own `dim`, union-gathering the result, so a
     worker with an empty, stale or duplicated copy shows up in the weights."""
-    conn.execute_sql(
-        "CREATE TABLE fact (pk BIGINT NOT NULL PRIMARY KEY, dim_pk BIGINT NOT NULL)")
-    conn.execute_sql(
-        "CREATE VIEW j AS SELECT f.pk AS pk, d.v AS v "
-        "FROM fact f JOIN dim d ON f.dim_pk = d.pk")
+    conn.execute_sql("CREATE TABLE fact (pk BIGINT NOT NULL PRIMARY KEY, dim_pk BIGINT NOT NULL)")
+    conn.execute_sql("CREATE VIEW j AS SELECT f.pk AS pk, d.v AS v FROM fact f JOIN dim d ON f.dim_pk = d.pk")
 
 
 def _insert_pairs(conn, lo, hi):
@@ -73,7 +68,8 @@ def test_an_unflushed_tail_survives_a_worker_count_change(wrote, launched, own_s
     with gnitz.connect(own_server.target) as conn:
         conn.execute_sql(
             "CREATE TABLE t (a BIGINT NOT NULL, b BIGINT NOT NULL, "
-            "u BIGINT NOT NULL UNIQUE, PRIMARY KEY (a, b)) CLUSTER BY a")
+            "u BIGINT NOT NULL UNIQUE, PRIMARY KEY (a, b)) CLUSTER BY a"
+        )
         # A pinned key set — 20 distinct `a`, 10 `b` each — so a changed hash
         # fails loudly instead of silently degrading the partition spread.
         insert(conn, "t", [(a, b, a * 10 + b) for a, b in keys])
@@ -82,8 +78,7 @@ def test_an_unflushed_tail_survives_a_worker_count_change(wrote, launched, own_s
         conn.execute_sql("INSERT INTO t VALUES (7, 3, 73)")
 
     own_server.restart(workers=launched)
-    assert own_server.resliced(), \
-        "a restart at a changed worker count must replay every written slot"
+    assert own_server.resliced(), "a restart at a changed worker count must replay every written slot"
 
     with gnitz.connect(own_server.target) as conn:
         assert bag(scanned(conn, "t"), "a", "b") == {k: 1 for k in keys}
@@ -133,12 +128,10 @@ def test_every_rank_reads_a_current_replicated_copy_after_a_relayout(own_server)
     assert _joined(own_server) == want, "W=4: every fact must join its dim"
 
     own_server.restart(graceful=True, workers=3)
-    assert _joined(own_server) == want, \
-        "W=3: every surviving rank must read its own copy, mutation included"
+    assert _joined(own_server) == want, "W=3: every surviving rank must read its own copy, mutation included"
 
     own_server.restart(graceful=True, workers=4)
-    assert _joined(own_server) == want, \
-        "W=4 again: re-growing past a narrower run must boot and read every copy"
+    assert _joined(own_server) == want, "W=4 again: re-growing past a narrower run must boot and read every copy"
 
 
 def test_a_join_compiled_after_a_reboot_reaches_every_replicated_copy(own_server):

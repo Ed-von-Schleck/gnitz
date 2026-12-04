@@ -17,11 +17,10 @@ checkpoint too, so its DROPs live only in the SAL.
 import os
 import signal
 
-import pytest
 import gnitz
+import pytest
 from _paths import relation_dir
 from _read import bag, scanned
-
 
 _SEAM = {"GNITZ_INJECT_SAL_ZONE_PANIC": "ddl"}
 
@@ -30,8 +29,7 @@ _ABORTED = {
     "t": "CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL)",
     # An FK bundle: its COL_TAB rows must roll back with the TABLE_TAB row they
     # belong to.
-    "child": "CREATE TABLE child (cid BIGINT NOT NULL PRIMARY KEY, "
-             "pid BIGINT NOT NULL REFERENCES parent(id))",
+    "child": "CREATE TABLE child (cid BIGINT NOT NULL PRIMARY KEY, pid BIGINT NOT NULL REFERENCES parent(id))",
     "v": "CREATE VIEW v AS SELECT id FROM parent",
     # An inline UNIQUE folds an index into the same zone: the whole bundle
     # (COL_TAB + TABLE_TAB + IDX_TAB) must roll back together, never a committed
@@ -74,8 +72,7 @@ def test_an_aborted_ddl_leaves_no_durable_trace(own_server):
         with pytest.raises(gnitz.GnitzIntegrityError, match="Unique index violation"):
             conn.execute_sql("INSERT INTO u VALUES (2, 10)")
 
-        assert bag(scanned(conn, "parent"), "id") == {
-            (1,): 1, (2,): 1, (3,): 1}
+        assert bag(scanned(conn, "parent"), "id") == {(1,): 1, (2,): 1, (3,): 1}
         conn.execute_sql("DELETE FROM parent WHERE id = 1")
         conn.execute_sql("DROP TABLE parent")
 
@@ -138,18 +135,17 @@ def test_the_boot_sweep_reclaims_exactly_the_dropped_directories(own_server):
         dropped_tid, _ = conn.resolve_table("t")
         conn.execute_sql("DROP SCHEMA dropped CASCADE")
 
-    assert os.path.isdir(relation_dir(own_server.data_dir, a_tid)), \
+    assert os.path.isdir(relation_dir(own_server.data_dir, a_tid)), (
         "dropped a's dir waits for the sweep (still on disk) pre-crash"
+    )
 
     own_server.restart()
     with gnitz.connect(own_server.target) as conn:
         assert conn.resolve_table("b")[0] == b_tid
-        assert os.path.isdir(relation_dir(own_server.data_dir, b_tid)), \
-            "b's SAL-only-created dir must survive recovery"
+        assert os.path.isdir(relation_dir(own_server.data_dir, b_tid)), "b's SAL-only-created dir must survive recovery"
         conn.execute_sql("INSERT INTO b VALUES (1, 100)")
         assert bag(scanned(conn, "b"), "pk", "v") == {(1, 100): 1}
-        assert not os.path.exists(relation_dir(own_server.data_dir, a_tid)), \
-            "dropped a's dir must be reclaimed on boot"
+        assert not os.path.exists(relation_dir(own_server.data_dir, a_tid)), "dropped a's dir must be reclaimed on boot"
 
         with pytest.raises(gnitz.GnitzNotFoundError):
             conn.resolve_table("a")
@@ -157,5 +153,6 @@ def test_the_boot_sweep_reclaims_exactly_the_dropped_directories(own_server):
         with pytest.raises(gnitz.GnitzNotFoundError, match="schema"):
             conn.resolve_table("t")
 
-    assert not os.path.exists(relation_dir(own_server.data_dir, dropped_tid)), \
+    assert not os.path.exists(relation_dir(own_server.data_dir, dropped_tid)), (
         "the dropped schema's table dir must be gone"
+    )

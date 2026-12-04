@@ -27,11 +27,13 @@ _T = "CREATE TABLE t (id BIGINT NOT NULL PRIMARY KEY, d DATE, ts TIMESTAMP, amt 
 # Every calendar edge at once: a leap day, a month end at the last microsecond,
 # a Sunday in an ISO week belonging to the previous year beside a pre-epoch
 # instant half a second past a whole hour, and an all-NULL row.
-_SEED = ("INSERT INTO t VALUES "
-         "(1, DATE '2024-02-29', TIMESTAMP '2024-02-29 13:45:07', 10), "
-         "(2, DATE '2024-03-31', TIMESTAMP '2024-03-31 23:59:59.999999', 20), "
-         "(3, DATE '2021-01-03', TIMESTAMP '1969-12-31 23:00:00.5', 30), "
-         "(4, NULL, NULL, 40)")
+_SEED = (
+    "INSERT INTO t VALUES "
+    "(1, DATE '2024-02-29', TIMESTAMP '2024-02-29 13:45:07', 10), "
+    "(2, DATE '2024-03-31', TIMESTAMP '2024-03-31 23:59:59.999999', 20), "
+    "(3, DATE '2021-01-03', TIMESTAMP '1969-12-31 23:00:00.5', 30), "
+    "(4, NULL, NULL, 40)"
+)
 
 # Each function against its result type and its value on ids 1..4. Every one
 # propagates a NULL input rather than substituting the epoch.
@@ -53,20 +55,25 @@ _FUNCTIONS = {
     "EXTRACT(EPOCH FROM ts)": (I64, [1709214307, 1711929599, -3600, None]),
     # A month end truncates to the month's first day, not its last; the week
     # truncation of 2021-01-03 crosses a year boundary.
-    "DATE_TRUNC('month', d)": (DATE, [date(2024, 2, 1), date(2024, 3, 1), date(2021, 1, 1),
-                                      None]),
-    "DATE_TRUNC('week', d)": (DATE, [date(2024, 2, 26), date(2024, 3, 25), date(2020, 12, 28),
-                                     None]),
-    "DATE_TRUNC('hour', ts)": (TS, [datetime(2024, 2, 29, 13), datetime(2024, 3, 31, 23),
-                                    datetime(1969, 12, 31, 23), None]),
+    "DATE_TRUNC('month', d)": (DATE, [date(2024, 2, 1), date(2024, 3, 1), date(2021, 1, 1), None]),
+    "DATE_TRUNC('week', d)": (DATE, [date(2024, 2, 26), date(2024, 3, 25), date(2020, 12, 28), None]),
+    "DATE_TRUNC('hour', ts)": (
+        TS,
+        [datetime(2024, 2, 29, 13), datetime(2024, 3, 31, 23), datetime(1969, 12, 31, 23), None],
+    ),
     "CAST(ts AS DATE)": (DATE, [date(2024, 2, 29), date(2024, 3, 31), date(1969, 12, 31), None]),
-    "CAST(d AS TIMESTAMP)": (TS, [datetime(2024, 2, 29), datetime(2024, 3, 31),
-                                  datetime(2021, 1, 3), None]),
+    "CAST(d AS TIMESTAMP)": (TS, [datetime(2024, 2, 29), datetime(2024, 3, 31), datetime(2021, 1, 3), None]),
     "d + 1": (DATE, [date(2024, 3, 1), date(2024, 4, 1), date(2021, 1, 4), None]),
     "d - DATE '2024-01-01'": (I64, [59, 90, -1093, None]),
-    "ts - 1000000": (TS, [datetime(2024, 2, 29, 13, 45, 6),
-                          datetime(2024, 3, 31, 23, 59, 58, 999_999),
-                          datetime(1969, 12, 31, 22, 59, 59, 500_000), None]),
+    "ts - 1000000": (
+        TS,
+        [
+            datetime(2024, 2, 29, 13, 45, 6),
+            datetime(2024, 3, 31, 23, 59, 58, 999_999),
+            datetime(1969, 12, 31, 22, 59, 59, 500_000),
+            None,
+        ],
+    ),
     # A comparison parses its literal at the column's type, so a bare string and
     # a typed literal name the same value — a BETWEEN's two bounds included.
     "ts >= TIMESTAMP '2024-03-01 00:00:00' OR d < '2022-01-01'": (BOOL, [False, True, True, None]),
@@ -89,24 +96,27 @@ def test_a_truncation_used_as_a_group_key_maintains_its_buckets(client):
     client.execute_sql(
         "CREATE VIEW bym AS SELECT DATE_TRUNC('month', d) AS month, SUM(amt) AS total, "
         "MIN(ts) AS first_ts, MAX(d) AS last_d, COUNT(*) AS n "
-        "FROM t GROUP BY DATE_TRUNC('month', d)")
+        "FROM t GROUP BY DATE_TRUNC('month', d)"
+    )
     types = declared(client, "bym")
     assert (types["month"], types["first_ts"], types["last_d"]) == (DATE, TS, DATE)
 
     client.execute_sql(_SEED)
-    client.execute_sql(
-        "INSERT INTO t VALUES (5, DATE '2024-02-01', TIMESTAMP '2024-02-01 00:00:00', 5)")
+    client.execute_sql("INSERT INTO t VALUES (5, DATE '2024-02-01', TIMESTAMP '2024-02-01 00:00:00', 5)")
     cols = ("month", "total", "first_ts", "last_d", "n")
     unchanged = {
-        (date(2024, 3, 1), 20, datetime(2024, 3, 31, 23, 59, 59, 999_999),
-         date(2024, 3, 31), 1): 1,
+        (date(2024, 3, 1), 20, datetime(2024, 3, 31, 23, 59, 59, 999_999), date(2024, 3, 31), 1): 1,
         (date(2021, 1, 1), 30, datetime(1969, 12, 31, 23, 0, 0, 500_000), date(2021, 1, 3), 1): 1,
         (None, 40, None, None, 1): 1,
     }
     assert bag(scanned(client, "bym"), *cols) == {
-        (date(2024, 2, 1), 15, datetime(2024, 2, 1), date(2024, 2, 29), 2): 1, **unchanged}
+        (date(2024, 2, 1), 15, datetime(2024, 2, 1), date(2024, 2, 29), 2): 1,
+        **unchanged,
+    }
 
     # Retracting the February extremum re-derives that bucket from what is left.
     client.execute_sql("DELETE FROM t WHERE id = 1")
     assert bag(scanned(client, "bym"), *cols) == {
-        (date(2024, 2, 1), 5, datetime(2024, 2, 1), date(2024, 2, 1), 1): 1, **unchanged}
+        (date(2024, 2, 1), 5, datetime(2024, 2, 1), date(2024, 2, 1), 1): 1,
+        **unchanged,
+    }

@@ -24,7 +24,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 from harness.shards import Heap, read_shards  # noqa: E402
 
 FIRST_USER = 16
-BLOCK = 4096          # bytes per independently compressed heap block
+BLOCK = 4096  # bytes per independently compressed heap block
 
 
 def bits_for(n):
@@ -38,6 +38,7 @@ def packed(rows, bits):
 
 # -- integers ---------------------------------------------------------------
 
+
 def ints_of(data, rows):
     """A raw fixed-width region as unsigned little-endian integers (≤ 8 bytes)."""
     w = len(data) // rows
@@ -47,7 +48,7 @@ def ints_of(data, rows):
 def for_decode(data, rows):
     bw = (len(data) - 15) // rows
     ref = int.from_bytes(data[:8], "little")
-    cells = np.frombuffer(data[8:8 + rows * bw], dtype=np.uint8).reshape(rows, bw)
+    cells = np.frombuffer(data[8 : 8 + rows * bw], dtype=np.uint8).reshape(rows, bw)
     v = np.zeros(rows, dtype=np.uint64)
     for b in range(bw):
         v |= cells[:, b].astype(np.uint64) << np.uint64(8 * b)
@@ -66,12 +67,13 @@ def int_candidates(v, w, rows):
     zz = ((d << 1) ^ (d >> 63)).astype(np.uint64)
     total = 0
     for i in range(0, len(zz), 128):
-        total += 9 + packed(len(zz[i:i + 128]), int(zz[i:i + 128].max()).bit_length())
+        total += 9 + packed(len(zz[i : i + 128]), int(zz[i : i + 128].max()).bit_length())
     out["delta_bits"] = total + w
     return out
 
 
 # -- keys -------------------------------------------------------------------
+
 
 def pk_candidates(data, rows):
     w = len(data) // rows
@@ -90,13 +92,15 @@ def pk_candidates(data, rows):
     # Sorted keys as integers: block-wise bit-packed deltas with one full key per block.
     if w <= 8:
         pad = np.zeros((rows, 8), dtype=np.uint8)
-        pad[:, 8 - w:] = cells
+        pad[:, 8 - w :] = cells
         d = np.diff(pad.view(">u8").ravel().astype(np.uint64))
-        widths = [int(d[i:i + 127].max()).bit_length() for i in range(0, len(d), 128)]
+        widths = [int(d[i : i + 127].max()).bit_length() for i in range(0, len(d), 128)]
     else:
         ints = [int.from_bytes(bytes(c), "big") for c in cells]
-        widths = [max((b - a for a, b in zip(ints[i:i + 127], ints[i + 1:i + 128])), default=0).bit_length()
-                  for i in range(0, rows, 128)]
+        widths = [
+            max((b - a for a, b in zip(ints[i : i + 127], ints[i + 1 : i + 128], strict=False)), default=0).bit_length()
+            for i in range(0, rows, 128)
+        ]
     out["delta_bits_128"] = sum(w + 1 + packed(127, b) for b in widths)
     # Frame of reference per 8-byte key word and per 512-row block: a base and a width per word.
     at = np.arange(0, rows, 512)
@@ -105,7 +109,7 @@ def pk_candidates(data, rows):
     by_bytes = by_bits = 0
     for lo in range(0, w, 8):
         word = np.zeros((rows, 8), dtype=np.uint8)
-        word[:, 8 - min(8, w - lo):] = cells[:, lo:lo + 8]
+        word[:, 8 - min(8, w - lo) :] = cells[:, lo : lo + 8]
         v = word.view(">u8").ravel().astype(np.uint64)
         bits = span_bits(np.maximum.reduceat(v, at) - np.minimum.reduceat(v, at)).astype(np.int64)
         by_bytes += int((9 + n * ((bits + 7) // 8)).sum())
@@ -117,18 +121,19 @@ def pk_candidates(data, rows):
 
 # -- strings ----------------------------------------------------------------
 
+
 def string_cells(data, rows, heap):
     """Each cell's content, or None unless every cell reads as a German string."""
     if len(data) != rows * 16:
         return None
     out = []
     for i in range(rows):
-        cell = data[16 * i:16 * i + 16]
+        cell = data[16 * i : 16 * i + 16]
         n = int.from_bytes(cell[:4], "little")
         if n <= 12:
-            if any(cell[4 + n:]):
+            if any(cell[4 + n :]):
                 return None
-            out.append(cell[4:4 + n])
+            out.append(cell[4 : 4 + n])
         else:
             value = heap.value(int.from_bytes(cell[8:], "little"), n)
             if value is None or value[0][:4] != cell[4:8]:
@@ -139,7 +144,7 @@ def string_cells(data, rows, heap):
 
 def dict_cells(data, rows, heap):
     n = int.from_bytes(data[:8], "little")
-    entries = string_cells(data[8:8 + 16 * n], n, heap)
+    entries = string_cells(data[8 : 8 + 16 * n], n, heap)
     return entries, n
 
 
@@ -155,7 +160,7 @@ def seq_cells(data, rows, heap):
             value, heap_at = heap.value(heap_at, n) or (b"", heap_at + n)
             out.append(value)
         else:
-            out.append(data[pool_at:pool_at + n])
+            out.append(data[pool_at : pool_at + n])
             pool_at += n
     return out
 
@@ -163,10 +168,11 @@ def seq_cells(data, rows, heap):
 def block_zstd(blob, level=3, dictionary=None):
     """`blob` compressed in independent `BLOCK`-byte blocks, with a 4-byte offset per block."""
     kw = {"zstd_dict": dictionary} if dictionary else {}
-    return sum(len(zstd.compress(blob[i:i + BLOCK], level=level, **kw)) + 4 for i in range(0, len(blob), BLOCK))
+    return sum(len(zstd.compress(blob[i : i + BLOCK], level=level, **kw)) + 4 for i in range(0, len(blob), BLOCK))
 
 
 # -- one shard --------------------------------------------------------------
+
 
 def price_shard(shard, acc):
     """Add `shard`'s current bytes and each idea's saving to `acc`."""
@@ -176,7 +182,7 @@ def price_shard(shard, acc):
     acc["current"] += shard.size
     acc["overhead (header, directory, padding)"] += shard.overhead
     acc["filter"] += len(regions["filter"].data)
-    heap_from_raw = 0                     # heap bytes named by raw (undictionaried) cells
+    heap_from_raw = 0  # heap bytes named by raw (undictionaried) cells
     long_contents = []
 
     for r in shard.regions:
@@ -197,7 +203,8 @@ def price_shard(shard, acc):
                 npc = len(shard.regions) - 5
                 acc["null: one byte per 8 columns"] += n - rows * ((npc + 7) // 8)
                 acc["null: dictionary of bitmap words"] += n - min(
-                    n, 8 * len(np.unique(v)) + packed(rows, bits_for(len(np.unique(v)))))
+                    n, 8 * len(np.unique(v)) + packed(rows, bits_for(len(np.unique(v))))
+                )
                 cols = int(np.bitwise_or.reduce(v)).bit_count()
                 acc["null: one bit per nullable column"] += n - packed(rows, cols)
         elif r.role in ("blob", "filter"):
@@ -206,8 +213,9 @@ def price_shard(shard, acc):
             entries, d = dict_cells(r.data, rows, heap)
             # A dictionary of numbers reads as one of strings only by accident.
             if entries is not None:
-                acc["string dict: entries as length + bytes"] += sum(16 - (1 + (len(e) if len(e) <= 12 else 0))
-                                                                   for e in entries)
+                acc["string dict: entries as length + bytes"] += sum(
+                    16 - (1 + (len(e) if len(e) <= 12 else 0)) for e in entries
+                )
                 long_contents += [e for e in entries if len(e) > 12]
         elif r.encoding == "seq":
             long_contents += [c for c in seq_cells(r.data, rows, heap) if len(c) > 12]
@@ -257,7 +265,9 @@ def price_shard(shard, acc):
             try:
                 d = zstd.train_dict(sample, 16 << 10)
                 per_value = sum(len(zstd.compress(c, level=3, zstd_dict=d)) for c in long_contents[::7]) * 7
-                acc["heap: zstd-3 per value, 16 KiB trained dict"] += stored - min(per_value + len(d.dict_content), stored)
+                acc["heap: zstd-3 per value, 16 KiB trained dict"] += stored - min(
+                    per_value + len(d.dict_content), stored
+                )
             except zstd.ZstdError:
                 pass
 
@@ -274,7 +284,7 @@ def main():
         live = sum(rec["relations"].values())
         on_disk = {(s["relation"], s["store"]): s for s in rec["stores"]}
         # Rows a store holds past its relation's live rows: retractions and the rows they cancel.
-        for (rel, store), s in on_disk.items():
+        for (_rel, store), s in on_disk.items():
             # A relation the planner put under a view has no live count to hold its rows against.
             if store == "rows" and s["name"] in rec["relations"]:
                 extra = s["rows"] - rec["relations"][s["name"]]

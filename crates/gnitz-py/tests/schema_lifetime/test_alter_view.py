@@ -11,8 +11,8 @@ RESTRICT a dependent view imposes is `test_alter.py`'s; the output column
 aliases are `relational_shape/test_view_column_order.py`'s.
 """
 
-import pytest
 import gnitz
+import pytest
 from _catalog import family, schema_id
 from _feedviews import Subscriber
 from _read import bag, scanned
@@ -27,8 +27,7 @@ def _replaces(client, sql, name):
 
 def _budgets(client):
     """Each view of the schema's (name, capacity_bytes, delta_bytes)."""
-    return family(client, "views", "name", "capacity_bytes", "delta_bytes",
-                  where=f"schema_id = {schema_id(client)}")
+    return family(client, "views", "name", "capacity_bytes", "delta_bytes", where=f"schema_id = {schema_id(client)}")
 
 
 _DEFINITIONS = [  # (first, second, replaced)
@@ -54,8 +53,9 @@ def test_a_view_is_replaced_only_by_a_different_definition(client, base, verb):
     weights included, so the old body's rows left beside the new ones show."""
     for i, (first, _, _) in enumerate(_DEFINITIONS):
         client.execute_sql(f"CREATE VIEW v{i} AS {first}")
-    assert [_replaces(client, f"{verb} v{i} AS {second}", f"v{i}")
-            for i, (_, second, _) in enumerate(_DEFINITIONS)] == [r for *_, r in _DEFINITIONS]
+    assert [
+        _replaces(client, f"{verb} v{i} AS {second}", f"v{i}") for i, (_, second, _) in enumerate(_DEFINITIONS)
+    ] == [r for *_, r in _DEFINITIONS]
     client.execute_sql("; ".join(f"CREATE VIEW f{i} AS {second}" for i, (_, second, _) in enumerate(_DEFINITIONS)))
     client.execute_sql("INSERT INTO t VALUES (3, 30, 300)")
     for i, d in enumerate(_DEFINITIONS):
@@ -75,7 +75,8 @@ def test_the_with_clause_is_part_of_the_definition(client, base):
 
     client.execute_sql(
         "CREATE OR REPLACE VIEW bounded WITH (capacity = '4 MB') AS SELECT id, b FROM t; "
-        "CREATE OR REPLACE VIEW fed WITH (delta = '4 MB') AS SELECT id, b FROM t")
+        "CREATE OR REPLACE VIEW fed WITH (delta = '4 MB') AS SELECT id, b FROM t"
+    )
     assert _budgets(client) == {("bounded", 4 << 20, 0): 1, ("fed", 0, 4 << 20): 1}
     for name in ("bounded", "fed"):
         assert bag(scanned(client, name)) == {(1, 100): 1, (2, 200): 1}, name
@@ -90,8 +91,8 @@ def test_alter_view_keeps_the_standing_budget(client, base):
     keeps its own on the new body, and holds what that body selects."""
     body = "SELECT id, a FROM t"
     client.execute_sql(
-        f"CREATE VIEW bounded WITH (capacity = '4 MB') AS {body}; "
-        f"CREATE VIEW fed WITH (delta = '1 MB') AS {body}")
+        f"CREATE VIEW bounded WITH (capacity = '4 MB') AS {body}; CREATE VIEW fed WITH (delta = '1 MB') AS {body}"
+    )
     for name in ("bounded", "fed"):
         assert not _replaces(client, f"ALTER VIEW {name} AS {body}", name)
         assert _replaces(client, f"ALTER VIEW {name} AS SELECT id, b FROM t", name)
@@ -102,11 +103,15 @@ def test_alter_view_keeps_the_standing_budget(client, base):
 _FED = "VIEW v WITH (delta = '1 MB') AS SELECT id, a FROM t"
 
 
-@pytest.mark.parametrize("ddl, replaced", [
-    (f"CREATE OR REPLACE {_FED}", False),
-    (f"CREATE OR REPLACE {_FED} WHERE a > 0", True),
-    (f"DROP VIEW v; CREATE {_FED}", True),
-], ids=["unchanged", "changed", "drop-and-create"])
+@pytest.mark.parametrize(
+    "ddl, replaced",
+    [
+        (f"CREATE OR REPLACE {_FED}", False),
+        (f"CREATE OR REPLACE {_FED} WHERE a > 0", True),
+        (f"DROP VIEW v; CREATE {_FED}", True),
+    ],
+    ids=["unchanged", "changed", "drop-and-create"],
+)
 def test_a_feed_cursor_polls_on_exactly_when_the_view_is_kept(client, base, ddl, replaced):
     """Restating the standing definition replaces nothing: a feed cursor taken
     before it polls on. A replaced view takes a fresh id whose rounds come from
@@ -147,7 +152,8 @@ def test_a_renamed_source_leaves_the_definition_standing(client, base):
     """A definition records what it resolved to, not its text: restated over the
     renamed source's new names it is the same definition."""
     client.execute_sql(
-        "CREATE VIEW v AS SELECT id, a FROM t; ALTER TABLE t RENAME COLUMN a TO a_new; ALTER TABLE t RENAME TO u")
+        "CREATE VIEW v AS SELECT id, a FROM t; ALTER TABLE t RENAME COLUMN a TO a_new; ALTER TABLE t RENAME TO u"
+    )
     assert not _replaces(client, "CREATE OR REPLACE VIEW v AS SELECT id, a_new AS a FROM u", "v")
 
 
@@ -159,6 +165,7 @@ def test_one_text_read_in_another_schema_is_another_definition(other_client, cli
     other_client.execute_sql(
         "CREATE TABLE t (id BIGINT NOT NULL PRIMARY KEY, a BIGINT NOT NULL, b BIGINT NOT NULL); "
         f"CREATE OR REPLACE VIEW {client.schema}.v AS SELECT id, a FROM t; "
-        "INSERT INTO t VALUES (9, 90, 900)")
+        "INSERT INTO t VALUES (9, 90, 900)"
+    )
     assert client.resolve_table("v")[0] != before
     assert bag(scanned(client, "v")) == {(9, 90): 1}

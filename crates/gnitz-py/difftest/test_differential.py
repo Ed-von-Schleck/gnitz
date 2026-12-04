@@ -32,15 +32,13 @@ from collections import Counter
 from decimal import Decimal, localcontext
 from fractions import Fraction
 
-from hypothesis import strategies as st
-from hypothesis.stateful import RuleBasedStateMachine, initialize, precondition, rule, run_state_machine_as_test
-
-import gnitz
-
 import gen as G
+import gnitz
 from _replication import RETAIN, caught_up, follower_of, primary
 from _serverproc import SWEEP_ENV, ServerProc
 from engines import EngineError, GnitzEngine, norm_row, run_script, runs
+from hypothesis import strategies as st
+from hypothesis.stateful import RuleBasedStateMachine, initialize, precondition, rule, run_state_machine_as_test
 from report import STATS, GnitzFinding, HarnessFinding, write_repro
 from sqlast import INDEXABLE, Abstain, Relation, Write, output_columns, relations_of
 
@@ -53,6 +51,7 @@ def guarded(fn):
     final check over the wreck and bury the first failure under a second. A
     finding has saved its repro; Hypothesis ending the example (StopTest, a
     BaseException) is no failure."""
+
     @functools.wraps(fn)
     def wrapper(self, *args, **kwargs):
         try:
@@ -62,6 +61,7 @@ def guarded(fn):
                 self.save_repro(type(e).__name__)
             self.broken = True
             raise
+
     return wrapper
 
 
@@ -77,6 +77,7 @@ def _outcome(r) -> str:
 
 def _show(row) -> str:
     """A normalised row as SQL-ish text: a number exactly, to 20 digits."""
+
     def one(v):
         if isinstance(v, Fraction):
             if v.denominator == 1:
@@ -85,20 +86,24 @@ def _show(row) -> str:
                 ctx.prec = 20
                 return str(Decimal(v.numerator) / Decimal(v.denominator))
         return "NULL" if v is None else repr(v)
+
     return "(" + ", ".join(one(v) for v in row) + ")"
 
 
 def _diff(got, want) -> str:
     if isinstance(got, list):
-        return ("gnitz (in order):\n" + "\n".join(f"  {w} × {_show(r)}" for r, w in got[:20]) +
-                "\nreference (in order):\n" + "\n".join(f"  {w} × {_show(r)}" for r, w in want[:20]))
+        return (
+            "gnitz (in order):\n"
+            + "\n".join(f"  {w} × {_show(r)}" for r, w in got[:20])
+            + "\nreference (in order):\n"
+            + "\n".join(f"  {w} × {_show(r)}" for r, w in want[:20])
+        )
     keys = [k for k in {**got, **want} if got.get(k, 0) != want.get(k, 0)]
-    return "\n".join(f"  gnitz weight {got.get(k, 0)}, reference {want.get(k, 0)}: {_show(k)}"
-                     for k in keys[:20])
+    return "\n".join(f"  gnitz weight {got.get(k, 0)}, reference {want.get(k, 0)}: {_show(k)}" for k in keys[:20])
 
 
 class Differential(RuleBasedStateMachine):
-    cfg = None          # the session's Config, set by test_differential
+    cfg = None  # the session's Config, set by test_differential
 
     def __init__(self):
         super().__init__()
@@ -196,16 +201,22 @@ class Differential(RuleBasedStateMachine):
         first = answers[names[0]]
         for n in names[1:]:
             if not _same(answers[n], first):
-                self.finding(HarnessFinding, "references disagree:\n" + "\n".join(
-                    f"  {k}: {v[0]} {v[1] if v[0] == 'err' else v[1][:10]}" for k, v in answers.items()))
+                self.finding(
+                    HarnessFinding,
+                    "references disagree:\n"
+                    + "\n".join(f"  {k}: {v[0]} {v[1] if v[0] == 'err' else v[1][:10]}" for k, v in answers.items()),
+                )
         return answers.get("postgres", first)
 
     def judge(self, what: str, got, answers: dict):
         """gnitz accepted a write exactly when the reference did."""
         want = self.verdict(answers)
         if want is not None and want[0] != got[0]:
-            self.finding(GnitzFinding, f"{what}: {got[0]} in gnitz, {want[0]} in the reference\n"
-                                       f"  gnitz: {_outcome(got)}\n  reference: {_outcome(want)}")
+            self.finding(
+                GnitzFinding,
+                f"{what}: {got[0]} in gnitz, {want[0]} in the reference\n"
+                f"  gnitz: {_outcome(got)}\n  reference: {_outcome(want)}",
+            )
 
     def constrained_by(self, t: Relation) -> set[str]:
         """The tables a write to `t` reads to check its constraints: those its
@@ -231,8 +242,9 @@ class Differential(RuleBasedStateMachine):
         reads = {t.name} | self.constrained_by(t)
         self.judge("write", got, self.on_refs(step, lambda d: d.write(w), reads, {t.name}))
 
-    def compare(self, sql: str, render, reads: set[str], ordered: bool, what: str, refusable=False,
-                engine=None) -> bool:
+    def compare(
+        self, sql: str, render, reads: set[str], ordered: bool, what: str, refusable=False, engine=None
+    ) -> bool:
         """Read `sql` in gnitz — `engine`, the primary unless given — and
         `render` in the references and hold one to the other. A gnitz refusal
         is recorded when `refusable`, else a finding; returns whether gnitz
@@ -285,16 +297,17 @@ class Differential(RuleBasedStateMachine):
             if engine is self.follower and any(self.rels[s].kind == "stream" for s in rel.sources if s in self.rels):
                 continue
             sql = f"SELECT * FROM {rel.name}"
-            self.compare(sql, lambda d, sql=sql: sql, {rel.name} | rel.sources, False, rel.name + where,
-                         engine=engine)
+            self.compare(sql, lambda d, sql=sql: sql, {rel.name} | rel.sources, False, rel.name + where, engine=engine)
 
     def await_follower(self):
         """Wait for the follower to apply every write the primary acknowledged."""
         try:
             caught_up(self.gnitz.proc.target, self.follower.proc.target)
         except (AssertionError, gnitz.GnitzError) as e:
-            self.finding(GnitzFinding, f"the follower did not catch up: {e}\n--- follower log tail ---\n"
-                                       f"{self.follower.proc.log_tail()}")
+            self.finding(
+                GnitzFinding,
+                f"the follower did not catch up: {e}\n--- follower log tail ---\n{self.follower.proc.log_tail()}",
+            )
 
     # ── lifecycle ───────────────────────────────────────────────────────────
 
@@ -403,7 +416,9 @@ class Differential(RuleBasedStateMachine):
     @rule(data=st.data())
     @guarded
     def create_index(self, data):
-        t = data.draw(st.sampled_from([t for t in self.of_kind("table") if any(c.type in INDEXABLE for c in t.payload)]))
+        t = data.draw(
+            st.sampled_from([t for t in self.of_kind("table") if any(c.type in INDEXABLE for c in t.payload)])
+        )
         col = data.draw(st.sampled_from([c.name for c in t.payload if c.type in INDEXABLE]))
         if self.admitted(self.gd.create_index(self.fresh("ix"), t.name, col)) is not None:
             self.mutations += 1
@@ -432,8 +447,7 @@ class Differential(RuleBasedStateMachine):
         self.rels[name] = rel
 
     def droppable(self) -> list[Relation]:
-        return [v for v in self.of_kind("view")
-                if not any(v.name in r.sources for r in self.rels.values())]
+        return [v for v in self.of_kind("view") if not any(v.name in r.sources for r in self.rels.values())]
 
     @precondition(lambda self: self.droppable())
     @rule(data=st.data())
@@ -494,8 +508,10 @@ class Differential(RuleBasedStateMachine):
     def delete(self, data):
         t = data.draw(st.sampled_from(self.of_kind("table")))
         if data.draw(st.booleans()):
-            keys = tuple(tuple(G.value(data.draw, t.col(k).type, key=True) for k in t.pk)
-                         for _ in range(data.draw(st.integers(1, 3))))
+            keys = tuple(
+                tuple(G.value(data.draw, t.col(k).type, key=True) for k in t.pk)
+                for _ in range(data.draw(st.integers(1, 3)))
+            )
             self.write(Write("delete", t, rows=keys, push=True))
         else:
             g = G.Gen(data.draw, [])
@@ -519,8 +535,11 @@ class Differential(RuleBasedStateMachine):
             scope = [(None, c) for c in t.columns]
             if kind == "insert":
                 held = self.held_keys(t) | {self.key_of(t, r) for w in writes if w.table is t for r in w.rows}
-                rows = [r for r in G.rows(data.draw, t, data.draw(st.integers(1, 3)), distinct_keys=True)
-                        if self.key_of(t, r) not in held]
+                rows = [
+                    r
+                    for r in G.rows(data.draw, t, data.draw(st.integers(1, 3)), distinct_keys=True)
+                    if self.key_of(t, r) not in held
+                ]
                 if rows:
                     writes.append(Write("insert", t, tuple(rows)))
             elif kind == "update" and t.payload:
@@ -569,8 +588,14 @@ class Differential(RuleBasedStateMachine):
         rel = data.draw(st.sampled_from([r for r in self.rels.values() if r.kind != "stream"]))
         q, ordered = G.Gen(data.draw, []).adhoc(rel)
         STATS.adhoc_tried += 1
-        if self.compare(self.gd.query(q), lambda d: d.query(q), {rel.name} | rel.sources, ordered,
-                        f"plain SELECT over {rel.name}", refusable=True):
+        if self.compare(
+            self.gd.query(q),
+            lambda d: d.query(q),
+            {rel.name} | rel.sources,
+            ordered,
+            f"plain SELECT over {rel.name}",
+            refusable=True,
+        ):
             STATS.adhoc_admitted += 1
 
 

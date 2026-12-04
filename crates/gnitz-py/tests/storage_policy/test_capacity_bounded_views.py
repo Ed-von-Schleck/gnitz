@@ -19,8 +19,9 @@ What a `WITH (capacity = …)` clause *refuses*: the eligible-body rule is the
 engine's, tested in `crates/gnitz-sql/tests/engine/views.rs`. The leaf rule and
 the option grammar are the planner's, in `plan_view_rejections.rs`.
 """
-import pytest
+
 import gnitz
+import pytest
 from _feedviews import JOIN, LINEAR, base_tables, churn
 from _read import bag, reads_alike, scanned
 from _serverproc import disk_usage
@@ -172,7 +173,9 @@ def test_a_compound_uuid_pk_with_one_leading_value_reads_like_its_twin(swept, sw
         f"SELECT b, body FROM {{v}} WHERE a = '{tenant}' AND b = '00000000-0000-0000-0000-{i:012x}'"
         for i in (0, n // 2, n - 1)
     ]
-    reads_alike(c, "b_u", "p_u", [*lookups, "SELECT COUNT(*) AS n FROM {v}", "SELECT b FROM {v} ORDER BY b LIMIT 25"], key=None)
+    reads_alike(
+        c, "b_u", "p_u", [*lookups, "SELECT COUNT(*) AS n FROM {v}", "SELECT b FROM {v} ORDER BY b LIMIT 25"], key=None
+    )
 
 
 def test_a_bounded_join_over_a_stream_reads_like_its_twin(swept, swept_client):

@@ -10,14 +10,14 @@ and dict-and-`Row` result shapes, and the GIL.
 **Every correctness assertion is weight-exact, and every one of them asserts
 where the answer came from** (`_feedviews.agree`).
 """
+
 import threading
 
-import pytest
+import _childproc
 import gnitz
+import pytest
 from _feedviews import agree, churn, fed_view, mk_feed
 from _read import bag, ordered, rows
-import _childproc
-
 
 # ── the copy answers, and it is the copy that answers ───────────────────────
 
@@ -93,7 +93,7 @@ def test_read_your_writes_reads_this_clients_write_back(client, server, mirror_o
 
     churn(mirror, 61, 80)
     agree(mirror, client, q, local=False)
-    with pytest.raises(gnitz.GnitzMirrorBehindError, match="_local.even"):
+    with pytest.raises(gnitz.GnitzMirrorBehindError, match=r"_local\.even"):
         rows(mirror, "SELECT * FROM _local.even")
     mirror.sync()
     agree(mirror, client, q)
@@ -121,9 +121,11 @@ def test_a_transaction_refuses_a_copy_of_a_view_over_what_it_wrote(client, mirro
 
     for read in ("SELECT * FROM f", "SELECT * FROM _local.even"):
         mirror.execute_sql("BEGIN; INSERT INTO t VALUES (900, 900, 'x')")
-        with pytest.raises(gnitz.GnitzRefusedError,
-                           match=r"cannot read view '[^']*\.f' inside this transaction.*"
-                                 r"this transaction has written '[^']*\.t'"):
+        with pytest.raises(
+            gnitz.GnitzRefusedError,
+            match=r"cannot read view '[^']*\.f' inside this transaction.*"
+            r"this transaction has written '[^']*\.t'",
+        ):
             rows(mirror, read)
         with pytest.raises(gnitz.GnitzRefusedError, match="current transaction is aborted"):
             rows(mirror, "SELECT * FROM t")
@@ -284,10 +286,14 @@ def test_a_mirror_reads_a_view_of_another_schema_by_its_qualified_name(client, m
         rows(mirror, "SELECT * FROM f")
 
 
-@pytest.mark.parametrize("case,env", [
-    ("erase", {"GNITZ_INJECT_INGEST_APPLY_ERROR": "store"}),
-    ("panic", {"GNITZ_INJECT_MIRROR_INGEST_PANIC": "1"}),
-], ids=["storage-fault", "panicking-apply"])
+@pytest.mark.parametrize(
+    "case,env",
+    [
+        ("erase", {"GNITZ_INJECT_INGEST_APPLY_ERROR": "store"}),
+        ("panic", {"GNITZ_INJECT_MIRROR_INGEST_PANIC": "1"}),
+    ],
+    ids=["storage-fault", "panicking-apply"],
+)
 def test_a_fault_degrades_one_copy_and_the_process_lives(client, server, mirror_dir, case, env):
     """The host process surviving a fault is the whole reason the crate is safe
     to link into someone's application.
@@ -451,6 +457,5 @@ def test_a_mirror_call_releases_the_gil(client, mirror):
     assert poll_dropped_gil, "a poll must drop the GIL across its delta read"
     assert read_dropped_gil, "a mirrored read must drop the GIL across the engine scan"
     assert during_control == 0, (
-        f"a metadata getter answers out of memory, so it must never drop the GIL; "
-        f"got {during_control} increments"
+        f"a metadata getter answers out of memory, so it must never drop the GIL; got {during_control} increments"
     )

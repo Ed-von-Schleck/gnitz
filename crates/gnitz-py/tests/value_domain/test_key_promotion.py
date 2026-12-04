@@ -48,10 +48,20 @@ _PAIRS = [
     ("BOOLEAN", "BOOLEAN", [False, True]),
     ("DECIMAL(10, 2)", "DECIMAL(10, 2)", [Decimal("-0.50"), Decimal("0.00"), Decimal("0.10"), Decimal("12.50")]),
     ("DATE", "DATE", [date(1969, 12, 31), date(1970, 1, 1), date(2024, 2, 29)]),
-    ("TIMESTAMP", "TIMESTAMP", [datetime(1969, 12, 31, 23, 59, 59), datetime(1970, 1, 1),
-                                datetime(2024, 2, 29, 12, 0, 0, 1)]),
-    ("UUID", "UUID", ["00000000-0000-0000-0000-000000000000", "550e8400-e29b-41d4-a716-446655440000",
-                      "ffffffff-ffff-ffff-ffff-ffffffffffff"]),
+    (
+        "TIMESTAMP",
+        "TIMESTAMP",
+        [datetime(1969, 12, 31, 23, 59, 59), datetime(1970, 1, 1), datetime(2024, 2, 29, 12, 0, 0, 1)],
+    ),
+    (
+        "UUID",
+        "UUID",
+        [
+            "00000000-0000-0000-0000-000000000000",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "ffffffff-ffff-ffff-ffff-ffffffffffff",
+        ],
+    ),
     # Cross-sign, in both directions because the two sides reach the hash by
     # different routes. Keys sit above the unsigned side's signed midpoint,
     # where a missing zero-extension shows up.
@@ -74,8 +84,7 @@ def _spelled(vals):
 
 
 @pytest.mark.parametrize("cust_sql,ord_sql,keys", _PAIRS, ids=_ids(_PAIRS))
-def test_a_join_matches_every_key_across_the_two_declared_types(
-        client, cust_sql, ord_sql, keys):
+def test_a_join_matches_every_key_across_the_two_declared_types(client, cust_sql, ord_sql, keys):
     """`customers.id` is a PRIMARY KEY (routed as the key region); `orders.cid`
     is a plain column (routed by the key the exchange builds). Every order must
     reach its own customer, so the tag pairing is asserted rather than the row
@@ -86,7 +95,8 @@ def test_a_join_matches_every_key_across_the_two_declared_types(
         f"CREATE TABLE customers (id {cust_sql} NOT NULL PRIMARY KEY, tag BIGINT NOT NULL); "
         f"CREATE TABLE orders (id BIGINT NOT NULL PRIMARY KEY, cid {ord_sql} NOT NULL); "
         "CREATE VIEW v AS SELECT orders.id AS oid, customers.tag AS tag "
-        "FROM orders JOIN customers ON orders.cid = customers.id")
+        "FROM orders JOIN customers ON orders.cid = customers.id"
+    )
     insert(client, "customers", [(k, 1000 + i) for i, k in enumerate(keys)])
     insert(client, "orders", list(enumerate(keys)))
 
@@ -115,24 +125,22 @@ _GROUP_KEYS = [
 ]
 
 
-@pytest.mark.parametrize("key_sql,keys", _GROUP_KEYS, ids=[sql.split("(")[0].replace(" ", "").lower() for sql, _ in _GROUP_KEYS])
-def test_a_group_by_lands_every_row_of_a_group_on_one_worker(
-        client, key_sql, keys):
+@pytest.mark.parametrize(
+    "key_sql,keys", _GROUP_KEYS, ids=[sql.split("(")[0].replace(" ", "").lower() for sql, _ in _GROUP_KEYS]
+)
+def test_a_group_by_lands_every_row_of_a_group_on_one_worker(client, key_sql, keys):
     """Grouping routes by the same key the aggregate is stored under. If the two
     disagreed, one group's rows would be reduced on two workers and each would
     publish a partial — which sums to the right total only by accident, so the
     per-group aggregate is what has to be asserted. The group key reads back as
     the column's own type, at its scale."""
     client.execute_sql(
-        f"CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, grp {key_sql} NOT NULL, "
-        "amount BIGINT NOT NULL)")
-    client.execute_sql(
-        "CREATE VIEW v AS SELECT grp, SUM(amount) AS total, COUNT(*) AS n "
-        "FROM t GROUP BY grp")
+        f"CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, grp {key_sql} NOT NULL, amount BIGINT NOT NULL)"
+    )
+    client.execute_sql("CREATE VIEW v AS SELECT grp, SUM(amount) AS total, COUNT(*) AS n FROM t GROUP BY grp")
 
     # Two rows per group, so a split group publishes 10 and 5 instead of 15.
-    insert(client, "t", [(2 * i + j, g, amount)
-                         for i, g in enumerate(keys) for j, amount in enumerate((10, 5))])
+    insert(client, "t", [(2 * i + j, g, amount) for i, g in enumerate(keys) for j, amount in enumerate((10, 5))])
     got = scanned(client, "v")
     assert bag(got) == {(g, 15, 2): 1 for g in keys}
     assert _spelled(r.grp for r in got) == _spelled(keys)
@@ -140,24 +148,23 @@ def test_a_group_by_lands_every_row_of_a_group_on_one_worker(
     # Moving a row between groups retracts it under one key and inserts it under
     # another, re-seeking both aggregates by those same keys.
     client.execute_sql(f"UPDATE t SET grp = {lit(keys[1])} WHERE pk = 1")
-    assert bag(scanned(client, "v")) == \
-        {(g, 15, 2): 1 for g in keys[2:]} | {(keys[0], 10, 1): 1, (keys[1], 20, 3): 1}
+    assert bag(scanned(client, "v")) == {(g, 15, 2): 1 for g in keys[2:]} | {(keys[0], 10, 1): 1, (keys[1], 20, 3): 1}
 
 
 # (left type, right type, a value both hold, one only the left holds, one only
 # the right holds) — each `*_only` value is out of the other side's range.
 _SET_OP_PAIRS = [
-    ("INT", "BIGINT", 5, -7, 8_000_000_000),                   # → I64
-    ("SMALLINT UNSIGNED", "INT UNSIGNED", 5, 7, 200_000),      # → U32
-    ("INT UNSIGNED", "INT", 5, 3_000_000_000, -9),             # → I64
+    ("INT", "BIGINT", 5, -7, 8_000_000_000),  # → I64
+    ("SMALLINT UNSIGNED", "INT UNSIGNED", 5, 7, 200_000),  # → U32
+    ("INT UNSIGNED", "INT", 5, 3_000_000_000, -9),  # → I64
 ]
 
 
-@pytest.mark.parametrize("nn,t1_key", [("", "pk"), (" NOT NULL", "pk"), (" NOT NULL", "pk, val")],
-                         ids=["nullable", "not-null", "key"])
+@pytest.mark.parametrize(
+    "nn,t1_key", [("", "pk"), (" NOT NULL", "pk"), (" NOT NULL", "pk, val")], ids=["nullable", "not-null", "key"]
+)
 @pytest.mark.parametrize("lt,rt,shared,left_only,right_only", _SET_OP_PAIRS, ids=_ids(_SET_OP_PAIRS))
-def test_a_set_op_widens_both_branches_to_one_element_key(
-        client, nn, t1_key, lt, rt, shared, left_only, right_only):
+def test_a_set_op_widens_both_branches_to_one_element_key(client, nn, t1_key, lt, rt, shared, left_only, right_only):
     """A set op keys each branch's row by its element — NOT NULL integer
     branches by their columns themselves — so the narrower side widens to the
     common type first: the shared value coalesces under UNION, is the INTERSECT
@@ -179,14 +186,15 @@ def test_a_set_op_widens_both_branches_to_one_element_key(
         "CREATE VIEW vi AS SELECT val FROM t1 INTERSECT SELECT val FROM t2; "
         "CREATE VIEW ve AS SELECT val FROM t1 EXCEPT SELECT val FROM t2; "
         "CREATE VIEW vt AS SELECT val, tag FROM t1 INTERSECT SELECT val, tag FROM t2; "
-        f"INSERT INTO t2 VALUES {values(t2)}; INSERT INTO t1 VALUES {values(t1)}")
+        f"INSERT INTO t2 VALUES {values(t2)}; INSERT INTO t1 VALUES {values(t1)}"
+    )
 
     def expect():
         for view, op in (("vu", "UNION"), ("vi", "INTERSECT"), ("ve", "EXCEPT")):
             assert bag(scanned(client, view)) == setop(
-                op, Counter((v,) for _, v, _ in t1), Counter((v,) for _, v, _ in t2)), view
-        assert bag(scanned(client, "vt")) == setop(
-            "INTERSECT", Counter(r[1:] for r in t1), Counter(r[1:] for r in t2))
+                op, Counter((v,) for _, v, _ in t1), Counter((v,) for _, v, _ in t2)
+            ), view
+        assert bag(scanned(client, "vt")) == setop("INTERSECT", Counter(r[1:] for r in t1), Counter(r[1:] for r in t2))
 
     expect()
     # `shared` stays in t2 under tag 2, which the pair identity does not match.
@@ -207,9 +215,11 @@ def test_a_band_join_promotes_its_key_and_its_range_together(client):
         "x INT UNSIGNED NOT NULL); "
         "CREATE TABLE b (id BIGINT NOT NULL PRIMARY KEY, k BIGINT NOT NULL, y BIGINT NOT NULL); "
         "CREATE VIEW v AS SELECT a.id AS aid, b.id AS bid FROM a JOIN b ON a.k = b.k AND a.x > b.y; "
-        f"INSERT INTO a VALUES {values(a_rows)}; INSERT INTO b VALUES {values(b_rows)}")
+        f"INSERT INTO a VALUES {values(a_rows)}; INSERT INTO b VALUES {values(b_rows)}"
+    )
     assert bag(scanned(client, "v")) == {
-        (ai, bi): 1 for ai, ak, x in a_rows for bi, bk, y in b_rows if ak == bk and x > y}
+        (ai, bi): 1 for ai, ak, x in a_rows for bi, bk, y in b_rows if ak == bk and x > y
+    }
 
 
 def _narrow(ty, hi):
@@ -227,10 +237,13 @@ _THRESHOLDS = {
     # cross-sign pair (a signed 128-bit slot) and for a UINT128 one. Both sides
     # straddle the widths a narrower slot would alias — the sign boundary, 2**63,
     # and 2**64.
-    "cross-sign": ("BIGINT", "BIGINT UNSIGNED",
-                   {1: -9, 2: 0, 3: 7, 4: 2 ** 62}, {1: 0, 2: 8, 3: 2 ** 63, 4: 2 ** 64 - 1}),
-    "u128": ("UINT128", "UINT128",
-             {1: 0, 2: 5, 3: (1 << 64) + 1, 4: 10 ** 38 - 1}, {1: 1, 2: 1 << 64, 3: 1 << 100, 4: 10 ** 38 - 2}),
+    "cross-sign": ("BIGINT", "BIGINT UNSIGNED", {1: -9, 2: 0, 3: 7, 4: 2**62}, {1: 0, 2: 8, 3: 2**63, 4: 2**64 - 1}),
+    "u128": (
+        "UINT128",
+        "UINT128",
+        {1: 0, 2: 5, 3: (1 << 64) + 1, 4: 10**38 - 1},
+        {1: 1, 2: 1 << 64, 3: 1 << 100, 4: 10**38 - 2},
+    ),
 }
 
 
@@ -249,19 +262,23 @@ def test_a_pure_range_threshold_is_probed_in_the_pairs_own_type(client, x_ty, y_
         f"CREATE TABLE a (id BIGINT NOT NULL PRIMARY KEY, x {x_ty} NOT NULL); "
         f"CREATE TABLE b (id BIGINT NOT NULL PRIMARY KEY, y {y_ty} NOT NULL); "
         "CREATE VIEW v AS SELECT a.id AS aid, b.id AS bid FROM a LEFT JOIN b ON a.x < b.y; "
-        "CREATE VIEW ex AS SELECT a.id AS aid FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.y > a.x)")
+        "CREATE VIEW ex AS SELECT a.id AS aid FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.y > a.x)"
+    )
     low_b = min(b_rows, key=b_rows.get)
     top_a, low_x = max(a_rows, key=a_rows.get), min(a_rows.values())
 
     state = {"a": {}, "b": {}}
-    for sql in churn(client, state, [
-        (f"INSERT INTO a VALUES {values(a_rows.items())}", "a", a_rows),
-        (f"INSERT INTO b VALUES {values(b_rows.items())}", "b", b_rows),
-        (f"DELETE FROM b WHERE id <> {low_b}", "b", dict.fromkeys(b_rows.keys() - {low_b})),
-        (f"UPDATE a SET x = {low_x} WHERE id = {top_a}", "a", {top_a: low_x}),
-        ("DELETE FROM b", "b", {low_b: None}),
-    ]):
+    for sql in churn(
+        client,
+        state,
+        [
+            (f"INSERT INTO a VALUES {values(a_rows.items())}", "a", a_rows),
+            (f"INSERT INTO b VALUES {values(b_rows.items())}", "b", b_rows),
+            (f"DELETE FROM b WHERE id <> {low_b}", "b", dict.fromkeys(b_rows.keys() - {low_b})),
+            (f"UPDATE a SET x = {low_x} WHERE id = {top_a}", "a", {top_a: low_x}),
+            ("DELETE FROM b", "b", {low_b: None}),
+        ],
+    ):
         hits = {ai: [bi for bi, y in state["b"].items() if x < y] for ai, x in state["a"].items()}
-        assert bag(scanned(client, "v")) == {
-            (ai, bi): 1 for ai, bs in hits.items() for bi in bs or [None]}, sql
+        assert bag(scanned(client, "v")) == {(ai, bi): 1 for ai, bs in hits.items() for bi in bs or [None]}, sql
         assert bag(scanned(client, "ex")) == {(ai,): 1 for ai, bs in hits.items() if bs}, sql

@@ -6,6 +6,7 @@ The shared rule set lives in gnitz-core and is tested there; what is pinned here
 is only what the binding itself decides — rejecting a bad column at
 construction, the keyword plan, and how Python values become column bytes.
 """
+
 import inspect
 import random
 import uuid
@@ -13,9 +14,8 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
-
-from gnitz import TypeCode, ColumnDef, Schema, ZSetBatch
 from _schemas import KV
+from gnitz import ColumnDef, Schema, TypeCode, ZSetBatch
 
 
 def _col(batch, name):
@@ -28,8 +28,7 @@ def _dump(batch):
     return [(tuple(r), r._weight) for r in batch.rows().including_hidden()]
 
 
-_WRITERS = {"append": lambda b, row: b.append(**row),
-            "extend": lambda b, row: b.extend([row])}
+_WRITERS = {"append": lambda b, row: b.append(**row), "extend": lambda b, row: b.extend([row])}
 _EACH_WRITER = pytest.mark.parametrize("write", list(_WRITERS.values()), ids=list(_WRITERS))
 
 
@@ -38,12 +37,16 @@ _EACH_WRITER = pytest.mark.parametrize("write", list(_WRITERS.values()), ids=lis
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("build", [
-    lambda: Schema([ColumnDef("a", TypeCode.U64), ColumnDef("b", TypeCode.I64)], []),
-    lambda: Schema([], [0]),
-    lambda: Schema([ColumnDef("pk", TypeCode.U64, is_nullable=True), ColumnDef("v", TypeCode.I64)], [0]),
-    lambda: ColumnDef("x", TypeCode.I64, scale=3),
-], ids=["no-key", "no-columns", "nullable-key", "scale-on-an-integer"])
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: Schema([ColumnDef("a", TypeCode.U64), ColumnDef("b", TypeCode.I64)], []),
+        lambda: Schema([], [0]),
+        lambda: Schema([ColumnDef("pk", TypeCode.U64, is_nullable=True), ColumnDef("v", TypeCode.I64)], [0]),
+        lambda: ColumnDef("x", TypeCode.I64, scale=3),
+    ],
+    ids=["no-key", "no-columns", "nullable-key", "scale-on-an-integer"],
+)
 def test_a_schema_rule_violation_surfaces_as_value_error(build):
     """The shared rule set is enforced in gnitz-core; what this pins is that its
     rejection reaches Python as a ValueError rather than a panic or a silently
@@ -59,18 +62,40 @@ def test_a_schema_rule_violation_surfaces_as_value_error(build):
 # `append` resolves a call site's keyword-name tuple into a write plan once and
 # reuses it. The tests below pin what that caching must not change.
 
-_PK_TYPES = [TypeCode.U8, TypeCode.I8, TypeCode.U16, TypeCode.I16,
-             TypeCode.U32, TypeCode.I32, TypeCode.U64, TypeCode.I64,
-             TypeCode.U128, TypeCode.UUID, TypeCode.I128]
-_PAYLOAD_ONLY_TYPES = [TypeCode.F32, TypeCode.F64, TypeCode.STRING, TypeCode.BLOB,
-                       TypeCode.DATE, TypeCode.TIMESTAMP, TypeCode.DECIMAL, TypeCode.BOOLEAN]
+_PK_TYPES = [
+    TypeCode.U8,
+    TypeCode.I8,
+    TypeCode.U16,
+    TypeCode.I16,
+    TypeCode.U32,
+    TypeCode.I32,
+    TypeCode.U64,
+    TypeCode.I64,
+    TypeCode.U128,
+    TypeCode.UUID,
+    TypeCode.I128,
+]
+_PAYLOAD_ONLY_TYPES = [
+    TypeCode.F32,
+    TypeCode.F64,
+    TypeCode.STRING,
+    TypeCode.BLOB,
+    TypeCode.DATE,
+    TypeCode.TIMESTAMP,
+    TypeCode.DECIMAL,
+    TypeCode.BOOLEAN,
+]
 _ALL_TYPES = _PK_TYPES + _PAYLOAD_ONLY_TYPES
 
 _RANGES = {
-    TypeCode.U8:  (0, 255),          TypeCode.I8:  (-128, 127),
-    TypeCode.U16: (0, 65535),        TypeCode.I16: (-32768, 32767),
-    TypeCode.U32: (0, 2**32 - 1),    TypeCode.I32: (-(2**31), 2**31 - 1),
-    TypeCode.U64: (0, 2**64 - 1),    TypeCode.I64: (-(2**63), 2**63 - 1),
+    TypeCode.U8: (0, 255),
+    TypeCode.I8: (-128, 127),
+    TypeCode.U16: (0, 65535),
+    TypeCode.I16: (-32768, 32767),
+    TypeCode.U32: (0, 2**32 - 1),
+    TypeCode.I32: (-(2**31), 2**31 - 1),
+    TypeCode.U64: (0, 2**64 - 1),
+    TypeCode.I64: (-(2**63), 2**63 - 1),
 }
 
 
@@ -84,22 +109,21 @@ def _rand_value(rng, tc):
     if tc in (TypeCode.F32, TypeCode.F64):
         return rng.uniform(-1e6, 1e6)
     if tc is TypeCode.STRING:
-        return "s%d" % rng.randint(0, 10**6)
+        return f"s{rng.randint(0, 10**6)}"
     if tc is TypeCode.BLOB:
         return bytes(rng.randrange(256) for _ in range(rng.randint(0, 5)))
     if tc is TypeCode.DATE:
-        return date(1970, 1, 1) + timedelta(days=rng.randint(-10**5, 10**5))
+        return date(1970, 1, 1) + timedelta(days=rng.randint(-(10**5), 10**5))
     if tc is TypeCode.TIMESTAMP:
-        return datetime(1970, 1, 1) + timedelta(microseconds=rng.randint(-10**15, 10**15))
+        return datetime(1970, 1, 1) + timedelta(microseconds=rng.randint(-(10**15), 10**15))
     if tc is TypeCode.DECIMAL:
-        return Decimal(rng.randint(-10**9, 10**9)).scaleb(-3)
+        return Decimal(rng.randint(-(10**9), 10**9)).scaleb(-3)
     if tc is TypeCode.BOOLEAN:
         return rng.random() < 0.5
-    raise AssertionError("unhandled type code %r" % (tc,))
+    raise AssertionError(f"unhandled type code {tc!r}")
 
 
 class TestAppendKeywordPlan:
-
     def test_matches_dict_path_across_random_schemas(self):
         """`append(**row)` and `extend([row])` resolve one write plan from two
         sources — a keyword-name tuple and a dict's key walk. They must produce
@@ -115,16 +139,18 @@ class TestAppendKeywordPlan:
                 is_pk = i < npk
                 tc = rng.choice(_PK_TYPES if is_pk else _ALL_TYPES)
                 seen.add(tc)
-                spec.append(("c%d" % i, tc, not is_pk and rng.random() < 0.4))
-            schema = Schema([ColumnDef(n, tc, is_nullable=nul, scale=3 if tc is TypeCode.DECIMAL else 0)
-                             for n, tc, nul in spec], pk_indices=list(range(npk)))
+                spec.append((f"c{i}", tc, not is_pk and rng.random() < 0.4))
+            schema = Schema(
+                [ColumnDef(n, tc, is_nullable=nul, scale=3 if tc is TypeCode.DECIMAL else 0) for n, tc, nul in spec],
+                pk_indices=list(range(npk)),
+            )
 
             row = {}
             for name, tc, nullable in spec:
                 if nullable and rng.random() < 0.35:
                     if rng.random() < 0.5:
-                        continue                    # omitted -> NULL
-                    row[name] = None                # explicit None -> NULL
+                        continue  # omitted -> NULL
+                    row[name] = None  # explicit None -> NULL
                 else:
                     row[name] = _rand_value(rng, tc)
             keys = list(row)
@@ -148,8 +174,7 @@ class TestAppendKeywordPlan:
         and a row carrying no `_weight` takes its writer's default rather than
         the previous row's weight. The two writers must also agree column for
         column over the same run."""
-        cols = [ColumnDef("pk", TypeCode.U64)] + [
-            ColumnDef("c%d" % i, TypeCode.I64, is_nullable=True) for i in range(5)]
+        cols = [ColumnDef("pk", TypeCode.U64)] + [ColumnDef(f"c{i}", TypeCode.I64, is_nullable=True) for i in range(5)]
         schema = Schema(cols, [0])
         names = [c.name for c in cols[1:]]
 
@@ -171,8 +196,8 @@ class TestAppendKeywordPlan:
 
         appended, extended = list(by_append.rows()), list(by_extend.rows())
         assert [r.pk for r in appended] == [r.pk for r in extended] == [r["pk"] for r in rows]
-        assert [r._weight for r in appended] == [r.get("_weight", 1) for r in rows]   # append's default
-        assert [r._weight for r in extended] == [r.get("_weight", 3) for r in rows]   # extend's batch-wide
+        assert [r._weight for r in appended] == [r.get("_weight", 1) for r in rows]  # append's default
+        assert [r._weight for r in extended] == [r.get("_weight", 3) for r in rows]  # extend's batch-wide
         for name in names:
             expected = [r.get(name) for r in rows]
             assert [r[name] for r in appended] == [r[name] for r in extended] == expected
@@ -180,10 +205,13 @@ class TestAppendKeywordPlan:
     def test_weight_keyword_yields_to_a_column_of_that_name(self):
         """`_weight` names the row weight only when no column claims it. The
         schema is the authority, and both writers have to agree on that."""
-        schema = Schema([
-            ColumnDef("pk", TypeCode.U64),
-            ColumnDef("_weight", TypeCode.I64),
-        ], [0])
+        schema = Schema(
+            [
+                ColumnDef("pk", TypeCode.U64),
+                ColumnDef("_weight", TypeCode.I64),
+            ],
+            [0],
+        )
         got = ZSetBatch(schema).append(pk=1, _weight=5)
         ref = ZSetBatch(schema).extend([{"pk": 1, "_weight": 5}])
         assert _dump(got) == _dump(ref) == [((1, 5), 1)]
@@ -223,7 +251,6 @@ class TestAppendKeywordPlan:
 
 
 class TestRowErrors:
-
     @_EACH_WRITER
     def test_a_bad_row_raises_and_writes_nothing(self, write):
         """The rollback contract both writers share.
@@ -235,24 +262,24 @@ class TestRowErrors:
         still usable. `weight=` in particular must not slip past as a no-op that
         writes the row at +1.
         """
-        schema = Schema([ColumnDef("pk", TypeCode.U64),
-                         ColumnDef("a", TypeCode.I64),
-                         ColumnDef("b", TypeCode.I64)], [0])
+        schema = Schema(
+            [ColumnDef("pk", TypeCode.U64), ColumnDef("a", TypeCode.I64), ColumnDef("b", TypeCode.I64)], [0]
+        )
         batch = ZSetBatch(schema)
-        assert write(batch, {"pk": 1, "a": 1, "b": 1}) is batch      # chainable
+        assert write(batch, {"pk": 1, "a": 1, "b": 1}) is batch  # chainable
 
         for exc, match, row in [
-            (ValueError, "pk",      {"a": 1, "b": 1}),               # missing PK
-            (ValueError, "pk",      {"pk": None, "a": 1, "b": 1}),
-            (ValueError, "a",       {"pk": 2, "a": None, "b": 1}),
-            (TypeError,  "_weight", {"pk": 2, "a": 1, "b": 1, "weight": -1}),
-            (TypeError,  None,      {"pk": 2, "a": 1, "b": "not-an-int"}),
+            (ValueError, "pk", {"a": 1, "b": 1}),  # missing PK
+            (ValueError, "pk", {"pk": None, "a": 1, "b": 1}),
+            (ValueError, "a", {"pk": 2, "a": None, "b": 1}),
+            (TypeError, "_weight", {"pk": 2, "a": 1, "b": 1, "weight": -1}),
+            (TypeError, None, {"pk": 2, "a": 1, "b": "not-an-int"}),
         ]:
             with pytest.raises(exc, match=match):
                 write(batch, row)
             assert _col(batch, "pk") == [1]
 
-        write(batch, {"pk": 2, "a": 2, "b": 2})                      # still usable
+        write(batch, {"pk": 2, "a": 2, "b": 2})  # still usable
         assert _col(batch, "pk") == [1, 2]
 
     @_EACH_WRITER
@@ -271,7 +298,7 @@ class TestRowErrors:
         with pytest.raises(RuntimeError):
             write(batch, {"pk": 1, "val": Reenter()})
         assert len(batch) == 0
-        assert _col(write(batch, {"pk": 2, "val": 2}), "pk") == [2]       # still usable
+        assert _col(write(batch, {"pk": 2, "val": 2}), "pk") == [2]  # still usable
 
     def test_extend_is_atomic_across_rows(self):
         """`extend` is all-or-nothing: a bad row rolls back the good rows queued
@@ -302,14 +329,11 @@ def test_a_dropped_column_is_a_tombstone_the_writer_fills(client):
     pushes, it is not presented on the way back, and a name that is nobody's
     column is still an error.
     """
-    client.execute_sql(
-        "CREATE TABLE t (id BIGINT NOT NULL PRIMARY KEY, "
-        "a BIGINT NOT NULL, b BIGINT NOT NULL)")
+    client.execute_sql("CREATE TABLE t (id BIGINT NOT NULL PRIMARY KEY, a BIGINT NOT NULL, b BIGINT NOT NULL)")
     client.execute_sql("ALTER TABLE t DROP COLUMN a")
     client.execute_sql("ALTER TABLE t ADD COLUMN a BIGINT")
     tid, schema = client.resolve_table("t")
-    assert [(c.name, c.is_hidden) for c in schema.columns] == [
-        ("id", False), ("a", True), ("b", False), ("a", False)]
+    assert [(c.name, c.is_hidden) for c in schema.columns] == [("id", False), ("a", True), ("b", False), ("a", False)]
 
     batch = ZSetBatch(schema).append(id=1, a=10, b=100)
     batch.extend([{"id": 2, "a": 20, "b": 200}])
@@ -317,8 +341,7 @@ def test_a_dropped_column_is_a_tombstone_the_writer_fills(client):
     client.push(tid, batch)
 
     rows = list(client.scan(tid, schema))
-    assert sorted((r.id, r.a, r.b, r._weight) for r in rows) == [
-        (1, 10, 100, 1), (2, 20, 200, 1)]
+    assert sorted((r.id, r.a, r.b, r._weight) for r in rows) == [(1, 10, 100, 1), (2, 20, 200, 1)]
     assert all(r._fields == ("id", "b", "a") for r in rows)
     with pytest.raises(TypeError, match="unexpected column name"):
         ZSetBatch(schema).extend([{"id": 3, "a": 30, "b": 300, "nosuch": 1}])
@@ -330,7 +353,6 @@ def test_a_dropped_column_is_a_tombstone_the_writer_fills(client):
 
 
 class TestValueCoercion:
-
     def test_a_uuid_column_takes_every_spelling_of_one_value(self):
         """Canonical hyphenated text, bare 32-hex and a `uuid.UUID` object are
         three renderings of one UUID. All three must reach a UUID column, PK or
@@ -338,8 +360,7 @@ class TestValueCoercion:
         presented back as canonical hyphenated text. Text that spells no UUID is
         refused."""
         canonical = "12345678-1234-5678-1234-567812345678"
-        schema = Schema([ColumnDef("id", TypeCode.UUID),
-                         ColumnDef("v", TypeCode.UUID)], [0])
+        schema = Schema([ColumnDef("id", TypeCode.UUID), ColumnDef("v", TypeCode.UUID)], [0])
         for form in (canonical, canonical.replace("-", ""), uuid.UUID(canonical)):
             batch = ZSetBatch(schema).append(id=form, v=form)
             assert _col(batch, "id") == [canonical]
@@ -353,8 +374,7 @@ class TestValueCoercion:
         error, so `append` must too, rather than accepting bare hex here alone.
         The same rule excludes a `uuid.UUID` object, which is a UUID, not a
         number."""
-        schema = Schema([ColumnDef("k", TypeCode.U128),
-                         ColumnDef("v", TypeCode.U128, is_nullable=True)], [0])
+        schema = Schema([ColumnDef("k", TypeCode.U128), ColumnDef("v", TypeCode.U128, is_nullable=True)], [0])
         for bad in ("f" * 32, uuid.uuid4()):
             for row in ({"k": bad, "v": 1}, {"k": 1, "v": bad}):
                 with pytest.raises(TypeError):
@@ -369,10 +389,14 @@ class TestValueCoercion:
             with pytest.raises(TypeError):
                 ZSetBatch(schema).append(id=9, b=bad)
 
-    @pytest.mark.parametrize("tc,values", [
-        (TypeCode.U128, [0, 2**64 - 1, 2**64, 2**127, 2**128 - 1]),
-        (TypeCode.I128, [-(2**127), -1, 0, 1, 2**127 - 1]),
-    ], ids=["u128", "i128"])
+    @pytest.mark.parametrize(
+        "tc,values",
+        [
+            (TypeCode.U128, [0, 2**64 - 1, 2**64, 2**127, 2**128 - 1]),
+            (TypeCode.I128, [-(2**127), -1, 0, 1, 2**127 - 1]),
+        ],
+        ids=["u128", "i128"],
+    )
     def test_a_128_bit_column_keeps_its_full_range(self, tc, values):
         """A U128 value above `i128::MAX` is legal rather than a signed overflow,
         and the negative half of I128 is addressable only through this path: a
@@ -389,15 +413,14 @@ class TestValueCoercion:
         """BLOB and STRING share one region form, so the extraction is where the
         two kinds stay separate: BLOB takes bytes and refuses `str`; STRING takes
         `str` and refuses bytes."""
-        schema = Schema([ColumnDef("pk", TypeCode.U64),
-                         ColumnDef("payload", TypeCode.BLOB),
-                         ColumnDef("s", TypeCode.STRING)], [0])
+        schema = Schema(
+            [ColumnDef("pk", TypeCode.U64), ColumnDef("payload", TypeCode.BLOB), ColumnDef("s", TypeCode.STRING)], [0]
+        )
         batch = ZSetBatch(schema).append(pk=1, payload=b"hello\x00world", s="hi")
         assert _col(batch, "payload") == [b"hello\x00world"]
         assert _col(batch, "s") == ["hi"]
 
-        for bad in ({"payload": "not bytes", "s": "hi"},
-                    {"payload": b"", "s": b"\xff\xfe not utf-8"}):
+        for bad in ({"payload": "not bytes", "s": "hi"}, {"payload": b"", "s": b"\xff\xfe not utf-8"}):
             with pytest.raises(TypeError):
                 ZSetBatch(schema).append(pk=2, **bad)
 
@@ -406,15 +429,16 @@ class TestValueCoercion:
         *second* one leaves the first one's bytes already in the batch's key
         buffer. Both refusals — a NULL and an omitted column — must roll it back
         rather than leave a half-written key for the next row to inherit."""
-        schema = Schema([ColumnDef("a", TypeCode.U64),
-                         ColumnDef("b", TypeCode.U32),
-                         ColumnDef("v", TypeCode.I64)], pk_indices=[0, 1])
+        schema = Schema(
+            [ColumnDef("a", TypeCode.U64), ColumnDef("b", TypeCode.U32), ColumnDef("v", TypeCode.I64)],
+            pk_indices=[0, 1],
+        )
         for row in ({"a": 7, "b": None, "v": 1}, {"b": 9, "v": 1}):
             batch = ZSetBatch(schema)
             with pytest.raises(ValueError):
                 batch.append(**row)
             assert len(batch) == 0
-            batch.append(a=1, b=2, v=3)        # the key buffer is clean
+            batch.append(a=1, b=2, v=3)  # the key buffer is clean
             assert [(r.a, r.b, r.v) for r in batch.rows()] == [(1, 2, 3)]
 
     def test_an_f32_column_refuses_a_finite_value_past_its_range(self):
@@ -422,8 +446,7 @@ class TestValueCoercion:
         value past F32's range has no F32 image, so it is refused as the SQL
         literal is rather than stored as an infinity; an explicit infinity is a
         value the column holds."""
-        schema = Schema([ColumnDef("id", TypeCode.I64),
-                         ColumnDef("f", TypeCode.F32)], [0])
+        schema = Schema([ColumnDef("id", TypeCode.I64), ColumnDef("f", TypeCode.F32)], [0])
         batch = ZSetBatch(schema)
         with pytest.raises(OverflowError):
             batch.append(id=1, f=1e39)
@@ -431,24 +454,27 @@ class TestValueCoercion:
         batch.append(id=2, f=float("inf"))
         assert _col(batch, "f") == [float("inf")]
 
-    @pytest.mark.parametrize("scale,value,want", [
-        (3, Decimal("12.5"), "12.500"),
-        (3, 3, "3.000"),
-        (3, 1.1, "1.100"),
-        (3, "2.2505", "2.251"),
-        (3, Decimal("1E+2"), "100.000"),
-        (3, "abc", ValueError),
-        (3, 10**16, OverflowError),
-        (0, "1.25" + "0" * 36, "1"),
-        (0, "-1.25" + "0" * 36, "-1"),
-        (0, "1.5" + "0" * 37, "2"),
-        (0, "9223372036854775808", OverflowError),
-        (2, "-1.005", "-1.01"),
-        (2, 1.005, "1.01"),
-        (2, Decimal("1.004"), "1.00"),
-        (2, 1e-19, "0.00"),
-        (2, 1e30, OverflowError),
-    ])
+    @pytest.mark.parametrize(
+        "scale,value,want",
+        [
+            (3, Decimal("12.5"), "12.500"),
+            (3, 3, "3.000"),
+            (3, 1.1, "1.100"),
+            (3, "2.2505", "2.251"),
+            (3, Decimal("1E+2"), "100.000"),
+            (3, "abc", ValueError),
+            (3, 10**16, OverflowError),
+            (0, "1.25" + "0" * 36, "1"),
+            (0, "-1.25" + "0" * 36, "-1"),
+            (0, "1.5" + "0" * 37, "2"),
+            (0, "9223372036854775808", OverflowError),
+            (2, "-1.005", "-1.01"),
+            (2, 1.005, "1.01"),
+            (2, Decimal("1.004"), "1.00"),
+            (2, 1e-19, "0.00"),
+            (2, 1e30, OverflowError),
+        ],
+    )
     def test_a_decimal_column_scales_every_spelling_of_a_value(self, scale, value, want):
         """A DECIMAL is a scaled integer, so the binding scales whatever it is
         handed — a `Decimal`, an `int`, a `float`, a string, a `Decimal` in
@@ -456,8 +482,7 @@ class TestValueCoercion:
         length, the rule the SQL literal path also follows. The refusals are
         the two ways a value has no scaled image: text that is not a number,
         and a magnitude past the `i64` behind the scale."""
-        schema = Schema([ColumnDef("id", TypeCode.I64),
-                         ColumnDef("v", TypeCode.DECIMAL, scale=scale)], [0])
+        schema = Schema([ColumnDef("id", TypeCode.I64), ColumnDef("v", TypeCode.DECIMAL, scale=scale)], [0])
         if isinstance(want, type):
             with pytest.raises(want):
                 ZSetBatch(schema).append(id=1, v=value)
@@ -477,9 +502,9 @@ class TestValueCoercion:
         d = date(2024, 2, 29)
         ts = datetime(2024, 2, 29, 13, 45, 7, 250_000)
         epoch_days = (d - date(1970, 1, 1)).days
-        schema = Schema([ColumnDef("id", TypeCode.I64),
-                         ColumnDef("d", TypeCode.DATE),
-                         ColumnDef("ts", TypeCode.TIMESTAMP)], [0])
+        schema = Schema(
+            [ColumnDef("id", TypeCode.I64), ColumnDef("d", TypeCode.DATE), ColumnDef("ts", TypeCode.TIMESTAMP)], [0]
+        )
 
         batch = ZSetBatch(schema)
         batch.append(id=1, d=d, ts=ts)

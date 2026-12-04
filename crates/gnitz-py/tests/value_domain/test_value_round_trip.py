@@ -25,8 +25,8 @@ from a row set.
 from datetime import date, datetime
 from decimal import Decimal
 
-import pytest
 import gnitz
+import pytest
 from _read import bag, rows, scanned
 from _sql import insert, lit
 
@@ -62,25 +62,43 @@ _TYPES = [
     ("DOUBLE", TC.F64, [-2.25, 0.0, 0.5, 4.0]),
     ("TEXT", TC.STRING, ["", "exactly12chr", "exactly12chr-a", "exactly12chr-ab"]),
     ("BLOB", TC.BLOB, [b"", b"exactly12chr", b"exactly12chr-a", b"exactly12chr-ab"]),
-    ("UUID", TC.UUID, ["00000000-0000-0000-0000-000000000000",
-                       "550e8400-e29b-41d4-a716-446655440000",
-                       "550e8400-e29b-41d4-a716-446655440001",
-                       "ffffffff-ffff-ffff-ffff-ffffffffffff"]),
-    ("DECIMAL(18, 2)", TC.DECIMAL, [Decimal("-92233720368547758.08"), Decimal("-0.01"),
-                                    Decimal("0.00"), Decimal("92233720368547758.07")]),
+    (
+        "UUID",
+        TC.UUID,
+        [
+            "00000000-0000-0000-0000-000000000000",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "550e8400-e29b-41d4-a716-446655440001",
+            "ffffffff-ffff-ffff-ffff-ffffffffffff",
+        ],
+    ),
+    (
+        "DECIMAL(18, 2)",
+        TC.DECIMAL,
+        [Decimal("-92233720368547758.08"), Decimal("-0.01"), Decimal("0.00"), Decimal("92233720368547758.07")],
+    ),
     ("DATE", TC.DATE, [date(1, 1, 1), date(1969, 12, 31), date(1970, 1, 1), date(9999, 12, 31)]),
-    ("TIMESTAMP", TC.TIMESTAMP, [datetime(1, 1, 1), datetime(1969, 12, 31, 23, 59, 59, 999999),
-                                 datetime(1970, 1, 1), datetime(9999, 12, 31, 23, 59, 59, 999999)]),
+    (
+        "TIMESTAMP",
+        TC.TIMESTAMP,
+        [
+            datetime(1, 1, 1),
+            datetime(1969, 12, 31, 23, 59, 59, 999999),
+            datetime(1970, 1, 1),
+            datetime(9999, 12, 31, 23, 59, 59, 999999),
+        ],
+    ),
     ("BOOLEAN", TC.BOOLEAN, [False, True]),
 ]
 
 _COLS = [f"v{i}" for i in range(len(_TYPES))]
-_PAYLOAD = ", ".join(f"{c} {sql} NOT NULL" for c, (sql, _, _) in zip(_COLS, _TYPES))
+_PAYLOAD = ", ".join(f"{c} {sql} NOT NULL" for c, (sql, _, _) in zip(_COLS, _TYPES, strict=True))
 
 # `(pk, v0, …)`, one row per position of the longest value list; a shorter list
 # repeats, so every type still writes each of its own values.
-_ROWS = [(pk, *(vals[pk % len(vals)] for _, _, vals in _TYPES))
-         for pk in range(max(len(vals) for _, _, vals in _TYPES))]
+_ROWS = [
+    (pk, *(vals[pk % len(vals)] for _, _, vals in _TYPES)) for pk in range(max(len(vals) for _, _, vals in _TYPES))
+]
 
 
 def test_a_payload_value_reads_back_as_written_by_either_encoder(client):
@@ -105,11 +123,12 @@ def test_a_payload_value_reads_back_as_written_by_either_encoder(client):
     client.execute_sql(
         f"{ddl.format('ta')}; {ddl.format('tb')}; "
         f"CREATE VIEW xab AS SELECT {cols} FROM ta EXCEPT SELECT {cols} FROM tb; "
-        f"CREATE VIEW xba AS SELECT {cols} FROM tb EXCEPT SELECT {cols} FROM ta")
+        f"CREATE VIEW xba AS SELECT {cols} FROM tb EXCEPT SELECT {cols} FROM ta"
+    )
     tid_a, schema = client.resolve_table("ta")
     assert [c.type_code for c in schema.columns[1:]] == [tc for _, tc, _ in _TYPES]
 
-    client.push(tid_a, gnitz.ZSetBatch(schema).extend(dict(zip(("pk", *_COLS), r)) for r in _ROWS))
+    client.push(tid_a, gnitz.ZSetBatch(schema).extend(dict(zip(("pk", *_COLS), r, strict=True)) for r in _ROWS))
     insert(client, "tb", _ROWS)
 
     for t in ("ta", "tb"):
@@ -124,6 +143,7 @@ def test_a_payload_value_reads_back_as_written_by_either_encoder(client):
     client.execute_sql(f"UPDATE tb SET v0 = {lit(_ROWS[0][1])} WHERE pk = 1")
     moved = (1, _ROWS[0][1], *_ROWS[1][2:])
     assert bag(scanned(client, "tb")) == {moved: 1} | dict.fromkeys(_ROWS[2:], 1)
+
     def proj(r):
         return tuple(r[1 + j] for j in keyed)
 
@@ -143,9 +163,8 @@ def test_a_null_is_distinct_from_its_types_zero_in_every_column_type(client):
     rides alongside because the ordering load is the other per-width part of the
     read. A 128-bit column takes no value expression, so it gets the two null
     tests alone, which read the bitmap without loading the value."""
-    client.execute_sql(
-        f"CREATE TABLE t (pk BIGINT UNSIGNED NOT NULL PRIMARY KEY, {_PAYLOAD.replace(' NOT NULL', '')})")
-    seed = _ROWS + [(len(_ROWS), *[None] * len(_TYPES))]
+    client.execute_sql(f"CREATE TABLE t (pk BIGINT UNSIGNED NOT NULL PRIMARY KEY, {_PAYLOAD.replace(' NOT NULL', '')})")
+    seed = [*_ROWS, (len(_ROWS), *([None] * len(_TYPES)))]
     insert(client, "t", seed)
     assert bag(scanned(client, "t")) == dict.fromkeys(seed, 1)
 
@@ -153,20 +172,20 @@ def test_a_null_is_distinct_from_its_types_zero_in_every_column_type(client):
         zero = next(v for v in vals if v in _ZEROS)
         preds = [("IS NULL", lambda v: v is None), ("IS NOT NULL", lambda v: v is not None)]
         if tc not in (TC.U128, TC.I128, TC.UUID):
-            preds += [(f"= {lit(zero)}", lambda v: v is not None and v == zero),
-                      (f"> {lit(zero)}", lambda v: v is not None and v > zero)]
+            preds += [
+                (f"= {lit(zero)}", lambda v: v is not None and v == zero),
+                (f"> {lit(zero)}", lambda v: v is not None and v > zero),
+            ]
         for pred, keep in preds:
             want = {(r[0],): 1 for r in seed if keep(r[j])}
-            assert bag(rows(client, f"SELECT pk FROM t WHERE {_COLS[j - 1]} {pred}")) == want, \
-                f"{sql} {pred}"
+            assert bag(rows(client, f"SELECT pk FROM t WHERE {_COLS[j - 1]} {pred}")) == want, f"{sql} {pred}"
 
 
 # Neither a float, a string nor a BLOB has a key form.
 _KEYABLE = [(sql, vals) for sql, tc, vals in _TYPES if tc not in (TC.F32, TC.F64, TC.STRING, TC.BLOB)]
 
 
-@pytest.mark.parametrize("col_sql,vals", _KEYABLE,
-                         ids=[sql.split("(")[0].replace(" ", "_") for sql, _ in _KEYABLE])
+@pytest.mark.parametrize("col_sql,vals", _KEYABLE, ids=[sql.split("(")[0].replace(" ", "_") for sql, _ in _KEYABLE])
 def test_a_key_value_reads_back_as_written_by_either_encoder(client, col_sql, vals):
     """The same agreement on a *key* column, which the payload case cannot
     reach: the order-preserving encoding sign-flips, and the flip lives in the
@@ -195,8 +214,7 @@ def test_a_key_value_reads_back_as_written_by_either_encoder(client, col_sql, va
     for i, k in enumerate(vals):
         assert bag(client.seek(tid, schema, k)) == {(k, i): 1}
         assert bag(rows(client, f"SELECT v FROM ta WHERE k = {lit(k)}")) == {(i,): 1}
-        assert bag(rows(client, f"SELECT v FROM ta WHERE k < {lit(k)}")) == \
-            {(j,): 1 for j in range(i)}
+        assert bag(rows(client, f"SELECT v FROM ta WHERE k < {lit(k)}")) == {(j,): 1 for j in range(i)}
 
     client.delete(tid, schema, vals)
     assert bag(scanned(client, "ta")) == {}
@@ -220,8 +238,10 @@ def test_min_max_select_and_recede_by_each_types_own_order(client):
     client.execute_sql(
         f"CREATE TABLE t (ka INT NOT NULL, kb BIGINT NOT NULL, id BIGINT NOT NULL, {_PAYLOAD}, "
         "PRIMARY KEY (ka, kb, id)); "
-        + "; ".join(f"CREATE VIEW m_{c} AS SELECT ka, kb, MIN({c}) AS lo, MAX({c}) AS hi "
-                    "FROM t GROUP BY ka, kb" for c in cols))
+        + "; ".join(
+            f"CREATE VIEW m_{c} AS SELECT ka, kb, MIN({c}) AS lo, MAX({c}) AS hi FROM t GROUP BY ka, kb" for c in cols
+        )
+    )
     held = {g: [(_KEY_IDS[pk], *vals) for pk, *vals in _ROWS if pk != g] for g in range(len(_GROUPS))}
     # One statement per row, holding it in every group but its own.
     for pk, *vals in _ROWS:
@@ -230,8 +250,8 @@ def test_min_max_select_and_recede_by_each_types_own_order(client):
     def expect(held):
         for j, c in enumerate(cols):
             assert bag(scanned(client, f"m_{c}")) == {
-                (*_GROUPS[g], min(r[j] for r in rs), max(r[j] for r in rs)): 1
-                for g, rs in held.items()}, c
+                (*_GROUPS[g], min(r[j] for r in rs), max(r[j] for r in rs)): 1 for g, rs in held.items()
+            }, c
 
     expect(held)
     (ka, kb), gone = _GROUPS[1], (_KEY_IDS[0], _KEY_IDS[3])
@@ -274,8 +294,10 @@ def test_a_cast_of_a_constant_is_a_values_cell(client):
     cols = [f"c{i}" for i in range(len(_CAST_CELLS))]
     client.execute_sql(
         "CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, "
-        + ", ".join(f"{c} {ty}" for c, (ty, _, _) in zip(cols, _CAST_CELLS)) + "); "
-        "CREATE VIEW v AS SELECT * FROM t")
+        + ", ".join(f"{c} {ty}" for c, (ty, _, _) in zip(cols, _CAST_CELLS, strict=True))
+        + "); "
+        "CREATE VIEW v AS SELECT * FROM t"
+    )
     cells = ", ".join(cell for _, cell, _ in _CAST_CELLS)
     client.execute_sql(f"INSERT INTO t VALUES (1, {cells})")
     want = {(1, *(v for _, _, v in _CAST_CELLS)): 1}

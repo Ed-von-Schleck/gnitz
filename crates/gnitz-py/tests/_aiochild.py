@@ -2,11 +2,12 @@
 its exit status — and so run in an interpreter of their own (see `_childproc`):
 `python -m _aiochild <case> <target> <args...>`.
 """
+
 import asyncio
 import sys
 
-from gnitz import aio
 from _schemas import SCHEMAS, kv
+from gnitz import aio
 
 
 def syscalls(target, tid, n, mode):
@@ -33,6 +34,7 @@ def syscalls(target, tid, n, mode):
 
 def shutdown(target):
     """An exception escapes `asyncio.run` with work in flight."""
+
     async def main():
         conn = await aio.connect(target)
         schemas = await conn.resolve_table(SCHEMAS)

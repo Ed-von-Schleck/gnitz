@@ -5,8 +5,9 @@ Every expectation is a bag, weights included, and every timing is an eventual
 state polled under a deadline: the clock steps every `_RES_MS`, and the margins
 below are seconds wide.
 """
+
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import gnitz
 from _read import bag, rows
@@ -20,7 +21,7 @@ _DEADLINE = 30.0
 
 def _ts(t):
     """`t` (Unix seconds) as a TIMESTAMP literal."""
-    return f"TIMESTAMP '{datetime.fromtimestamp(t, timezone.utc):%Y-%m-%d %H:%M:%S.%f}'"
+    return f"TIMESTAMP '{datetime.fromtimestamp(t, UTC):%Y-%m-%d %H:%M:%S.%f}'"
 
 
 def _settles(client, view, want):
@@ -53,9 +54,7 @@ def _seed(client, t0):
     # 1 expired before it arrives, 2 expiring 1.5 s from now, 3 inside the window
     # for all of it, 4 not due until 1.5 s from now.
     stamps = {1: t0 - 2 * _W, 2: t0 - _W + 1.5, 3: t0, 4: t0 + 1.5}
-    client.execute_sql(
-        "INSERT INTO ev VALUES " + ", ".join(f"({i}, {_ts(t)}, {i})" for i, t in stamps.items())
-    )
+    client.execute_sql("INSERT INTO ev VALUES " + ", ".join(f"({i}, {_ts(t)}, {i})" for i, t in stamps.items()))
 
 
 def test_rows_leave_and_enter_as_the_clock_moves(own_server):
@@ -86,7 +85,7 @@ def test_rows_leave_and_enter_as_the_clock_moves(own_server):
 
         clock = rows(c, "SELECT * FROM _system.clock")
         assert len(clock) == 1 and clock[0]._weight == 1
-        assert abs(clock[0].now.replace(tzinfo=timezone.utc).timestamp() - time.time()) < 5
+        assert abs(clock[0].now.replace(tzinfo=UTC).timestamp() - time.time()) < 5
 
 
 def test_a_view_over_the_clock_is_rebuilt_at_boot(own_server):

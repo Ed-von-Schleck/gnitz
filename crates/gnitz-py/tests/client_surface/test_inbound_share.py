@@ -9,8 +9,8 @@ it arrived on, whichever that is.
 import asyncio
 
 import gnitz
-from gnitz import aio
 from _schemas import KV, kv
+from gnitz import aio
 
 # The budget's floor: the pushes below together weigh several times it.
 INBOUND_BYTES = 64 << 20

@@ -17,6 +17,7 @@ side is test_bag_valued_input.py's.
 
 Run with GNITZ_WORKERS=4: ν must cancel per worker, before the output exchange.
 """
+
 import operator
 from collections import Counter
 
@@ -48,10 +49,14 @@ _ON = {
     "pair": ("a.k = b.k AND a.x = b.y", lambda ar, br: _EQ(ar["k"], br["k"]) and _EQ(ar["x"], br["y"])),
     # A conjunct over the null-supplying side alone filters that side's input.
     "eq_on_b": ("a.k = b.k AND b.y > 20", lambda ar, br: _EQ(ar["k"], br["k"]) and _GT(br["y"], 20)),
-    "band_on_b": ("a.k = b.k AND a.x <= b.y AND b.id > 3",
-                  lambda ar, br: _EQ(ar["k"], br["k"]) and _LE(ar["x"], br["y"]) and br["id"] > 3),
-    **{f"range_{n}": (f"a.x {op} b.y", lambda ar, br, f=known(f): f(ar["x"], br["y"]))
-       for n, (op, f) in RANGE_OPS.items()},
+    "band_on_b": (
+        "a.k = b.k AND a.x <= b.y AND b.id > 3",
+        lambda ar, br: _EQ(ar["k"], br["k"]) and _LE(ar["x"], br["y"]) and br["id"] > 3,
+    ),
+    **{
+        f"range_{n}": (f"a.x {op} b.y", lambda ar, br, f=known(f): f(ar["x"], br["y"]))  # noqa: B008 (binds this iteration's f)
+        for n, (op, f) in RANGE_OPS.items()
+    },
 }
 
 # view -> (ON, kind, SQL WHERE or None, the same filter over the output pair).
@@ -71,8 +76,12 @@ _VIEWS = {
     "eq_full_where_a": ("eq", "FULL", "a.id2 IS NOT NULL", lambda ar, br: ar is not None),
     "band_left_where_a": ("band", "LEFT", "a.x > 15", lambda ar, br: _GT(ar["x"], 15)),
     "band_left_unmatched": ("band", "LEFT", "b.id IS NULL", lambda ar, br: br is None),
-    "eq_on_b_left_where_a": ("eq_on_b", "LEFT", "a.x > 15 AND b.id IS NULL",
-                             lambda ar, br: _GT(ar["x"], 15) and br is None),
+    "eq_on_b_left_where_a": (
+        "eq_on_b",
+        "LEFT",
+        "a.x > 15 AND b.id IS NULL",
+        lambda ar, br: _GT(ar["x"], 15) and br is None,
+    ),
     "range_lt_left_where_a": ("range_lt", "LEFT", "a.x > 15", lambda ar, br: _GT(ar["x"], 15)),
 }
 
@@ -84,10 +93,12 @@ _COLS = {"a": ("k", "x", "s", "note"), "b": ("k", "y")}
 # `_COLS` order; a `None` row deletes the key. Every `a` row has id1 = 0.
 _CHURN = [
     # No b yet: every preserved row fills, a NULL key and a NULL range column alike.
-    ("INSERT INTO a VALUES (0, 1, 1, 10, 'alpha', 7), (0, 2, 2, 20, 'beta', NULL), "
-     "(0, 3, NULL, 30, 'gamma', 42), (0, 4, 3, NULL, 'delta', NULL)", "a",
-     {1: (1, 10, "alpha", 7), 2: (2, 20, "beta", None), 3: (None, 30, "gamma", 42),
-      4: (3, None, "delta", None)}),
+    (
+        "INSERT INTO a VALUES (0, 1, 1, 10, 'alpha', 7), (0, 2, 2, 20, 'beta', NULL), "
+        "(0, 3, NULL, 30, 'gamma', 42), (0, 4, 3, NULL, 'delta', NULL)",
+        "a",
+        {1: (1, 10, "alpha", 7), 2: (2, 20, "beta", None), 3: (None, 30, "gamma", 42), 4: (3, None, "delta", None)},
+    ),
     # b rows no key matches; b(2) is still a range match for `>`.
     inserting("b", {1: (None, None), 2: (None, 5)}),
     # a(1)'s first match retracts its fill in the epoch the pair appears.
@@ -128,42 +139,55 @@ def test_an_outer_join_null_fills_exactly_its_unmatched_rows_through_churn(clien
         "CREATE TABLE b (id BIGINT NOT NULL PRIMARY KEY, k BIGINT, y BIGINT); "
         "CREATE TABLE c (id BIGINT NOT NULL PRIMARY KEY, w BIGINT NOT NULL); "
         "INSERT INTO c VALUES (1, 50), (2, 5), (3, 0); "
-        + "; ".join(f"CREATE VIEW {name} AS SELECT {_OUT} FROM a {kind} JOIN b ON {_ON[on][0]}"
-                    + (f" WHERE {where}" if where else "")
-                    for name, (on, kind, where, _) in _VIEWS.items()) + "; "
+        + "; ".join(
+            f"CREATE VIEW {name} AS SELECT {_OUT} FROM a {kind} JOIN b ON {_ON[on][0]}"
+            + (f" WHERE {where}" if where else "")
+            for name, (on, kind, where, _) in _VIEWS.items()
+        )
+        + "; "
         "CREATE VIEW grouped AS SELECT b.y AS yy, COUNT(*) AS n FROM a LEFT JOIN b ON a.k = b.k "
         "WHERE a.x > 15 GROUP BY b.y; "
         "CREATE VIEW band_grouped AS SELECT b.y AS yy, COUNT(*) AS n "
         "FROM a LEFT JOIN b ON a.k = b.k AND a.x <= b.y WHERE a.x > 15 GROUP BY b.y; "
         "CREATE VIEW range_distinct AS SELECT DISTINCT b.id AS bid FROM a LEFT JOIN b ON a.x < b.y "
         "WHERE a.x > 15; "
-        + "; ".join(f"CREATE VIEW cut_{on} AS WITH d AS (SELECT a.id2 AS aid, b.id AS bid "
-                    f"FROM a LEFT JOIN b ON {_ON[on][0]}) SELECT aid, bid FROM d"
-                    for on in ("band", "range_lt")) + "; "
+        + "; ".join(
+            f"CREATE VIEW cut_{on} AS WITH d AS (SELECT a.id2 AS aid, b.id AS bid "
+            f"FROM a LEFT JOIN b ON {_ON[on][0]}) SELECT aid, bid FROM d"
+            for on in ("band", "range_lt")
+        )
+        + "; "
         "CREATE VIEW promoted AS SELECT a.id2 AS aid, c.id AS cid "
-        "FROM a LEFT JOIN b ON a.k = b.k JOIN c ON a.id2 = c.id WHERE b.y = c.w")
+        "FROM a LEFT JOIN b ON a.k = b.k JOIN c ON a.id2 = c.id WHERE b.y = c.w"
+    )
     c = {1: 50, 2: 5, 3: 0}
 
     state = {"a": {}, "b": {}}
     for sql in churn(client, state, _CHURN):
-        A, B = ([{"id": key, **dict(zip(_COLS[t], row))} for key, row in state[t].items()] for t in "ab")
+        A, B = ([{"id": key, **dict(zip(_COLS[t], row, strict=True))} for key, row in state[t].items()] for t in "ab")
 
         for name, (on, kind, _, where) in _VIEWS.items():
             assert bag(scanned(client, name), "aid", "s", "note", "bid") == Counter(
                 (_col(ar, "id"), _col(ar, "s"), _col(ar, "note"), _col(br, "id"))
-                for ar, br in _join(A, B, _ON[on][1], kind) if where is None or where(ar, br)), (sql, name)
+                for ar, br in _join(A, B, _ON[on][1], kind)
+                if where is None or where(ar, br)
+            ), (sql, name)
         for name, on in (("grouped", "eq"), ("band_grouped", "band")):
-            assert bag(scanned(client, name), "yy", "n") == dict.fromkeys(Counter(
-                _col(br, "y") for ar, br in _join(A, B, _ON[on][1], "LEFT") if _GT(ar["x"], 15)).items(), 1), \
-                (sql, name)
+            assert bag(scanned(client, name), "yy", "n") == dict.fromkeys(
+                Counter(_col(br, "y") for ar, br in _join(A, B, _ON[on][1], "LEFT") if _GT(ar["x"], 15)).items(), 1
+            ), (sql, name)
         assert bag(scanned(client, "range_distinct"), "bid") == {
-            (_col(br, "id"),): 1 for ar, br in _join(A, B, _ON["range_lt"][1], "LEFT") if _GT(ar["x"], 15)}, sql
+            (_col(br, "id"),): 1 for ar, br in _join(A, B, _ON["range_lt"][1], "LEFT") if _GT(ar["x"], 15)
+        }, sql
         for on in ("band", "range_lt"):
             assert bag(scanned(client, f"cut_{on}"), "aid", "bid") == Counter(
-                (ar["id"], _col(br, "id")) for ar, br in _join(A, B, _ON[on][1], "LEFT")), (sql, on)
+                (ar["id"], _col(br, "id")) for ar, br in _join(A, B, _ON[on][1], "LEFT")
+            ), (sql, on)
         assert bag(scanned(client, "promoted"), "aid", "cid") == Counter(
-            (ar["id"], ar["id"]) for ar, br in _join(A, B, _ON["eq"][1], "LEFT")
-            if ar["id"] in c and _EQ(_col(br, "y"), c[ar["id"]])), sql
+            (ar["id"], ar["id"])
+            for ar, br in _join(A, B, _ON["eq"][1], "LEFT")
+            if ar["id"] in c and _EQ(_col(br, "y"), c[ar["id"]])
+        ), sql
 
 
 def test_a_band_null_fill_over_a_join_keyed_input_counts_each_row_once(client):
@@ -175,7 +199,8 @@ def test_a_band_null_fill_over_a_join_keyed_input_counts_each_row_once(client):
         "CREATE TABLE r (id BIGINT NOT NULL PRIMARY KEY, g BIGINT NOT NULL, y BIGINT NOT NULL); "
         "CREATE VIEW band_over_join AS SELECT d.v AS v, r.id AS rid "
         "FROM (SELECT p.g AS g, p.x AS x, q.v AS v FROM p JOIN q ON p.k = q.k) d "
-        "LEFT JOIN r ON d.g = r.g AND d.x <= r.y")
+        "LEFT JOIN r ON d.g = r.g AND d.x <= r.y"
+    )
     steps = [
         inserting("q", {1: 7, 2: 8}),
         # p(1) and p(2) share `k` and so `v`, and differ only in `x`.

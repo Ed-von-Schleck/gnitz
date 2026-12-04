@@ -72,7 +72,9 @@ def test_only_what_a_query_evaluates_raises(e):
     """A CASE branch not taken and an AND already false raise nothing; an OR
     already true neither. An IS NULL reads the value it tests, so it raises."""
     assert bag(rows(e, "SELECT id, CASE WHEN z <> 0 THEN i / z END AS q FROM e WHERE id <> 3"), "id", "q") == {
-        (1, 2): 1, (2, None): 1}
+        (1, 2): 1,
+        (2, None): 1,
+    }
     assert bag(rows(e, "SELECT id FROM e WHERE z <> 0 AND i / z > 1"), "id") == {(1,): 1}
     assert bag(rows(e, "SELECT id FROM e WHERE z = 0 OR i / z > 1"), "id") == {(1,): 1, (2,): 1}
     with pytest.raises(gnitz.GnitzDataError, match="division by zero"):
@@ -105,7 +107,8 @@ def test_a_sum_past_its_type_is_null_and_comes_back(client):
         f"INSERT INTO s VALUES (1, 1, {BIG}, {2**63}, {DMAX}), (2, 1, -1, 1, -0.07)"
     )
     assert bag(scanned(client, "sums"), "g", "si", "su", "sd") == {
-        (1, BIG - 1, 2**63 + 1, D("92233720368547758.00")): 1}
+        (1, BIG - 1, 2**63 + 1, D("92233720368547758.00")): 1
+    }
     client.execute_sql(f"INSERT INTO s VALUES (3, 1, {BIG}, {2**63}, 1.00)")
     assert bag(scanned(client, "sums"), "g", "si", "su", "sd") == {(1, None, None, None): 1}
     (avg,) = [r["ai"] for r in scanned(client, "sums")]
@@ -113,8 +116,7 @@ def test_a_sum_past_its_type_is_null_and_comes_back(client):
     with pytest.raises(gnitz.GnitzDataError, match="integer out of range"):
         rows(client, "SELECT SUM(i) FROM s")
     client.execute_sql("DELETE FROM s WHERE id = 1")
-    assert bag(scanned(client, "sums"), "g", "si", "su", "sd") == {
-        (1, BIG - 1, 2**63 + 1, D("0.93")): 1}
+    assert bag(scanned(client, "sums"), "g", "si", "su", "sd") == {(1, BIG - 1, 2**63 + 1, D("0.93")): 1}
     assert bag(rows(client, "SELECT SUM(i) AS si FROM s"), "si") == {(BIG - 1,): 1}
 
 
@@ -169,13 +171,15 @@ def test_exact_numbers_of_two_scales_compare_and_key_exactly(client):
         assert bag(scanned(client, "eq_int"), "id", "qid") == {(a, b): 1 for a, b in pairs if p[a][1] == q[b]}
         matched = {(a, b): 1 for a, b in pairs if p[a][0] == q[b]}
         assert bag(scanned(client, "lj"), "id", "qid") == matched | {
-            (a, None): 1 for a in p if not any(p[a][0] == q[b] for b in q)}
+            (a, None): 1 for a in p if not any(p[a][0] == q[b] for b in q)
+        }
         assert bag(scanned(client, "within"), "id") == {(a,): 1 for a in p if p[a][0] in q.values()}
         # A set operation meets at the finer scale, where a value with none is NULL.
         values = {at3(d) for d, _ in p.values()} | set(q.values())
         assert bag(scanned(client, "un"), "v") == {(v,): 1 for v in values}
         assert bag(scanned(client, "ex"), "v") == {
-            (v,): 1 for v in {at3(d) for d, _ in p.values()} if v not in q.values()}
+            (v,): 1 for v in {at3(d) for d, _ in p.values()} if v not in q.values()
+        }
         if step == 0:
             client.execute_sql("DELETE FROM q WHERE id = 10; INSERT INTO q VALUES (30, 2)")
             del q[10]

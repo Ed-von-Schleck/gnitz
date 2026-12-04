@@ -4,14 +4,14 @@ import os
 import shutil
 import warnings
 
-import pytest
 import gnitz
-from gnitz import aio
-from gnitz.testing import fresh_schema
+import pytest
 from _paths import REPO_ROOT
-from _uid import uid
 from _replication import check, follower_of, primary
 from _serverproc import MULTI, SWEEP_ENV, ServerProc
+from _uid import uid
+from gnitz import aio
+from gnitz.testing import fresh_schema
 
 _TMP_DIR = str(REPO_ROOT / "tmp")
 os.makedirs(_TMP_DIR, exist_ok=True)
@@ -54,6 +54,7 @@ _SUN_PATH_BUDGET = 100
 
 # ── fixtures ──────────────────────────────────────────────────────────────────
 
+
 @pytest.fixture(scope="session")
 def _sock_path(tmp_path_factory):
     """Mints socket paths for every server the suite starts.
@@ -74,8 +75,7 @@ def _sock_path(tmp_path_factory):
     def make() -> str:
         path = str(sock_dir / f"{next(counter)}.sock")
         assert len(os.fsencode(path)) < _SUN_PATH_BUDGET, (
-            f"socket path is {len(os.fsencode(path))} bytes, over the "
-            f"{_SUN_PATH_BUDGET}-byte sun_path budget: {path}"
+            f"socket path is {len(os.fsencode(path))} bytes, over the {_SUN_PATH_BUDGET}-byte sun_path budget: {path}"
         )
         return path
 
@@ -301,9 +301,12 @@ def priced(client):
     test to run before or after the views it creates."""
     client.execute_sql(
         "CREATE TABLE t (id BIGINT NOT NULL PRIMARY KEY, cat BIGINT NOT NULL, "
-        "price DECIMAL(10, 2) NOT NULL, qty NUMERIC(8, 3))")
-    return ("INSERT INTO t VALUES (1, 1, 12.50, 3), (2, 1, 0.10, 3.5), "
-            "(3, 2, '7.125', '0.001'), (4, 2, -0.5, NULL), (5, 3, 1.005, 2)")
+        "price DECIMAL(10, 2) NOT NULL, qty NUMERIC(8, 3))"
+    )
+    return (
+        "INSERT INTO t VALUES (1, 1, 12.50, 3), (2, 1, 0.10, 3.5), "
+        "(3, 2, '7.125', '0.001'), (4, 2, -0.5, NULL), (5, 3, 1.005, 2)"
+    )
 
 
 # ── mirror fixtures ───────────────────────────────────────────────────────────
@@ -328,6 +331,7 @@ def mirror_on(tmp_path):
     temporary directory is reclaimed.
     """
     with contextlib.ExitStack() as stack:
+
         def make(base_dir, target, schema="public", **attach):
             client = stack.enter_context(gnitz.connect(target, schema=schema))
             client.mirror_at(base_dir, **attach)

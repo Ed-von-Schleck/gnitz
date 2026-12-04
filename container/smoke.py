@@ -46,25 +46,37 @@ def wait_ready(name: str, timeout: float = 60.0) -> str:
 
 def physical_cores() -> int:
     """The host's physical cores, which a container shares: SMT siblings count once."""
-    return len({
-        (cpu / "topology" / "thread_siblings_list").read_text().strip()
-        for cpu in Path("/sys/devices/system/cpu").glob("cpu[0-9]*")
-        if (cpu / "topology").is_dir()
-    })
+    return len(
+        {
+            (cpu / "topology" / "thread_siblings_list").read_text().strip()
+            for cpu in Path("/sys/devices/system/cpu").glob("cpu[0-9]*")
+            if (cpu / "topology").is_dir()
+        }
+    )
 
 
 def serve(name: str, volume: str) -> str:
     """Boot the server, and return the TLS target the host dials."""
     run(
-        "run", "--detach", "--name", name,
-        "--security-opt", f"seccomp={SECCOMP}",
+        "run",
+        "--detach",
+        "--name",
+        name,
+        "--security-opt",
+        f"seccomp={SECCOMP}",
         f"--cpus={CPUS}",
-        "--volume", f"{volume}:/data",
-        "--publish", f"127.0.0.1::{PORT}",
+        "--volume",
+        f"{volume}:/data",
+        "--publish",
+        f"127.0.0.1::{PORT}",
         IMAGE,
-        "--workers=auto", "--log-level=normal",
-        f"--tls-listen=0.0.0.0:{PORT}", "--tls-name=localhost", "--auth-tokens=/data/tokens",
-        "/data", "/data/gnitz.sock",
+        "--workers=auto",
+        "--log-level=normal",
+        f"--tls-listen=0.0.0.0:{PORT}",
+        "--tls-name=localhost",
+        "--auth-tokens=/data/tokens",
+        "/data",
+        "/data/gnitz.sock",
     )
     logs = wait_ready(name)
     # A quota of 3 CPUs below the host's: unpinned, and a worker per physical

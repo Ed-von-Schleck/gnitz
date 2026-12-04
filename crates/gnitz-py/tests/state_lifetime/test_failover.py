@@ -11,7 +11,6 @@ while the log still holds every zone past it.
 
 import gnitz
 import pytest
-
 from _read import rows
 from _replication import SCHEMA, bootstraps, caught_up, check, churn, follower_of, load, primary, rolled_back
 from _serverproc import ServerProc, await_log

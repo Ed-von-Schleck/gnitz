@@ -3,8 +3,8 @@ it back as bags, and the refusal an FK violation raises."""
 
 import contextlib
 
-import pytest
 import gnitz
+import pytest
 from _read import bag, scanned
 from _sql import insert
 

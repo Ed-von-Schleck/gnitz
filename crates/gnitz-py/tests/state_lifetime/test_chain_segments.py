@@ -12,8 +12,8 @@ that comes back empty or short. Every test reads the view's Z-set against the
 value recomputed from the rows pushed.
 """
 
-import pytest
 import gnitz
+import pytest
 from _read import bag, rows, scanned
 from _serverproc import disk_usage
 from _sql import insert, values
@@ -36,7 +36,8 @@ def _build(conn, orders):
         f"INSERT INTO customers VALUES {values(customers)}; "
         f"INSERT INTO orders VALUES {values(orders)}; "
         "CREATE VIEW by_region AS SELECT c.region, COUNT(*) AS n, SUM(o.amount) AS total "
-        "FROM orders o JOIN customers c ON o.customer_id = c.id GROUP BY c.region")
+        "FROM orders o JOIN customers c ON o.customer_id = c.id GROUP BY c.region"
+    )
     view = conn.resolve_table("by_region")[0]
     [segment] = rows(conn, f"SELECT view_id FROM _system.views WHERE owner_view_id = {view}")
     return segment.view_id

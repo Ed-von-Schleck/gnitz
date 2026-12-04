@@ -24,20 +24,23 @@ def test_a_join_view_seek_returns_every_row_of_its_key(own_server):
             "CREATE TABLE dim (id BIGINT NOT NULL PRIMARY KEY, k BIGINT NOT NULL); "
             "CREATE TABLE fact (id BIGINT NOT NULL PRIMARY KEY, k BIGINT NOT NULL, s TEXT NOT NULL); "
             "CREATE VIEW jv AS SELECT f.id AS fid, d.id AS did, f.s AS s "
-            "FROM fact f JOIN dim d ON f.k = d.k")
+            "FROM fact f JOIN dim d ON f.k = d.k"
+        )
         client.execute_sql("INSERT INTO dim VALUES " + ", ".join(f"({i}, {i})" for i in range(ndims)))
         # Distinct strings: a Z-set row is (PK, payload), so equal payloads would
         # consolidate a group down to one row.
         facts = {f: f"{f:08d}".ljust(width, "x") for f in range(nfacts)}
         fact_id, fact_schema = client.resolve_table("fact")
-        client.push(fact_id, gnitz.ZSetBatch(fact_schema).extend(
-            {"id": f, "k": f % ndims, "s": s} for f, s in facts.items()))
+        client.push(
+            fact_id, gnitz.ZSetBatch(fact_schema).extend({"id": f, "k": f % ndims, "s": s} for f, s in facts.items())
+        )
         client.execute_sql("DELETE FROM fact WHERE id = 5")
         del facts[5]
 
         vid, schema = client.resolve_table("jv")
         for k in range(ndims):
             got = client.seek(vid, schema, pk=k).including_hidden()
-            assert bag(got, "_join_pk", "fid", "did", "s") == \
-                {(k, f, k, s): 1 for f, s in facts.items() if f % ndims == k}, f"seek(jv, {k})"
+            assert bag(got, "_join_pk", "fid", "did", "s") == {
+                (k, f, k, s): 1 for f, s in facts.items() if f % ndims == k
+            }, f"seek(jv, {k})"
         assert list(client.seek(vid, schema, pk=ndims + 1000)) == []

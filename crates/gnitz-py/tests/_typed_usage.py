@@ -3,6 +3,7 @@ each client class returns. `test_typing` runs ty over it with every warning an
 error (the project's `[tool.ty]`), so an `assert_type` that no longer holds fails there, and so does a
 `ty: ignore` on a line that has stopped being an error.
 """
+
 import asyncio
 from typing import Any, assert_type
 
@@ -44,7 +45,7 @@ def blocking(client: gnitz.GnitzClient) -> None:
     assert_type(client.seek_by_index(tid, KV, [1], [10]), ScanResult)
     assert_type(client.scan_many([(tid, KV)]), list[ScanResult])
     assert_type(client.resolve_table("t"), tuple[int, Schema])
-    rows, cursor = client.delta_read(tid, KV)
+    _rows, cursor = client.delta_read(tid, KV)
     assert_type(client.delta_read(tid, KV, cursor), tuple[ScanResult, tuple[int, int]])
     assert_type(client.mirror_view("v"), PollResult)
     assert_type(client.sync().mirrored, list[PollResult])

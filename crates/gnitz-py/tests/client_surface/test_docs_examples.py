@@ -8,8 +8,8 @@ error the `text` block right after it shows, written for the schema `public`.
 
 import re
 
-import pytest
 import gnitz
+import pytest
 from _paths import REPO_ROOT
 
 DOCS = REPO_ROOT / "docs" / "src"
@@ -17,8 +17,7 @@ DOCS = REPO_ROOT / "docs" / "src"
 _FENCE = re.compile(r"^```(sql|sql,refused|text)\n(.*?)^```$", re.DOTALL | re.MULTILINE)
 
 PAGES = sorted(
-    p for p in [REPO_ROOT / "README.md", *DOCS.rglob("*.md")]
-    if re.search(r"^```sql", p.read_text(), re.MULTILINE)
+    p for p in [REPO_ROOT / "README.md", *DOCS.rglob("*.md")] if re.search(r"^```sql", p.read_text(), re.MULTILINE)
 )
 
 

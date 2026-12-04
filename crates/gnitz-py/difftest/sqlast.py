@@ -20,7 +20,7 @@ TYPES = (INT, I32, I16, TEXT, DOUBLE, BOOL, DECIMAL, DEC3, DATE, TIMESTAMP)
 INTEGRAL = frozenset({INT, I32, I16})
 # A narrow integer type's least and greatest values, past which its arithmetic
 # overflows.
-NARROW_RANGE = {I32: (-2**31, 2**31 - 1), I16: (-2**15, 2**15 - 1)}
+NARROW_RANGE = {I32: (-(2**31), 2**31 - 1), I16: (-(2**15), 2**15 - 1)}
 NARROW = frozenset(NARROW_RANGE)
 DECIMALS = frozenset({DECIMAL, DEC3})
 EXACT = INTEGRAL | DECIMALS
@@ -77,14 +77,15 @@ class Column:
 class Relation:
     """A table, stream or view, as every engine holds it. A table's key
     columns lead its columns."""
+
     name: str
-    kind: str                       # "table" | "stream" | "view"
+    kind: str  # "table" | "stream" | "view"
     columns: tuple[Column, ...]
-    pk: tuple[str, ...] = ()        # tables and streams only
+    pk: tuple[str, ...] = ()  # tables and streams only
     sources: frozenset[str] = frozenset()
-    opts: dict = field(default_factory=dict)   # gnitz's WITH options, and CLUSTER BY
-    query: Any = None               # a view's body
-    unique: tuple[str, ...] = ()    # a table's UNIQUE columns
+    opts: dict = field(default_factory=dict)  # gnitz's WITH options, and CLUSTER BY
+    query: Any = None  # a view's body
+    unique: tuple[str, ...] = ()  # a table's UNIQUE columns
     # A table's foreign keys: (column, referenced table, its key column).
     refs: tuple[tuple[str, str, str], ...] = ()
 
@@ -93,7 +94,7 @@ class Relation:
 
     @property
     def payload(self) -> tuple[Column, ...]:
-        return self.columns[len(self.pk):]
+        return self.columns[len(self.pk) :]
 
     @property
     def buildable(self) -> bool:
@@ -101,10 +102,11 @@ class Relation:
         return not self.opts.get("capacity")
 
     def key_of(self, row: tuple) -> tuple:
-        return row[:len(self.pk)]
+        return row[: len(self.pk)]
 
 
 # ── expressions ──────────────────────────────────────────────────────────────
+
 
 class Expr:
     type: str
@@ -113,7 +115,7 @@ class Expr:
     # which a gnitz view reads as NULL and a plain query raises on.
     overflows = False
 
-    def children(self) -> tuple["Expr", ...]:
+    def children(self) -> tuple[Expr, ...]:
         return ()
 
     def walk(self):
@@ -151,7 +153,7 @@ class Lit(Expr):
 
 @dataclass(frozen=True)
 class Arith(Strict):
-    op: str                         # + - * / %
+    op: str  # + - * / %
     a: Expr
     b: Expr
     type: str
@@ -201,7 +203,7 @@ class Concat(Strict):
 
 @dataclass(frozen=True)
 class Cmp(Strict):
-    op: str                         # = <> < <= > >=
+    op: str  # = <> < <= > >=
     a: Expr
     b: Expr
     type: str = BOOL
@@ -212,7 +214,7 @@ class Cmp(Strict):
 
 @dataclass(frozen=True)
 class Logic(Strict):
-    op: str                         # AND | OR
+    op: str  # AND | OR
     a: Expr
     b: Expr
     type: str = BOOL
@@ -268,7 +270,7 @@ class Like(Strict):
     a: Expr
     pattern: str
     negated: bool
-    ci: bool = False                # ILIKE
+    ci: bool = False  # ILIKE
     type: str = BOOL
 
     def children(self):
@@ -280,6 +282,7 @@ class Func(Strict):
     """A scalar function whose NULL behaviour is "NULL in, NULL out", except
     COALESCE, GREATEST and LEAST, which are NULL only when every argument is,
     CONCAT, which skips a NULL, and NULLIF, which makes one."""
+
     name: str
     args: tuple[Expr, ...]
     type: str
@@ -304,7 +307,7 @@ class Func(Strict):
 
 @dataclass(frozen=True)
 class Extract(Strict):
-    field: str                      # YEAR MONTH DAY HOUR MINUTE DOW DOY QUARTER
+    field: str  # YEAR MONTH DAY HOUR MINUTE DOW DOY QUARTER
     a: Expr
     type: str = INT
 
@@ -314,7 +317,7 @@ class Extract(Strict):
 
 @dataclass(frozen=True)
 class DateTrunc(Strict):
-    unit: str                       # year month day hour
+    unit: str  # year month day hour
     a: Expr
     type: str = TIMESTAMP
 
@@ -364,6 +367,7 @@ RANKS = frozenset({"ROW_NUMBER", "RANK", "DENSE_RANK"})
 @dataclass(frozen=True)
 class Order:
     """One ORDER BY item: `nulls` is "FIRST", "LAST" or None for the default."""
+
     expr: Expr
     desc: bool
     nulls: str | None = None
@@ -373,12 +377,13 @@ class Order:
 class Agg(Expr):
     """An aggregate, or with `window` set a window call over `partition` and
     `order`; a rank is a window call only."""
-    fn: str                         # COUNT SUM MIN MAX AVG BOOL_AND BOOL_OR, or a rank; arg None = COUNT(*)
+
+    fn: str  # COUNT SUM MIN MAX AVG BOOL_AND BOOL_OR, or a rank; arg None = COUNT(*)
     arg: Expr | None
     distinct: bool = False
     window: bool = False
     partition: tuple[Expr, ...] = ()
-    order: tuple["Order", ...] = ()
+    order: tuple[Order, ...] = ()
 
     @property
     def type(self):
@@ -402,7 +407,7 @@ class Agg(Expr):
 
 @dataclass(frozen=True)
 class Exists(Expr):
-    query: "Select"
+    query: Select
     negated: bool
     type: str = BOOL
     nullable: bool = False
@@ -411,7 +416,7 @@ class Exists(Expr):
 @dataclass(frozen=True)
 class InSub(Expr):
     a: Expr
-    query: "Select"
+    query: Select
     negated: bool
     type: str = BOOL
     nullable: bool = True
@@ -424,8 +429,8 @@ class InSub(Expr):
 class Quant(Expr):
     a: Expr
     op: str
-    quant: str                      # ANY | ALL
-    query: "Select"
+    quant: str  # ANY | ALL
+    query: Select
     type: str = BOOL
     nullable: bool = True
 
@@ -435,7 +440,7 @@ class Quant(Expr):
 
 @dataclass(frozen=True)
 class Scalar(Expr):
-    query: "Select"
+    query: Select
     nullable: bool = True
 
     @property
@@ -444,6 +449,7 @@ class Scalar(Expr):
 
 
 # ── queries ──────────────────────────────────────────────────────────────────
+
 
 @dataclass(frozen=True)
 class Rel:
@@ -462,7 +468,7 @@ class Rel:
 
 @dataclass(frozen=True)
 class Join:
-    kind: str                       # INNER LEFT RIGHT FULL CROSS
+    kind: str  # INNER LEFT RIGHT FULL CROSS
     left: Any
     right: Any
     on: Expr | None
@@ -477,7 +483,7 @@ class Join:
 
 @dataclass(frozen=True)
 class Derived:
-    query: Any                      # Select | SetOp
+    query: Any  # Select | SetOp
     alias: str
     as_cte: bool
 
@@ -488,7 +494,7 @@ class Derived:
 @dataclass(frozen=True)
 class Select:
     items: tuple[tuple[Expr, str], ...]
-    src: Any                        # Rel | Join | Derived
+    src: Any  # Rel | Join | Derived
     where: Expr | None = None
     group_by: tuple[Expr, ...] = ()
     having: Expr | None = None
@@ -501,7 +507,7 @@ class Select:
 
 @dataclass(frozen=True)
 class SetOp:
-    op: str                         # UNION INTERSECT EXCEPT
+    op: str  # UNION INTERSECT EXCEPT
     all: bool
     left: Select
     right: Select
@@ -510,8 +516,11 @@ class SetOp:
 def can_raise(e: Expr) -> bool:
     """Whether evaluating `e` outside a view can be an error: a division by
     what may be zero, or a narrow integer result outside its type."""
-    return any(n.overflows or (isinstance(n, Arith) and n.op in "/%" and not (
-        isinstance(n.b, Lit) and n.b.value not in (0, None))) for n in e.walk())
+    return any(
+        n.overflows
+        or (isinstance(n, Arith) and n.op in "/%" and not (isinstance(n.b, Lit) and n.b.value not in (0, None)))
+        for n in e.walk()
+    )
 
 
 def is_constant(e: Expr) -> bool:
@@ -522,7 +531,10 @@ def is_constant(e: Expr) -> bool:
 def output_columns(q) -> list[Column]:
     if isinstance(q, SetOp):
         left, right = output_columns(q.left), output_columns(q.right)
-        return [Column(a.name, join_type(a.type, b.type), a.nullable or b.nullable) for a, b in zip(left, right)]
+        return [
+            Column(a.name, join_type(a.type, b.type), a.nullable or b.nullable)
+            for a, b in zip(left, right, strict=True)
+        ]
     return [Column(alias, e.type, e.nullable) for e, alias in q.items]
 
 
@@ -567,11 +579,12 @@ class Write:
 
     An upsert with no `update_cols` does nothing on a conflict. A delete with
     `rows` deletes those keys, one tuple each."""
-    kind: str                       # insert | upsert | update | delete
+
+    kind: str  # insert | upsert | update | delete
     table: Relation
     rows: tuple[tuple[Any, ...], ...] = ()
     set_: tuple[tuple[str, Expr], ...] = ()
     where: Expr | None = None
     update_cols: tuple[str, ...] = ()
     push: bool = False
-    seq: int | None = None          # a stream insert's push sequence number
+    seq: int | None = None  # a stream insert's push sequence number

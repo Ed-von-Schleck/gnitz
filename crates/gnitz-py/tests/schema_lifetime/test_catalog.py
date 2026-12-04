@@ -20,15 +20,25 @@ def test_create_table_hands_back_the_declared_columns_up_to_the_cap(client):
 
     The per-type value round trip is `value_domain/test_value_round_trip.py`'s.
     """
-    cols = [gnitz.ColumnDef("val", gnitz.TypeCode.I64),
-            gnitz.ColumnDef("pk", gnitz.TypeCode.U64)]
-    cols += [gnitz.ColumnDef(f"c_{tc.name.lower()}", tc, is_nullable=True)
-             for tc in (gnitz.TypeCode.U8, gnitz.TypeCode.I8, gnitz.TypeCode.U16,
-                        gnitz.TypeCode.I16, gnitz.TypeCode.U32, gnitz.TypeCode.I32,
-                        gnitz.TypeCode.F32, gnitz.TypeCode.U64, gnitz.TypeCode.F64,
-                        gnitz.TypeCode.STRING)]
-    cols += [gnitz.ColumnDef(f"pad{i}", gnitz.TypeCode.I64, is_nullable=True)
-             for i in range(gnitz.MAX_COLUMNS - len(cols))]
+    cols = [gnitz.ColumnDef("val", gnitz.TypeCode.I64), gnitz.ColumnDef("pk", gnitz.TypeCode.U64)]
+    cols += [
+        gnitz.ColumnDef(f"c_{tc.name.lower()}", tc, is_nullable=True)
+        for tc in (
+            gnitz.TypeCode.U8,
+            gnitz.TypeCode.I8,
+            gnitz.TypeCode.U16,
+            gnitz.TypeCode.I16,
+            gnitz.TypeCode.U32,
+            gnitz.TypeCode.I32,
+            gnitz.TypeCode.F32,
+            gnitz.TypeCode.U64,
+            gnitz.TypeCode.F64,
+            gnitz.TypeCode.STRING,
+        )
+    ]
+    cols += [
+        gnitz.ColumnDef(f"pad{i}", gnitz.TypeCode.I64, is_nullable=True) for i in range(gnitz.MAX_COLUMNS - len(cols))
+    ]
     tid = client.create_table("t", gnitz.Schema(cols, [1]))
 
     resolved, schema = client.resolve_table("t")
@@ -40,12 +50,16 @@ def test_create_table_hands_back_the_declared_columns_up_to_the_cap(client):
 def test_only_a_base_table_registers_an_fk_and_a_self_reference_names_itself(client):
     client.execute_sql(
         "CREATE TABLE tree (id BIGINT NOT NULL PRIMARY KEY, parent_id BIGINT REFERENCES tree(id)); "
-        "CREATE VIEW tree_v AS SELECT id, parent_id FROM tree")
+        "CREATE VIEW tree_v AS SELECT id, parent_id FROM tree"
+    )
     tid, _ = client.resolve_table("tree")
     vid, _ = client.resolve_table("tree_v")
-    assert family(client, "columns", "owner_id", "col_idx", "fk_table_id",
-                  where=f"owner_id IN ({tid}, {vid})") == \
-        {(tid, 0, 0): 1, (tid, 1, tid): 1, (vid, 0, 0): 1, (vid, 1, 0): 1}
+    assert family(client, "columns", "owner_id", "col_idx", "fk_table_id", where=f"owner_id IN ({tid}, {vid})") == {
+        (tid, 0, 0): 1,
+        (tid, 1, tid): 1,
+        (vid, 0, 0): 1,
+        (vid, 1, 0): 1,
+    }
 
 
 def test_a_dropped_relation_stops_answering_while_its_siblings_serve(client):
@@ -71,7 +85,6 @@ def test_a_dropped_relation_stops_answering_while_its_siblings_serve(client):
         client.scan(tid, KV)
 
 
-
 def test_a_select_run_again_reads_a_relation_another_connection_replaced(client, peer):
     """The same SELECT text, run often enough on one connection to be kept,
     answers from the relation its name names now: another connection dropping
@@ -81,7 +94,8 @@ def test_a_select_run_again_reads_a_relation_another_connection_replaced(client,
     client.execute_sql(
         "CREATE TABLE t (id BIGINT NOT NULL PRIMARY KEY, a BIGINT NOT NULL); "
         "INSERT INTO t VALUES (1, 10), (2, 20); "
-        "CREATE VIEW v AS SELECT id, a FROM t WHERE a > 10")
+        "CREATE VIEW v AS SELECT id, a FROM t WHERE a > 10"
+    )
     for _ in range(3):
         assert bag(rows(client, "SELECT * FROM t"), "id", "a") == {(1, 10): 1, (2, 20): 1}
         assert bag(rows(client, "SELECT * FROM v LIMIT 5"), "id", "a") == {(2, 20): 1}
@@ -90,7 +104,8 @@ def test_a_select_run_again_reads_a_relation_another_connection_replaced(client,
         "DROP VIEW v; DROP TABLE t; "
         "CREATE TABLE t (id BIGINT NOT NULL PRIMARY KEY, s TEXT NOT NULL, a BIGINT NOT NULL); "
         "INSERT INTO t VALUES (7, 'x', 70); "
-        "CREATE VIEW v AS SELECT id, s FROM t")
+        "CREATE VIEW v AS SELECT id, s FROM t"
+    )
     for _ in range(3):
         assert bag(rows(client, "SELECT * FROM t"), "id", "s", "a") == {(7, "x", 70): 1}
         assert bag(rows(client, "SELECT * FROM v LIMIT 5"), "id", "s") == {(7, "x"): 1}

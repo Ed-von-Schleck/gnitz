@@ -6,8 +6,8 @@ COMMIT. Outside a transaction it is a plain read, as PostgreSQL releases the
 lock at once.
 """
 
-import pytest
 import gnitz
+import pytest
 from _read import bag, rows, scanned
 
 
@@ -17,7 +17,8 @@ def acct(client):
     client.execute_sql(
         "CREATE TABLE acct (id BIGINT NOT NULL PRIMARY KEY, bal BIGINT NOT NULL); "
         "CREATE VIEW total AS SELECT SUM(bal) AS s FROM acct; "
-        "INSERT INTO acct VALUES (1, 100), (2, 200), (3, 300)")
+        "INSERT INTO acct VALUES (1, 100), (2, 200), (3, 300)"
+    )
 
 
 @pytest.mark.parametrize("lock", [" FOR UPDATE", ""], ids=["for-update", "plain"])
@@ -46,8 +47,9 @@ def test_for_update_prevents_a_lost_update(acct, peer, lock):
     assert bag(rows(a, "SELECT s FROM total")) == {(540,): 1}
 
 
-@pytest.mark.parametrize("written, refused", [(3, True), (2, False), (4, False)],
-                         ids=["returned-row", "unreturned-row", "inserted-row"])
+@pytest.mark.parametrize(
+    "written, refused", [(3, True), (2, False), (4, False)], ids=["returned-row", "unreturned-row", "inserted-row"]
+)
 def test_a_limit_locks_only_the_rows_it_returns(acct, peer, written, refused):
     """`ORDER BY bal DESC LIMIT 1` returns and locks row 3 alone, its key
     projected away. A commit to row 3 after the read refuses A's COMMIT; one to
@@ -67,8 +69,9 @@ def test_a_limit_locks_only_the_rows_it_returns(acct, peer, written, refused):
     assert bag(scanned(a, "acct")) == {(k, v): 1 for k, v in sorted(bal.items())}
 
 
-@pytest.mark.parametrize("written, refused", [(1, True), (2, True), (3, False)],
-                         ids=["skipped-row", "returned-row", "unreached-row"])
+@pytest.mark.parametrize(
+    "written, refused", [(1, True), (2, True), (3, False)], ids=["skipped-row", "returned-row", "unreached-row"]
+)
 def test_an_offset_locks_the_rows_it_skips(acct, peer, written, refused):
     """`ORDER BY bal LIMIT 1 OFFSET 1` returns row 2 and, as in PostgreSQL,
     locks row 1 it skipped too; row 3, past the slice, is not locked."""
@@ -120,18 +123,21 @@ def test_a_row_the_transaction_wrote_reads_back_locked_by_its_write(acct, peer):
     assert bag(scanned(a, "acct")) == {(1, 100): 1, (2, 200): 1, (3, 300): 1, (4, 400): 1}
 
 
-@pytest.mark.parametrize("sql, match", [
-    ("SELECT * FROM acct FOR SHARE", "FOR SHARE is not supported"),
-    ("SELECT * FROM acct FOR UPDATE NOWAIT", "FOR UPDATE NOWAIT is not supported"),
-    ("SELECT * FROM acct FOR UPDATE SKIP LOCKED", "FOR UPDATE SKIP LOCKED is not supported"),
-    ("SELECT * FROM acct FOR UPDATE OF total", 'relation "total" in FOR UPDATE clause not found'),
-    ("SELECT * FROM total FOR UPDATE", 'cannot lock rows in view "total"'),
-    ("SELECT SUM(bal) FROM acct FOR UPDATE", "not allowed with aggregate functions"),
-    ("SELECT DISTINCT bal FROM acct FOR UPDATE", "not allowed with DISTINCT clause"),
-    ("SELECT bal FROM acct GROUP BY bal FOR UPDATE", "not allowed with GROUP BY clause"),
-    ("CREATE VIEW v AS SELECT id FROM acct FOR UPDATE", "FOR UPDATE/SHARE is not supported"),
-], ids=["share", "nowait", "skip-locked", "of-other", "view", "aggregate", "distinct",
-        "group-by", "in-a-view-body"])
+@pytest.mark.parametrize(
+    "sql, match",
+    [
+        ("SELECT * FROM acct FOR SHARE", "FOR SHARE is not supported"),
+        ("SELECT * FROM acct FOR UPDATE NOWAIT", "FOR UPDATE NOWAIT is not supported"),
+        ("SELECT * FROM acct FOR UPDATE SKIP LOCKED", "FOR UPDATE SKIP LOCKED is not supported"),
+        ("SELECT * FROM acct FOR UPDATE OF total", 'relation "total" in FOR UPDATE clause not found'),
+        ("SELECT * FROM total FOR UPDATE", 'cannot lock rows in view "total"'),
+        ("SELECT SUM(bal) FROM acct FOR UPDATE", "not allowed with aggregate functions"),
+        ("SELECT DISTINCT bal FROM acct FOR UPDATE", "not allowed with DISTINCT clause"),
+        ("SELECT bal FROM acct GROUP BY bal FOR UPDATE", "not allowed with GROUP BY clause"),
+        ("CREATE VIEW v AS SELECT id FROM acct FOR UPDATE", "FOR UPDATE/SHARE is not supported"),
+    ],
+    ids=["share", "nowait", "skip-locked", "of-other", "view", "aggregate", "distinct", "group-by", "in-a-view-body"],
+)
 def test_a_lock_it_cannot_take_is_refused(acct, client, sql, match):
     """A lock this planner does not take is refused before anything is read,
     inside a transaction or out, which it then aborts as any failed statement;

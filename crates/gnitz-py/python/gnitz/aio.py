@@ -39,7 +39,7 @@ from gnitz._native import AsyncGnitzClient, Synced
 __all__ = ["AsyncGnitzClient", "connect"]
 
 
-async def _claimed(delivery: "asyncio.Future[Any]") -> Synced:
+async def _claimed(delivery: asyncio.Future[Any]) -> Synced:
     """What `AsyncGnitzClient.sync` returns: its delivery is taken when the
     awaiting task resumes. A task cancelled after the answer arrived resumes
     with `CancelledError` instead, and drops the delivery at once, so the next
@@ -53,7 +53,7 @@ async def _claimed(delivery: "asyncio.Future[Any]") -> Synced:
     return reply.take()
 
 
-async def _entered(began: "asyncio.Future[Any]", txn: Any) -> Any:
+async def _entered(began: asyncio.Future[Any], txn: Any) -> Any:
     """What `Txn.__aenter__` returns. A task cancelled while it waits never
     runs the block's `__aexit__`, so this queues it in its place: behind the
     entry, it ends what the entry began, and nothing if it began nothing."""

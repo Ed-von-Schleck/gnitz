@@ -14,15 +14,15 @@ import shutil
 import socket
 import time
 
-import pytest
-import gnitz
-from gnitz import aio
 import _childproc
+import gnitz
+import pytest
 from _catalog import schema_id
 from _feedviews import fed_view, mk_feed
 from _read import bag
 from _schemas import KV, SCHEMAS, kv
 from _sql import insert
+from gnitz import aio
 
 
 @pytest.fixture
@@ -34,6 +34,7 @@ def table(client):
 # ---------------------------------------------------------------------------
 # Pipelining
 # ---------------------------------------------------------------------------
+
 
 async def test_pipeline_mixes_operation_kinds(client, aconn):
     """Push, empty push, scan, seek and scan_many gathered as one in-flight
@@ -119,6 +120,7 @@ async def test_an_abandoned_operation_is_not_a_cancellation(aconn, table):
 # Errors
 # ---------------------------------------------------------------------------
 
+
 async def test_an_error_surfaces_from_a_gather_and_the_connection_survives(aconn, table):
     """A refused request leaves the connection usable, whether it is a lone
     request the server refuses whole (a `scan_many` past the item cap, whose one
@@ -130,7 +132,7 @@ async def test_an_error_surfaces_from_a_gather_and_the_connection_survives(aconn
     with pytest.raises(gnitz.GnitzNotFoundError):
         await asyncio.gather(
             aconn.push(table, kv((1, 1))),
-            aconn.push(0xDEAD_BEEF, kv((2, 2))),               # no such relation
+            aconn.push(0xDEAD_BEEF, kv((2, 2))),  # no such relation
             aconn.push(table, kv((3, 3))),
         )
 
@@ -154,8 +156,7 @@ async def test_connection_loss_resolves_every_queued_request(own_server):
     own_server.stop()
 
     futs = [conn.scan(*schemas) for _ in range(3000)]
-    results = await asyncio.wait_for(
-        asyncio.gather(*futs, return_exceptions=True), timeout=30)
+    results = await asyncio.wait_for(asyncio.gather(*futs, return_exceptions=True), timeout=30)
     resolved_ok = [r for r in results if not isinstance(r, BaseException)]
     assert not resolved_ok, f"{len(resolved_ok)}/{len(results)} succeeded against a dead server"
     # Including the ones refused at submit, once the loss was known.
@@ -173,20 +174,21 @@ async def test_connection_loss_resolves_every_queued_request(own_server):
 # Connection lifecycle
 # ---------------------------------------------------------------------------
 
+
 def _open_sockets():
     n = 0
     for fd in os.listdir("/proc/self/fd"):
         try:
             n += os.readlink(f"/proc/self/fd/{fd}").startswith("socket:")
         except OSError:
-            pass            # the listing's own fd, closed by now
+            pass  # the listing's own fd, closed by now
     return n
 
 
 async def test_a_dropped_connection_frees_its_socket(server):
     """A connection dropped without `aclose` frees its socket on a live loop:
     at once when idle, and once its last operation resolves otherwise."""
-    before = _open_sockets()      # the loop's self-pipe already exists
+    before = _open_sockets()  # the loop's self-pipe already exists
 
     conn = await aio.connect(server)
     schemas = await conn.resolve_table(SCHEMAS)
@@ -209,7 +211,7 @@ async def test_connecting_leaves_the_loop_free(_sock_path):
     path = _sock_path()
     with socket.socket(socket.AF_UNIX) as mute:
         mute.bind(path)
-        mute.listen()           # queues the connection, and answers nothing
+        mute.listen()  # queues the connection, and answers nothing
         started = time.monotonic()
         conn = aio.connect(path)
         assert time.monotonic() - started < 1
@@ -364,15 +366,34 @@ async def test_an_idle_connection_consumes_no_cpu(aconn, table):
     assert spent < 0.02, f"an idle connection spent {spent:.4f}s of CPU over a quiet 0.2s"
 
 
-_COUNTED = ("writev", "write", "sendto", "sendmsg", "recvfrom", "read", "recvmsg",
-            "epoll_wait", "epoll_pwait", "epoll_ctl", "futex", "poll", "ppoll")
+_COUNTED = (
+    "writev",
+    "write",
+    "sendto",
+    "sendmsg",
+    "recvfrom",
+    "read",
+    "recvmsg",
+    "epoll_wait",
+    "epoll_pwait",
+    "epoll_ctl",
+    "futex",
+    "poll",
+    "ppoll",
+)
 
 
 def _strace_counts(target, tid, n, mode):
     # `-E`: a child recording its frames would count the recording's own writes.
     out, _ = _childproc.run(
-        "_aiochild", "syscalls", target, tid, n, mode,
-        prefix=["strace", "-f", "-c", "-o", "/dev/stdout", "-E", "GNITZ_RECORD_FRAMES"])
+        "_aiochild",
+        "syscalls",
+        target,
+        tid,
+        n,
+        mode,
+        prefix=["strace", "-f", "-c", "-o", "/dev/stdout", "-E", "GNITZ_RECORD_FRAMES"],
+    )
     counts = {}
     for line in out.splitlines():
         f = line.split()
@@ -411,8 +432,7 @@ def test_syscalls_per_operation(server, client):
         assert measured[mode]["sendto"] <= 0, f"{mode} still writes a self-pipe: {measured}"
 
     loop_total = sum(max(v, 0) for v in measured["loop"].values())
-    assert loop_total <= 4 * n + 8, (
-        f"await-in-a-loop: {loop_total / n:.2f}/op over a 4/op budget\n{measured}")
+    assert loop_total <= 4 * n + 8, f"await-in-a-loop: {loop_total / n:.2f}/op over a 4/op budget\n{measured}"
 
     g = measured["gather"]
     assert g["writev"] <= 8, f"a gathered burst must leave in one writev, not {g['writev']}"
@@ -421,8 +441,8 @@ def test_syscalls_per_operation(server, client):
     assert g["recvfrom"] <= n + 8, f"at most one read per reply frame, got {g['recvfrom']} for {n}"
     gather_total = sum(max(v, 0) for v in g.values())
     assert gather_total * 4 <= loop_total * 3, (
-        f"gather must cost materially less than awaiting one at a time: "
-        f"{gather_total} vs {loop_total}\n{measured}")
+        f"gather must cost materially less than awaiting one at a time: {gather_total} vs {loop_total}\n{measured}"
+    )
 
 
 def test_an_exception_escaping_asyncio_run_exits_cleanly(server):

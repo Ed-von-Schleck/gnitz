@@ -9,15 +9,17 @@ The join-order choice itself is planned without a server in
 `crates/gnitz-sql/src/suites`.
 """
 
-import pytest
 import gnitz
+import pytest
 from _read import reads_alike, rows
 from _sql import insert
 
 # Two filters of one shape: by shape alone they tie, and the written order joins
 # `users` first; on the rows below `items` keeps far fewer.
-_BODY = ("SELECT e.id, e.amount, u.country FROM events e, users u, items i "
-         "WHERE e.user_id = u.id AND e.item_id = i.id AND u.plan = 0 AND i.cat = 7")
+_BODY = (
+    "SELECT e.id, e.amount, u.country FROM events e, users u, items i "
+    "WHERE e.user_id = u.id AND e.item_id = i.id AND u.plan = 0 AND i.cat = 7"
+)
 
 
 @pytest.fixture
@@ -33,7 +35,8 @@ def _shop(client):
         "CREATE TABLE users (id BIGINT NOT NULL PRIMARY KEY, plan BIGINT NOT NULL, country BIGINT NOT NULL); "
         "CREATE TABLE items (id BIGINT NOT NULL PRIMARY KEY, cat BIGINT NOT NULL); "
         "CREATE TABLE events (id BIGINT NOT NULL PRIMARY KEY, user_id BIGINT NOT NULL, "
-        "item_id BIGINT NOT NULL, amount BIGINT NOT NULL)")
+        "item_id BIGINT NOT NULL, amount BIGINT NOT NULL)"
+    )
     insert(client, "users", [(k, int(k % 20 == 0), k % 7) for k in range(1, 101)])
     insert(client, "items", [(k, k % 20) for k in range(1, 41)])
     return client

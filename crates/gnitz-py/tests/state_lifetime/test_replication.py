@@ -9,10 +9,8 @@ what the primary holds.
 
 import shutil
 
-import pytest
-
 import gnitz
-
+import pytest
 from _read import bag, rows
 from _replication import SCHEMA, bootstraps, caught_up, check, churn, follower_of, load, primary
 from _serverproc import ServerProc

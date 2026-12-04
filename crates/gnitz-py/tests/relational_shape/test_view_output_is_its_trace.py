@@ -26,8 +26,10 @@ _VIEWS = {
 
 def _push(conn, rows, weight=1):
     tid, schema = conn.resolve_table("t")
-    conn.push(tid, gnitz.ZSetBatch(schema).extend(
-        {"id": id_, "g": g, "v": v, "_weight": weight} for id_, (g, v) in rows.items()))
+    conn.push(
+        tid,
+        gnitz.ZSetBatch(schema).extend({"id": id_, "g": g, "v": v, "_weight": weight} for id_, (g, v) in rows.items()),
+    )
 
 
 def _assert_views(conn, live, ctx):

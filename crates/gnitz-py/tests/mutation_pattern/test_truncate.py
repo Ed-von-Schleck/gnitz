@@ -1,9 +1,9 @@
 """TRUNCATE: every row of each named table deleted in one write, views
 following, and a referenced table emptied only beside what references it."""
 
-import pytest
-import gnitz
 import _sql
+import gnitz
+import pytest
 from _read import bag, rows
 
 
@@ -46,9 +46,9 @@ def test_a_referenced_table_is_refused_alone_with_nothing_written(client, last):
     # Refused whether or not a row references it, and whatever the key's ON
     # DELETE says.
     client.execute_sql("DELETE FROM c")
-    with pytest.raises(gnitz.GnitzRefusedError, match="'.*\\.c' references '.*\\.b'.*or use CASCADE"):
+    with pytest.raises(gnitz.GnitzRefusedError, match=r"'.*\.c' references '.*\.b'.*or use CASCADE"):
         client.execute_sql("TRUNCATE b")
-    with pytest.raises(gnitz.GnitzRefusedError, match="'.*\\.b' references '.*\\.a'"):
+    with pytest.raises(gnitz.GnitzRefusedError, match=r"'.*\.b' references '.*\.a'"):
         client.execute_sql("TRUNCATE a, c")
     assert _bag(client, "SELECT id FROM a") == {(1,): 1, (2,): 1}
     assert _bag(client, "SELECT id FROM b") == {(11,): 1, (21,): 1}

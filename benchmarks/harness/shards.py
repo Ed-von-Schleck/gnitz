@@ -25,7 +25,7 @@ _SLOT = re.compile(r"^(?:(.*)_)?w\d+of\d+$")
 
 @dataclass
 class Region:
-    role: str          # pk, weight, null, p<N>, blob, filter
+    role: str  # pk, weight, null, p<N>, blob, filter
     encoding: str
     data: bytes
 
@@ -34,9 +34,9 @@ class Region:
 class Shard:
     path: Path
     relation: int
-    store: str         # "rows", "scratch_<child>", "idx_<cols>"
+    store: str  # "rows", "scratch_<child>", "idx_<cols>"
     rows: int
-    retractions: int   # rows of negative weight: each cancels a row some other shard of the store holds
+    retractions: int  # rows of negative weight: each cancels a row some other shard of the store holds
     size: int
     regions: list[Region]
 
@@ -70,7 +70,7 @@ def store_of(path):
     parts = path.parts
     if "_relations" not in parts or not re.fullmatch(r"shard_\d+\.db", path.name):
         return None
-    relation, *children = parts[parts.index("_relations") + 1:-1]
+    relation, *children = parts[parts.index("_relations") + 1 : -1]
     m = _SLOT.match(children[-1]) if children else None
     return int(relation), (m.group(1) if m else None) or "rows"
 
@@ -102,16 +102,16 @@ class Heap:
         # symbols, eight bytes each, and their lengths.
         _plain_len, _trained, n = struct.unpack_from("<3Q", image, 0)
         at = 24
-        lens = image[at + 8 * n:at + 9 * n]
-        self.symbols = [image[at + 8 * c:at + 8 * c + lens[c]] for c in range(n)]
-        self.data = image[at + 9 * n:]
+        lens = image[at + 8 * n : at + 9 * n]
+        self.symbols = [image[at + 8 * c : at + 8 * c + lens[c]] for c in range(n)]
+        self.data = image[at + 9 * n :]
 
     def value(self, at, n):
         """The value of `n` bytes stored from `at`, with where the next one
         starts; None where the heap does not hold it. A coded value is its code
         count (LEB128), then its codes."""
         if not self.coded:
-            return (self.data[at:at + n], at + n) if at + n <= len(self.data) else None
+            return (self.data[at : at + n], at + n) if at + n <= len(self.data) else None
         count, shift, i = 0, 0, at
         while True:
             if i >= len(self.data):
@@ -125,7 +125,7 @@ class Heap:
         if i + count > len(self.data):
             return None
         out = bytearray()
-        codes = iter(self.data[i:i + count])
+        codes = iter(self.data[i : i + count])
         for c in codes:
             if c == self.ESCAPE:
                 out += bytes([next(codes, 0)])

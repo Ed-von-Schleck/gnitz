@@ -7,16 +7,16 @@ here is what only the binding has: the async transport's readiness over a
 buffered TLS stream, a target or a token refused reaching Python as a
 `GnitzError` from either client, and `GNITZ_TOKEN`.
 """
+
 import asyncio
 import subprocess
 
-import pytest
-
 import gnitz
-from gnitz import aio
+import pytest
 from _read import bag
 from _schemas import KV, kv
 from _serverproc import server_binary
+from gnitz import aio
 
 
 async def test_pipelined_pushes_over_tls(server_proc, client):
@@ -32,7 +32,7 @@ async def test_pipelined_pushes_over_tls(server_proc, client):
 
 def test_a_bad_ca_path_is_refused():
     """The CA file is read before any connect, so the address need not answer."""
-    with pytest.raises(gnitz.GnitzError, match="ca.pem"):
+    with pytest.raises(gnitz.GnitzError, match=r"ca\.pem"):
         gnitz.connect("tls://127.0.0.1:1?ca=/nonexistent/ca.pem")
 
 
@@ -41,8 +41,9 @@ async def test_a_token_is_presented_by_either_client(own_server, tmp_path, monke
     no token, from either client, and admits one presenting it from a token file
     or from `GNITZ_TOKEN`."""
     token_file = tmp_path / "tokens"
-    minted = subprocess.run([server_binary(), "--new-token", str(token_file), "app"],
-                            capture_output=True, text=True, check=True)
+    minted = subprocess.run(
+        [server_binary(), "--new-token", str(token_file), "app"], capture_output=True, text=True, check=True
+    )
     token = minted.stdout.strip()
     own_server.extra_args = [f"--auth-tokens={token_file}"]
     own_server.start()

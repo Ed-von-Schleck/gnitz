@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import random
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Callable
 
-LOAD_BATCH = 20_000     # a bulk load: every push is past the tick-coalesce threshold
-INGEST_BATCH = 1_000    # a stream of deltas whose ticks the server paces
+LOAD_BATCH = 20_000  # a bulk load: every push is past the tick-coalesce threshold
+INGEST_BATCH = 1_000  # a stream of deltas whose ticks the server paces
 
-BYTES = ("l0", "compacted", "checkpointed")     # scenarios read for their bytes run every regime
+BYTES = ("l0", "compacted", "checkpointed")  # scenarios read for their bytes run every regime
 
-WORDS = [f"{a}{b}{c}" for a in ("in", "con", "re", "de", "trans", "per", "sub", "ex")
-         for b in ("struct", "form", "port", "duc", "scrib", "mit", "vers", "clud")
-         for c in ("", "ion", "ed", "ing", "or", "ive", "able", "ure")]
+WORDS = [
+    f"{a}{b}{c}"
+    for a in ("in", "con", "re", "de", "trans", "per", "sub", "ex")
+    for b in ("struct", "form", "port", "duc", "scrib", "mit", "vers", "clud")
+    for c in ("", "ion", "ed", "ing", "or", "ive", "able", "ure")
+]
 
 
 def ops_for(run, per=1000, least=200):
@@ -47,6 +50,7 @@ class Fact:
     """A table the phases keep writing: `make(k)` is row `k`, with a key that is
     a function of `k` alone and a payload drawn afresh on every call. `share`
     is its rows per row of the scenario."""
+
     make: Callable[[int], dict]
     share: float = 1.0
 
@@ -74,13 +78,13 @@ class Shape(Scenario):
     # `(rows, rng) -> (dims, facts)`: `dims` is `[(table, rows)]` loaded once,
     # `facts` is `{table: Fact}`.
     data: Callable = None
-    rewrites: float = 0.25      # rows rewritten in `churn`, per loaded row
-    deletes: float = 0.05       # rows deleted in `churn`, per loaded row
+    rewrites: float = 0.25  # rows rewritten in `churn`, per loaded row
+    deletes: float = 0.05  # rows deleted in `churn`, per loaded row
     # `{table: share}`: the share of the table's rows `retire` deletes, lowest
     # `k` first, which is the order its `make` hands out keys in time. `churn`
     # deletes none of them.
     retire: dict = field(default_factory=dict)
-    read: str | None = None     # the view `trickle` reads; the last one by default
+    read: str | None = None  # the view `trickle` reads; the last one by default
     rescale: int = 1
     analyze: bool = False
 
@@ -91,8 +95,10 @@ class Shape(Scenario):
         dims, facts = self.data(n, rng)
 
         def fresh(lo, hi, batch):
-            per_table = [run.ops(t, (f.make(k) for k in range(int(lo * f.share), int(hi * f.share))), batch)
-                         for t, f in facts.items()]
+            per_table = [
+                run.ops(t, (f.make(k) for k in range(int(lo * f.share), int(hi * f.share))), batch)
+                for t, f in facts.items()
+            ]
             return [op for i in range(max(map(len, per_table))) for ops in per_table if i < len(ops) for op in [ops[i]]]
 
         ops = [op for table, rows in dims for op in run.ops(table, rows, LOAD_BATCH)] + fresh(0, n, LOAD_BATCH)
@@ -122,7 +128,7 @@ class Shape(Scenario):
         mutable = {t: f for t, f in facts.items() if not run.tables[t].stream}
         assert self.retire.keys() <= mutable.keys(), "retire names a table that is no mutable fact"
         have = {t: int(at * f.share) for t, f in mutable.items()}
-        cut = {t: int(share * have[t]) for t, share in self.retire.items()}     # `retire` takes the `k`s below
+        cut = {t: int(share * have[t]) for t, share in self.retire.items()}  # `retire` takes the `k`s below
 
         def deletes(t, ks):
             pk, f = run.tables[t].pk, facts[t]
@@ -133,7 +139,7 @@ class Shape(Scenario):
             ops, gone = [], []
             for t, f in mutable.items():
                 left = int(self.rewrites * n * f.share)
-                while left > 0:                                         # a round rewrites no row twice
+                while left > 0:  # a round rewrites no row twice
                     take = min(left, max(have[t] // 2, 1))
                     ops += run.ops(t, (f.make(k) for k in rng.sample(range(have[t]), take)), INGEST_BATCH)
                     left -= take
@@ -159,8 +165,9 @@ class Zipf:
     def __init__(self, n: int, s: float = 1.1):
         import bisect
         import itertools
+
         self._bisect = bisect.bisect_left
-        weights = [1.0 / k ** s for k in range(1, n + 1)]
+        weights = [1.0 / k**s for k in range(1, n + 1)]
         total = sum(weights)
         self._cdf = list(itertools.accumulate(w / total for w in weights))
 

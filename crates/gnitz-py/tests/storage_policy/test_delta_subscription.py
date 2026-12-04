@@ -10,12 +10,12 @@ UPDATE and kept on the other is the failure a row-set test cannot see.
 That a subscription is a plain rows read, and that an UPDATE of a column it
 drops ships nothing, are the planner's and the store's own tests.
 """
-import pytest
+
 import gnitz
+import pytest
 from _feedviews import GROUPBY, JOIN, LINEAR, Subscriber, base_tables, churn, fed_view, mk_feed
 from _read import access, bag, rows
 from _sql import insert
-
 
 # `(fed view, subscription over it)`: `lin` over LINEAR, `jn` over JOIN,
 # `grp` over GROUPBY.

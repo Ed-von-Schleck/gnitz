@@ -48,13 +48,34 @@ TOP = 12
 # A phase boundary a tracer attached to the whole machine can see: a
 # `getpriority` of a pid no process has, whose number carries the phase's index.
 MARK_BASE = 0x3A000000
-BETWEEN = 0xFFFE        # no phase is open
-END = 0xFFFF            # the run is over
+BETWEEN = 0xFFFE  # no phase is open
+END = 0xFFFF  # the run is over
 
-IORING_OPS = {0: "NOP", 1: "READV", 2: "WRITEV", 3: "FSYNC", 4: "READ_FIXED", 5: "WRITE_FIXED", 6: "POLL_ADD",
-              9: "SENDMSG", 10: "RECVMSG", 11: "TIMEOUT", 13: "ACCEPT", 14: "ASYNC_CANCEL", 16: "CONNECT",
-              17: "FALLOCATE", 18: "OPENAT", 19: "CLOSE", 22: "READ", 23: "WRITE", 26: "SEND", 27: "RECV",
-              51: "FUTEX_WAIT", 52: "FUTEX_WAKE", 53: "FUTEX_WAITV"}
+IORING_OPS = {
+    0: "NOP",
+    1: "READV",
+    2: "WRITEV",
+    3: "FSYNC",
+    4: "READ_FIXED",
+    5: "WRITE_FIXED",
+    6: "POLL_ADD",
+    9: "SENDMSG",
+    10: "RECVMSG",
+    11: "TIMEOUT",
+    13: "ACCEPT",
+    14: "ASYNC_CANCEL",
+    16: "CONNECT",
+    17: "FALLOCATE",
+    18: "OPENAT",
+    19: "CLOSE",
+    22: "READ",
+    23: "WRITE",
+    26: "SEND",
+    27: "RECV",
+    51: "FUTEX_WAIT",
+    52: "FUTEX_WAKE",
+    53: "FUTEX_WAITV",
+}
 
 
 def mark(n):
@@ -102,7 +123,9 @@ tracepoint:syscalls:sys_enter_getpriority /pid == $1 && args.who >= {MARK_BASE}/
 }}
 """
 
-_KERNEL = _PRELUDE + """
+_KERNEL = (
+    _PRELUDE
+    + """
 tracepoint:raw_syscalls:sys_enter /@track[pid]/ { @enter[tid] = nsecs; }
 tracepoint:raw_syscalls:sys_exit /@enter[tid]/ {
     @sys_ns[@phase, pid, args.id] = sum(nsecs - @enter[tid]);
@@ -126,8 +149,11 @@ kretprobe:vfs_fsync_range /@sync_t[tid]/ {
 }
 END { clear(@track); clear(@enter); clear(@req_t); clear(@req_op); clear(@req_pid); clear(@sync_t); }
 """
+)
 
-_MALLOC = _PRELUDE + f"""
+_MALLOC = (
+    _PRELUDE
+    + f"""
 uprobe:{LIBC}:malloc /@track[pid] && @phase != {BETWEEN}/ {{
     @alloc_n[@phase, pid] = count(); @alloc_bytes[@phase, pid] = sum(arg0);
     @alloc_site[@phase, pid, ustack(raw, 10)] = count();
@@ -143,6 +169,7 @@ uprobe:{LIBC}:realloc /@track[pid] && @phase != {BETWEEN}/ {{
 uprobe:{LIBC}:free /@track[pid] && @phase != {BETWEEN} && arg0 != 0/ {{ @free_n[@phase, pid] = count(); }}
 END {{ clear(@track); }}
 """
+)
 
 _ENTRY = re.compile(r"^@(\w+)\[(.*?)\]: (-?\d+)$", re.S)
 
@@ -153,8 +180,9 @@ class _Bpftrace:
         script_path = out.with_suffix(".bt")
         script_path.write_text(script)
         self._log = open(out, "w")
-        self._proc = subprocess.Popen(["sudo", "-n", "bpftrace", str(script_path), str(os.getpid())],
-                                      stdout=self._log, stderr=subprocess.STDOUT)
+        self._proc = subprocess.Popen(
+            ["sudo", "-n", "bpftrace", str(script_path), str(os.getpid())], stdout=self._log, stderr=subprocess.STDOUT
+        )
         deadline = time.time() + 60
         while "ready" not in out.read_text():
             if self._proc.poll() is not None or time.time() > deadline:
@@ -171,8 +199,10 @@ class _Bpftrace:
         for block in re.split(r"\n(?=@)", self.out.read_text()):
             if m := _ENTRY.match(block.strip()):
                 parts = [p.strip() for p in m[2].split(",")]
-                key = tuple(tuple(int(a, 16) for a in p.split()) if p.startswith("0x") or "\n" in p or not p
-                            else int(p) for p in parts)
+                key = tuple(
+                    tuple(int(a, 16) for a in p.split()) if p.startswith("0x") or "\n" in p or not p else int(p)
+                    for p in parts
+                )
                 out[m[1]][key] = int(m[3])
         return out
 
@@ -180,6 +210,7 @@ class _Bpftrace:
 # ---------------------------------------------------------------------------
 # Symbols of an address in a process that may be gone
 # ---------------------------------------------------------------------------
+
 
 def read_maps(pid):
     """The executable mappings of `pid`: `[(start, end, file offset, path)]`."""
@@ -207,7 +238,7 @@ class Symbols:
             for line in subprocess.run(["readelf", "-lW", path], capture_output=True, text=True).stdout.splitlines():
                 f = line.split()
                 if f and f[0] == "LOAD":
-                    loads.append((int(f[1], 16), int(f[2], 16), int(f[4], 16)))      # offset, vaddr, file size
+                    loads.append((int(f[1], 16), int(f[2], 16), int(f[4], 16)))  # offset, vaddr, file size
             table = []
             for flags in (["-C", "--defined-only"], ["-DC", "--defined-only"]):
                 for line in subprocess.run(["nm", *flags, path], capture_output=True, text=True).stdout.splitlines():
@@ -241,9 +272,19 @@ class Symbols:
 # ---------------------------------------------------------------------------
 
 _GNITZ = re.compile(r"\bgnitz_(\w+)::(\w+)(?:::(\w+))?")
-_SCHED = ("perf_trace_sched_switch", "__schedule", "schedule", "io_schedule", "schedule_timeout",
-          "schedule_hrtimeout_range", "schedule_hrtimeout_range_clock", "schedule_preempt_disabled",
-          "__cond_resched", "preempt_schedule_common", "do_nanosleep")
+_SCHED = (
+    "perf_trace_sched_switch",
+    "__schedule",
+    "schedule",
+    "io_schedule",
+    "schedule_timeout",
+    "schedule_hrtimeout_range",
+    "schedule_hrtimeout_range_clock",
+    "schedule_preempt_disabled",
+    "__cond_resched",
+    "preempt_schedule_common",
+    "do_nanosleep",
+)
 
 
 def engine_layer(symbol):
@@ -311,6 +352,7 @@ def wait_site(stack):
 # strace
 # ---------------------------------------------------------------------------
 
+
 class WriteTrace:
     """Every shard byte the traced processes wrote, by store: all of it, and the
     part a manifest went on to publish. A store syncs a shard only to publish
@@ -337,11 +379,12 @@ class WriteTrace:
         self.proc.wait()
         events = []
         for log in self.prefix.parent.glob(self.prefix.name + ".*"):
-            events += [m.groups() for line in log.read_text(errors="replace").splitlines()
-                       if (m := self._CALL.match(line))]
+            events += [
+                m.groups() for line in log.read_text(errors="replace").splitlines() if (m := self._CALL.match(line))
+            ]
             log.unlink()
         written, published = defaultdict(int), defaultdict(int)
-        unpublished = {}                                                # shard path -> bytes written
+        unpublished = {}  # shard path -> bytes written
         for _, call, fd_path, path, target, result in sorted(events, key=lambda e: float(e[0])):
             if call == "pwrite64" and (store := store_of(fd_path)):
                 written[store] += int(result)
@@ -375,6 +418,7 @@ def phase_finder(phases):
     def phase_at(t):
         i = bisect.bisect_right(starts, t) - 1
         return phases[i]["name"] if i >= 0 and t <= phases[i]["t1"] else None
+
     return phase_at
 
 
@@ -389,7 +433,7 @@ def tick_records(worker_logs):
         for line in text.splitlines():
             if m := _TICK.search(line):
                 words = m[2].split()
-                by_round[int(m[1])].append(dict(zip(words[::2], map(int, words[1::2]))))
+                by_round[int(m[1])].append(dict(zip(words[::2], map(int, words[1::2]), strict=True)))
     return list(by_round.values())
 
 
@@ -418,7 +462,7 @@ def tick_report(ticks, phases):
         for t in ticks:
             span = max(r["ended"] for r in t) - min(r["began"] for r in t)
             c = [r["ended"] - r["began"] - r["waited"] for r in t]
-            bare = [ci - r["upkeep"] for ci, r in zip(c, t)]
+            bare = [ci - r["upkeep"] for ci, r in zip(c, t, strict=True)]
             spans.append(span)
             computing += sum(c)
             waited += sum(r["waited"] for r in t)
@@ -429,22 +473,32 @@ def tick_report(ticks, phases):
             critical += max(r["instr"] for r in t)
             instructions += sum(r["instr"] for r in t)
         spans.sort()
-        share = {"computing": computing / whole, "in exchange waits": waited / whole,
-                 "outside its part": outside / whole,
-                 "no tick": workers * (p["wall_s"] * 1e9 - sum(spans)) / whole}
+        share = {
+            "computing": computing / whole,
+            "in exchange waits": waited / whole,
+            "outside its part": outside / whole,
+            "no tick": workers * (p["wall_s"] * 1e9 - sum(spans)) / whole,
+        }
         by_phase[p["name"]] = [
             f"ticks: {len(ticks):,}, {p['rows'] / len(ticks):,.0f} rows each; span p50 {percentile(spans, 0.5) / 1e6:.2f} ms, "
             f"p99 {percentile(spans, 0.99) / 1e6:.2f} ms, max {spans[-1] / 1e6:.2f} ms",
-            "worker time: " + ", ".join(f"{k} {v:.0%}" for k, v in share.items())
+            "worker time: "
+            + ", ".join(f"{k} {v:.0%}" for k, v in share.items())
             + f"; on a slower worker at least {slower / whole:.0%}",
             f"store upkeep: {upkeep / whole:.0%} of worker time; without it, a slower worker would account "
             f"for at least {slower_bare / whole:.0%}",
             f"tick instructions per row: on each tick's busiest worker {critical / max(p['rows'], 1):,.0f}, "
             f"on all workers {instructions / max(p['rows'], 1):,.0f}",
         ]
-        data[p["name"]] = {"ticks": len(ticks), **share, "slower worker": slower / whole,
-                           "upkeep": upkeep / whole, "slower worker without upkeep": slower_bare / whole,
-                           "busiest worker instructions": critical, "tick instructions": instructions}
+        data[p["name"]] = {
+            "ticks": len(ticks),
+            **share,
+            "slower worker": slower / whole,
+            "upkeep": upkeep / whole,
+            "slower worker without upkeep": slower_bare / whole,
+            "busiest worker instructions": critical,
+            "tick instructions": instructions,
+        }
     return {"by_phase": by_phase, "data": data, "files": []}
 
 
@@ -454,8 +508,8 @@ class Layers:
     def __init__(self, names, out_dir: Path, server):
         self.names, self.out, self.server = names, out_dir, server
         self._ticks = []
-        self.groups = {os.getpid(): "client"}       # pid -> group, over every boot
-        self.workers = {}                           # a worker's pid -> its own name, over every boot
+        self.groups = {os.getpid(): "client"}  # pid -> group, over every boot
+        self.workers = {}  # a worker's pid -> its own name, over every boot
         self.maps = {}
         self._written, self._published = defaultdict(int), defaultdict(int)
         self._readings = {}
@@ -484,10 +538,33 @@ class Layers:
             ctl_r, ctl_w = os.pipe()
             ack_r, ack_w = os.pipe()
             self._perf = subprocess.Popen(
-                ["perf", "record", "-a", "-g", "-F", "4999", "-k", "CLOCK_MONOTONIC", "-o", str(out_dir / "perf.data"),
-                 "-e", "cycles", "-e", "sched:sched_switch", "--filter", switch,
-                 "--delay", "-1", "--control", f"fd:{ctl_r},{ack_w}"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, pass_fds=(ctl_r, ack_w))
+                [
+                    "perf",
+                    "record",
+                    "-a",
+                    "-g",
+                    "-F",
+                    "4999",
+                    "-k",
+                    "CLOCK_MONOTONIC",
+                    "-o",
+                    str(out_dir / "perf.data"),
+                    "-e",
+                    "cycles",
+                    "-e",
+                    "sched:sched_switch",
+                    "--filter",
+                    switch,
+                    "--delay",
+                    "-1",
+                    "--control",
+                    f"fd:{ctl_r},{ack_w}",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                pass_fds=(ctl_r, ack_w),
+            )
             os.close(ctl_r)
             os.close(ack_w)
             os.write(ctl_w, b"enable\n")
@@ -505,8 +582,9 @@ class Layers:
                 self.workers[pid] = group
             self.maps[pid] = read_maps(pid)
         if "writes" in self.names:
-            self._trace = WriteTrace([pid for g, pid in groups.items() if g.startswith("worker")],
-                                     self.out / f"writes{len(self.maps)}")
+            self._trace = WriteTrace(
+                [pid for g, pid in groups.items() if g.startswith("worker")], self.out / f"writes{len(self.maps)}"
+            )
 
     def server_stopped(self, reading=None):
         """Every server process has exited; `reading` names the disk reading
@@ -524,7 +602,9 @@ class Layers:
         if reading and "writes" in self.names:
             self._readings[reading] = {
                 f"{rel} {store}": [n, self._published[(rel, store)]]
-                for (rel, store), n in sorted(self._written.items()) if rel >= gnitz.FIRST_USER_TABLE_ID}
+                for (rel, store), n in sorted(self._written.items())
+                if rel >= gnitz.FIRST_USER_TABLE_ID
+            }
 
     # -- reading the layers back ------------------------------------------------
 
@@ -544,8 +624,11 @@ class Layers:
         if "malloc" in self._bpf:
             out["malloc"] = self._malloc(self._bpf["malloc"].maps(), names, phases)
         if "ticks" in self.names:
-            out["ticks"] = (tick_report(self._ticks, phases) if self._ticks else
-                            {"by_phase": {p["name"]: ["ticks: no tick record was read"] for p in phases}})
+            out["ticks"] = (
+                tick_report(self._ticks, phases)
+                if self._ticks
+                else {"by_phase": {p["name"]: ["ticks: no tick record was read"] for p in phases}}
+            )
         if "writes" in self.names:
             # `{reading: {"<relation> <store>": [written, published]}}`, each up to its reading.
             out["writes"] = {"readings": self._readings}
@@ -567,11 +650,15 @@ class Layers:
                     agg[(phase, g, what)][1] += maps[time_map].get((phase, pid, what), 0)
             for phase in sorted({k[0] for k in agg}):
                 for g in ("client", "master", "workers"):
-                    rows = sorted(((n, ns, w) for (p, gg, w), (n, ns) in agg.items() if p == phase and gg == g),
-                                  key=lambda r: -r[1])
+                    rows = sorted(
+                        ((n, ns, w) for (p, gg, w), (n, ns) in agg.items() if p == phase and gg == g),
+                        key=lambda r: -r[1],
+                    )
                     if rows:
                         by_phase[names[phase]].append(
-                            f"{label} {g}: " + ", ".join(f"{name_of(w)} {n:,}× {ns / 1e6:,.1f} ms" for n, ns, w in rows[:8]))
+                            f"{label} {g}: "
+                            + ", ".join(f"{name_of(w)} {n:,}× {ns / 1e6:,.1f} ms" for n, ns, w in rows[:8])
+                        )
                         data[names[phase]][f"{label} {g}"] = {name_of(w): [n, ns] for n, ns, w in rows}
 
         table("sys_n", "sys_ns", "syscalls", lambda i: numbers.get(i, str(i)))
@@ -585,7 +672,8 @@ class Layers:
                 s[2] = max(s[2], maps["sync_max"].get((phase, pid), 0))
         for (phase, g), (n, ns, worst) in sorted(sync.items()):
             by_phase[names[phase]].append(
-                f"syncs {g}: {n:,} taking {ns / 1e6:,.1f} ms, the longest {worst / 1e6:.2f} ms")
+                f"syncs {g}: {n:,} taking {ns / 1e6:,.1f} ms, the longest {worst / 1e6:.2f} ms"
+            )
             data[names[phase]][f"syncs {g}"] = {"n": n, "ns": ns, "max_ns": worst}
         return {"by_phase": by_phase, "data": data, "files": [str(self.out / "kernel.txt")]}
 
@@ -606,13 +694,16 @@ class Layers:
             if (g := self.groups.get(pid)) and phase in names:
                 frames = [symbols.name(self.maps.get(pid, []), a) for a in stack]
                 # The innermost engine function below the allocator.
-                site = next((f for f in frames if engine_layer(f)), frames[1] if len(frames) > 1 else
-                            frames[0] if frames else "[no stack]")
+                site = next(
+                    (f for f in frames if engine_layer(f)),
+                    frames[1] if len(frames) > 1 else frames[0] if frames else "[no stack]",
+                )
                 sites[(phase, g)][site] += n
         for (phase, g), (n, nbytes, freed) in sorted(totals.items()):
             name = names[phase]
-            by_phase[name].append(f"allocations {g}: {n:,} ({n / rows[name]:.2f} a row) of {nbytes:,} bytes, "
-                                  f"{freed:,} frees")
+            by_phase[name].append(
+                f"allocations {g}: {n:,} ({n / rows[name]:.2f} a row) of {nbytes:,} bytes, {freed:,} frees"
+            )
             top = sorted(sites[(phase, g)].items(), key=lambda kv: -kv[1])[:TOP]
             for site, count in top:
                 by_phase[name].append(f"    {count:>10,}  {count / n:5.1%}  {site}")
@@ -625,17 +716,17 @@ class Layers:
         spans = [(p["t0"], p["t1"], p["name"]) for p in phases]
         phase_at = phase_finder(phases)
 
-        on = defaultdict(lambda: defaultdict(int))          # (phase, group) -> folded stack -> cycles
-        on_worker = defaultdict(lambda: defaultdict(int))   # (phase, worker) -> folded stack -> cycles
-        off = defaultdict(lambda: defaultdict(int))         # (phase, group) -> folded stack -> ns
+        on = defaultdict(lambda: defaultdict(int))  # (phase, group) -> folded stack -> cycles
+        on_worker = defaultdict(lambda: defaultdict(int))  # (phase, worker) -> folded stack -> cycles
+        off = defaultdict(lambda: defaultdict(int))  # (phase, group) -> folded stack -> ns
         layers = defaultdict(lambda: defaultdict(int))
         leaves = defaultdict(lambda: defaultdict(int))
         waits = defaultdict(lambda: defaultdict(int))
-        left = {}                                           # tid -> (time, group, stack, state)
+        left = {}  # tid -> (time, group, stack, state)
 
         def close(head, stack):
-            comm, pid, tid, t, period, event, rest = head
-            stack = stack[::-1]                             # root first
+            _comm, pid, tid, t, period, event, rest = head
+            stack = stack[::-1]  # root first
             if event == "cycles":
                 g, phase = self.groups.get(pid), phase_at(t)
                 if g and phase:
@@ -664,9 +755,21 @@ class Layers:
 
         env = dict(os.environ, DEBUGINFOD_URLS="")
         script = subprocess.Popen(
-            ["perf", "script", "-i", str(self.out / "perf.data"), "--inline",
-             "-F", "comm,pid,tid,time,period,event,ip,sym,dso,trace"],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env, errors="replace")
+            [
+                "perf",
+                "script",
+                "-i",
+                str(self.out / "perf.data"),
+                "--inline",
+                "-F",
+                "comm,pid,tid,time,period,event,ip,sym,dso,trace",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            env=env,
+            errors="replace",
+        )
         head, stack = None, []
         for line in script.stdout:
             if not line.strip():
@@ -698,23 +801,40 @@ class Layers:
                 with open(svg_path, "w") as svg:
                     made = subprocess.run(
                         ["inferno-flamegraph", "--title", f"{kind} {phase} {g}", "--countname", unit, str(folded_path)],
-                        stdout=svg, stderr=subprocess.DEVNULL)
+                        stdout=svg,
+                        stderr=subprocess.DEVNULL,
+                    )
                 if made.returncode == 0:
                     files.append(str(svg_path))
         for key in sorted(layers):
             phase, g = key
             total = sum(layers[key].values())
-            by_phase[phase].append(f"cycles {g}, by layer: " + ", ".join(
-                f"{name} {n / total:.0%}" for name, n in sorted(layers[key].items(), key=lambda kv: -kv[1])[:TOP]))
-            by_phase[phase].append(f"cycles {g}, by function: " + ", ".join(
-                f"{short(name)} {n / total:.0%}" for name, n in sorted(leaves[key].items(), key=lambda kv: -kv[1])[:TOP]))
-            data[phase][f"cycles {g}"] = {"layers": {k: v / total for k, v in layers[key].items()},
-                                          "functions": {k: v / total for k, v in sorted(
-                                              leaves[key].items(), key=lambda kv: -kv[1])[:40]}}
+            by_phase[phase].append(
+                f"cycles {g}, by layer: "
+                + ", ".join(
+                    f"{name} {n / total:.0%}" for name, n in sorted(layers[key].items(), key=lambda kv: -kv[1])[:TOP]
+                )
+            )
+            by_phase[phase].append(
+                f"cycles {g}, by function: "
+                + ", ".join(
+                    f"{short(name)} {n / total:.0%}"
+                    for name, n in sorted(leaves[key].items(), key=lambda kv: -kv[1])[:TOP]
+                )
+            )
+            data[phase][f"cycles {g}"] = {
+                "layers": {k: v / total for k, v in layers[key].items()},
+                "functions": {k: v / total for k, v in sorted(leaves[key].items(), key=lambda kv: -kv[1])[:40]},
+            }
         for key in sorted(waits):
             phase, g = key
             total = sum(waits[key].values())
-            by_phase[phase].append(f"blocked {g}, {total / 1e6:,.1f} ms: " + ", ".join(
-                f"{short(name, 90)} {n / 1e6:,.1f} ms" for name, n in sorted(waits[key].items(), key=lambda kv: -kv[1])[:6]))
+            by_phase[phase].append(
+                f"blocked {g}, {total / 1e6:,.1f} ms: "
+                + ", ".join(
+                    f"{short(name, 90)} {n / 1e6:,.1f} ms"
+                    for name, n in sorted(waits[key].items(), key=lambda kv: -kv[1])[:6]
+                )
+            )
             data[phase][f"blocked {g}"] = dict(sorted(waits[key].items(), key=lambda kv: -kv[1])[:20])
         return {"by_phase": by_phase, "data": data, "files": files}

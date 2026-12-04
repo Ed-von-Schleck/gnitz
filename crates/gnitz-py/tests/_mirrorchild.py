@@ -4,6 +4,7 @@
 A failed assertion, a `SystemExit` with a message and a Rust abort all exit
 non-zero.
 """
+
 import sys
 
 import gnitz
@@ -20,7 +21,7 @@ def erase(base, target, sn):
         m.mirror_view("f")
         raise SystemExit("the armed seam must fail the bootstrap ingest")
     except gnitz.GnitzMirrorPoisonedError:
-        raise SystemExit("one copy's fault must not poison the store")
+        raise SystemExit("one copy's fault must not poison the store") from None
     except gnitz.GnitzError:
         pass
     assert not m.mirror_poisoned, "the store stays usable"
@@ -67,8 +68,7 @@ def panic(base, target, sn):
 
     # The copy is still gated in, so these are reads it would have answered.
     assert m.cursor(vid) is not None
-    for call in (lambda: m.execute_sql("SELECT * FROM f"),
-                 lambda: m.scan(vid, f_schema)):
+    for call in (lambda: m.execute_sql("SELECT * FROM f"), lambda: m.scan(vid, f_schema)):
         try:
             call()
             raise SystemExit("a poisoned copy must refuse the reads it would answer")

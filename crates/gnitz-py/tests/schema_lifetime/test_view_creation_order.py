@@ -72,7 +72,8 @@ def test_a_second_schemas_ddl_does_not_disturb_a_ticking_schema(client, other_cl
         "CREATE VIEW v_joined AS SELECT v_filter.pk, v_filter.amount, dim.region "
         "FROM v_filter INNER JOIN dim ON v_filter.dim_pk = dim.pk; "
         "CREATE VIEW v_agg AS SELECT region, SUM(amount) AS total FROM v_joined GROUP BY region; "
-        f"{_DIM_ROWS}; {fact_rows(1, _NFACT + 1)}")
+        f"{_DIM_ROWS}; {fact_rows(1, _NFACT + 1)}"
+    )
     assert bag(scanned(a, "v_agg")) == want_a(_NFACT + 1), "A before B"
 
     # B: a five-view chain over a 3-column fact, created while A is live. `v4`'s
@@ -90,7 +91,8 @@ def test_a_second_schemas_ddl_does_not_disturb_a_ticking_schema(client, other_cl
         "CREATE VIEW v4 AS SELECT * FROM v3 WHERE total > 1000; "
         "CREATE VIEW v5 AS SELECT DISTINCT label FROM v4; "
         f"{_DIM_ROWS}; "
-        f"INSERT INTO fact VALUES {values((pk, _dim_of(pk), pk * 7) for pk in range(1, _NFACT + 1))}")
+        f"INSERT INTO fact VALUES {values((pk, _dim_of(pk), pk * 7) for pk in range(1, _NFACT + 1))}"
+    )
 
     b3 = grouped([pk for pk in range(1, _NFACT + 1) if pk * 7 > 50], _region, lambda pk: pk * 7, lambda pk: 1)
     assert bag(scanned(b, "v3")) == b3

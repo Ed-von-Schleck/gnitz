@@ -26,14 +26,12 @@ import pytest
 from _read import bag, scanned
 from _sql import insert, values
 
-
 # ---------------------------------------------------------------------------
 # The null bit, per position
 # ---------------------------------------------------------------------------
 
 
-def test_the_null_bit_follows_payload_position_around_an_interleaved_key(
-        client):
+def test_the_null_bit_follows_payload_position_around_an_interleaved_key(client):
     """The PK columns sit *between* the payload columns, so a bitmap index that
     subtracted the PK count rather than the PK columns *before* each one maps
     `p1` to a negative and `p3` past the end. Writing all eight NULL patterns at
@@ -42,21 +40,22 @@ def test_the_null_bit_follows_payload_position_around_an_interleaved_key(
     """
     client.execute_sql(
         "CREATE TABLE t (p1 BIGINT, a BIGINT UNSIGNED NOT NULL, p2 BIGINT, "
-        "b BIGINT UNSIGNED NOT NULL, p3 BIGINT, PRIMARY KEY (a, b))")
+        "b BIGINT UNSIGNED NOT NULL, p3 BIGINT, PRIMARY KEY (a, b))"
+    )
     _, schema = client.resolve_table("t")
     assert schema.pk_indices == [1, 3]
 
     # All eight NULL patterns over (p1, p2, p3), each under its own key.
     def p(i, b):
         return None if i >> b & 1 else (b + 1) * 10
+
     seed = [(p(i, 0), i, p(i, 1), i, p(i, 2)) for i in range(8)]
     insert(client, "t", seed)
     assert bag(scanned(client, "t")) == dict.fromkeys(seed, 1)
 
     # A projection that reorders the payload rebuilds the bitmap, so the bits
     # must be re-indexed rather than copied across.
-    client.execute_sql(
-        "CREATE VIEW v AS SELECT b, a, p3, p2, p1 FROM t")
+    client.execute_sql("CREATE VIEW v AS SELECT b, a, p3, p2, p1 FROM t")
     assert bag(scanned(client, "v")) == {(r[3], r[1], r[4], r[2], r[0]): 1 for r in seed}
 
 
@@ -65,8 +64,11 @@ def test_the_null_bit_follows_payload_position_around_an_interleaved_key(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("key_sql,zero,x,lead", [("BIGINT", 0, 7, False), ("TEXT", "", "x", False),
-                                                  ("BIGINT", 0, 7, True)], ids=["int", "text", "composite"])
+@pytest.mark.parametrize(
+    "key_sql,zero,x,lead",
+    [("BIGINT", 0, 7, False), ("TEXT", "", "x", False), ("BIGINT", 0, 7, True)],
+    ids=["int", "text", "composite"],
+)
 def test_a_null_key_matches_nothing_and_fills_once_beside_its_types_zero(client, key_sql, zero, x, lead):
     """A NULL key matches neither its type's zero nor another NULL. A NULL key
     reindexed to a synthetic key of zero would collide with the real zero, and a
@@ -95,11 +97,14 @@ def test_a_null_key_matches_nothing_and_fills_once_beside_its_types_zero(client,
         f"CREATE VIEW j AS SELECT l.x, r.name FROM l JOIN r ON {on}; "
         f"CREATE VIEW lj AS SELECT l.x, r.name FROM l LEFT JOIN r ON {on}; "
         f"CREATE VIEW ne AS SELECT l.x FROM l WHERE NOT EXISTS (SELECT 1 FROM r WHERE {on}); "
-        f"INSERT INTO r VALUES {values(right)}; INSERT INTO l VALUES {values(left)}")
+        f"INSERT INTO r VALUES {values(right)}; INSERT INTO l VALUES {values(left)}"
+    )
 
     def expect():
-        hits = [(lx, [nm for _, ra, rk, nm in right if lk is not None and lk == rk and (ra == la or not lead)])
-                for _, la, lk, lx in left]
+        hits = [
+            (lx, [nm for _, ra, rk, nm in right if lk is not None and lk == rk and (ra == la or not lead)])
+            for _, la, lk, lx in left
+        ]
         assert bag(scanned(client, "j")) == Counter((lx, nm) for lx, ns in hits for nm in ns)
         assert bag(scanned(client, "lj")) == Counter((lx, nm) for lx, ns in hits for nm in ns or [None])
         assert bag(scanned(client, "ne")) == Counter((lx,) for lx, ns in hits if not ns)
@@ -121,11 +126,11 @@ def test_a_null_group_key_and_a_null_extremum_are_not_zero(client):
         "CREATE VIEW gv AS SELECT g, COUNT(*) AS c, MIN(v) AS lo, MAX(v) AS hi FROM t GROUP BY g; "
         "CREATE VIEW gn AS SELECT g, COUNT(*) AS c FROM t GROUP BY g HAVING g IS NULL; "
         "CREATE VIEW m7 AS SELECT MIN(v) AS m FROM t WHERE g = 7; "
-        "INSERT INTO t VALUES (1, NULL, 100), (2, 0, 7), (3, NULL, 50), (4, 0, 9), (5, 7, NULL)")
+        "INSERT INTO t VALUES (1, NULL, 100), (2, 0, 7), (3, NULL, 50), (4, 0, 9), (5, 7, NULL)"
+    )
 
     def expect(seven, null_group=(2, 50, 100), zero_group=(2, 7, 9)):
-        assert bag(scanned(client, "gv")) == {
-            (None, *null_group): 1, (0, *zero_group): 1, (7, 1, seven, seven): 1}
+        assert bag(scanned(client, "gv")) == {(None, *null_group): 1, (0, *zero_group): 1, (7, 1, seven, seven): 1}
         assert bag(scanned(client, "gn")) == {(None, null_group[0]): 1}
         assert bag(scanned(client, "m7")) == {(seven,): 1}
 
@@ -150,12 +155,15 @@ def test_a_key_crossing_the_null_boundary_retracts_and_readmits_exactly(client, 
         "CREATE TABLE l (id BIGINT NOT NULL PRIMARY KEY, fk BIGINT); "
         "CREATE TABLE r (k BIGINT NOT NULL PRIMARY KEY, name BIGINT); "
         f"CREATE VIEW v AS SELECT l.id AS id, r.name AS name FROM l {kind} r ON l.fk = r.k; "
-        "INSERT INTO r VALUES (5, 905)")
+        "INSERT INTO r VALUES (5, 905)"
+    )
     unmatched = {(1, None): 1} if kind == "LEFT JOIN" else {}
 
-    for stmt, want in (("INSERT INTO l VALUES (1, NULL)", unmatched),
-                       ("UPDATE l SET fk = 5 WHERE id = 1", {(1, 905): 1}),
-                       ("UPDATE l SET fk = NULL WHERE id = 1", unmatched),
-                       ("DELETE FROM l WHERE id = 1", {})):
+    for stmt, want in (
+        ("INSERT INTO l VALUES (1, NULL)", unmatched),
+        ("UPDATE l SET fk = 5 WHERE id = 1", {(1, 905): 1}),
+        ("UPDATE l SET fk = NULL WHERE id = 1", unmatched),
+        ("DELETE FROM l WHERE id = 1", {}),
+    ):
         client.execute_sql(stmt)
         assert bag(scanned(client, "v")) == want, stmt

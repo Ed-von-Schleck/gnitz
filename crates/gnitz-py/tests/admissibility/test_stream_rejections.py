@@ -6,8 +6,8 @@ verb serves one — zero rows would make it indistinguishable from an empty tabl
 have. The SQL statements a stream refuses are pinned in the planner's own tests.
 """
 
-import pytest
 import gnitz
+import pytest
 from _read import bag, scanned
 
 
@@ -44,7 +44,9 @@ def test_a_transaction_writing_a_stream_is_refused_whole(conn):
     ordinary table included, rather than lost after a partial commit."""
     t_tid, t_schema = conn.resolve_table("t")
     s_tid, s_schema = conn.resolve_table("s")
-    with pytest.raises(gnitz.GnitzRefusedError, match=r"'[^']*\.s' is a stream: a stream cannot be written inside a transaction"):
+    with pytest.raises(
+        gnitz.GnitzRefusedError, match=r"'[^']*\.s' is a stream: a stream cannot be written inside a transaction"
+    ):
         with conn.transaction() as txn:
             txn.push(t_tid, gnitz.ZSetBatch(t_schema).extend([{"id": 1, "kind": 1}]))
             txn.push(s_tid, gnitz.ZSetBatch(s_schema).extend([{"id": 2, "kind": 2, "amount": 2}]))
@@ -58,10 +60,12 @@ def test_a_retraction_into_a_stream_is_refused_whole(conn):
     tid, schema = conn.resolve_table("s")
     with pytest.raises(gnitz.GnitzRefusedError, match="append-only, but row 0 of this push carries weight -1"):
         conn.delete(tid, schema, [1])
-    mixed = gnitz.ZSetBatch(schema).extend([
-        {"id": 3, "kind": 3, "amount": 3, "_weight": 1},
-        {"id": 1, "kind": 4, "amount": 100, "_weight": -1},
-    ])
+    mixed = gnitz.ZSetBatch(schema).extend(
+        [
+            {"id": 3, "kind": 3, "amount": 3, "_weight": 1},
+            {"id": 1, "kind": 4, "amount": 100, "_weight": -1},
+        ]
+    )
     with pytest.raises(gnitz.GnitzRefusedError, match="append-only, but row 1 of this push carries weight -1"):
         conn.push(tid, mixed)
     conn.push(tid, gnitz.ZSetBatch(schema).extend([{"id": 3, "kind": 3, "amount": 3}]))

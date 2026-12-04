@@ -13,7 +13,7 @@ def _threads(pid):
         try:
             with open(f"/proc/{pid}/task/{tid}/comm") as f:
                 out[tid] = (f.read().strip(), frozenset(os.sched_getaffinity(tid)))
-        except (FileNotFoundError, ProcessLookupError):
+        except FileNotFoundError, ProcessLookupError:
             pass
     return out
 
@@ -46,5 +46,5 @@ def test_every_process_and_thread_holds_its_share(own_server):
         masks.append(next(iter(per_thread.values())))
 
     union = frozenset().union(*masks)
-    assert all(masks) and sum(map(len, masks)) == len(union), masks   # non-empty, pairwise disjoint
+    assert all(masks) and sum(map(len, masks)) == len(union), masks  # non-empty, pairwise disjoint
     assert union == os.sched_getaffinity(0)

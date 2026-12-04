@@ -18,10 +18,10 @@ from datetime import date, datetime
 from decimal import Decimal
 
 import pytest
-from gnitz import ColumnDef, Schema, TypeCode, ZSetBatch
 from _read import access, bag, rows
 from _shapes import grouped
 from _sql import insert
+from gnitz import ColumnDef, Schema, TypeCode, ZSetBatch
 
 PAD = 1000
 _U64_MAX = 2**64 - 1
@@ -35,12 +35,13 @@ _U64_MAX = 2**64 - 1
 def test_index_seek_refuses_keys_its_columns_cannot_take(client):
     """Key values the named columns cannot take are refused before any request:
     none, more than the columns, or one for a column no key can be."""
-    client.execute_sql(
-        "CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, delta BIGINT NOT NULL, s TEXT NOT NULL)")
+    client.execute_sql("CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, delta BIGINT NOT NULL, s TEXT NOT NULL)")
     tid, schema = client.resolve_table("t")
-    for cols, keys, msg in [([1], [], "key value count"),
-                            ([1], [5, 5], "key value count"),
-                            ([2], ["x"], "cannot be a key column")]:
+    for cols, keys, msg in [
+        ([1], [], "key value count"),
+        ([1], [5, 5], "key value count"),
+        ([2], ["x"], "cannot be a key column"),
+    ]:
         with pytest.raises(ValueError, match=msg):
             client.seek_by_index(tid, schema, cols, keys)
 
@@ -51,24 +52,31 @@ _DAY = date(2024, 2, 29)
 _TYPED_KEYS = [
     ("TINYINT UNSIGNED", "7", [7], [(300, OverflowError)]),
     ("BIGINT UNSIGNED", "7", [7], [(-1, OverflowError)]),
-    ("DATE", "DATE '2024-02-29'", [_DAY, datetime(2024, 2, 29)],
-     [(datetime(2024, 2, 29, 13), ValueError)]),
+    ("DATE", "DATE '2024-02-29'", [_DAY, datetime(2024, 2, 29)], [(datetime(2024, 2, 29, 13), ValueError)]),
     ("TIMESTAMP", "TIMESTAMP '2024-02-29 00:00:00'", [datetime(2024, 2, 29), _DAY], []),
-    ("DECIMAL(10, 2)", "5.00", [5, Decimal("5.00"), "5.00", 5.0, "5.000"],
-     [(Decimal("5.004"), ValueError), (5.0049999, ValueError)]),
+    (
+        "DECIMAL(10, 2)",
+        "5.00",
+        [5, Decimal("5.00"), "5.00", 5.0, "5.000"],
+        [(Decimal("5.004"), ValueError), (5.0049999, ValueError)],
+    ),
     # Negative: the key is the column's own integer, sign included.
     ("BIGINT", "-7", [-7], [(str(uuid.UUID(int=7)), TypeError)]),
 ]
 
 
-@pytest.mark.parametrize("col_type,stored,finds,refused", _TYPED_KEYS,
-                         ids=[t[0].split("(")[0].lower().replace(" ", "-") for t in _TYPED_KEYS])
+@pytest.mark.parametrize(
+    "col_type,stored,finds,refused",
+    _TYPED_KEYS,
+    ids=[t[0].split("(")[0].lower().replace(" ", "-") for t in _TYPED_KEYS],
+)
 def test_index_seek_reads_a_key_as_its_columns_type(client, col_type, stored, finds, refused):
     """A key the column holds exactly finds its row; one it cannot hold raises
     rather than reaching another row."""
     client.execute_sql(
         f"CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, v {col_type} NOT NULL); "
-        f"CREATE INDEX ON t(v); INSERT INTO t VALUES (1, {stored})")
+        f"CREATE INDEX ON t(v); INSERT INTO t VALUES (1, {stored})"
+    )
     tid, schema = client.resolve_table("t")
     for key in finds:
         assert bag(client.seek_by_index(tid, schema, [1], [key]), "pk") == {(1,): 1}, repr(key)
@@ -96,15 +104,18 @@ def test_a_decimal_key_past_the_columns_range_reaches_no_row(client):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("coltype,vals,mid", [
-    ("BIGINT", [-2**63, -35, -1, 0, 1, 35, 2**63 - 1], 0),
-    ("INT", [-2**31, -35, -1, 0, 1, 35, 2**31 - 1], 0),
-    ("SMALLINT", [-2**15, -35, -1, 0, 1, 35, 2**15 - 1], 0),
-    ("TINYINT", [-2**7, -35, -1, 0, 1, 35, 2**7 - 1], 0),
-    ("HUGEINT", [-2**127, -35, -1, 0, 1, 35, 2**127 - 1], 0),
-    ("BIGINT UNSIGNED", [0, 1, 35, 2**63, _U64_MAX], 2**63),
-    ("UINT128", [0, 1, 35, 2**64, 2**127, 2**128 - 1], 2**127),
-])
+@pytest.mark.parametrize(
+    "coltype,vals,mid",
+    [
+        ("BIGINT", [-(2**63), -35, -1, 0, 1, 35, 2**63 - 1], 0),
+        ("INT", [-(2**31), -35, -1, 0, 1, 35, 2**31 - 1], 0),
+        ("SMALLINT", [-(2**15), -35, -1, 0, 1, 35, 2**15 - 1], 0),
+        ("TINYINT", [-(2**7), -35, -1, 0, 1, 35, 2**7 - 1], 0),
+        ("HUGEINT", [-(2**127), -35, -1, 0, 1, 35, 2**127 - 1], 0),
+        ("BIGINT UNSIGNED", [0, 1, 35, 2**63, _U64_MAX], 2**63),
+        ("UINT128", [0, 1, 35, 2**64, 2**127, 2**128 - 1], 2**127),
+    ],
+)
 def test_an_index_walks_every_width_and_sign(client, coltype, vals, mid):
     """An index keys a column at the column's own width, so a walk over it
     follows that width's order from the type's minimum to its maximum, across
@@ -134,18 +145,20 @@ def test_an_index_walks_every_width_and_sign(client, coltype, vals, mid):
         assert bag(rows(client, q)) == {(pk, x): 1 for pk, x in enumerate(vals, 1) if keep(x)}, predicate
 
 
-@pytest.mark.parametrize("predicate,walk,keep", [
-    # Provably empty above I32::MAX.
-    ("x > 3000000000", "index range on (x)", lambda x: False),
-    # The whole domain: an index walk would bound nothing, so the scan serves
-    # it, and its NULL rows still fail the compare.
-    ("x < 3000000000", "full scan", lambda x: True),
-])
+@pytest.mark.parametrize(
+    "predicate,walk,keep",
+    [
+        # Provably empty above I32::MAX.
+        ("x > 3000000000", "index range on (x)", lambda x: False),
+        # The whole domain: an index walk would bound nothing, so the scan serves
+        # it, and its NULL rows still fail the compare.
+        ("x < 3000000000", "full scan", lambda x: True),
+    ],
+)
 def test_an_out_of_type_range_bound_saturates(client, predicate, walk, keep):
     """A bound past the column's type saturates rather than wrapping."""
     client.execute_sql("CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, x INT)")
-    insert(client, "t", [(pk, (pk - 8) * 5) for pk in range(1, 16)]
-           + [(-i, None) for i in range(1, PAD + 1)])
+    insert(client, "t", [(pk, (pk - 8) * 5) for pk in range(1, 16)] + [(-i, None) for i in range(1, PAD + 1)])
     client.execute_sql("CREATE INDEX ON t(x)")
     q = f"SELECT pk FROM t WHERE {predicate}"
     assert access(client, q) == walk
@@ -163,9 +176,7 @@ def test_anticorrelated_runs_merge_by_value_then_src_pk(client):
     Value falls as pk rises, so a merge ordering by `(src_pk, value)` instead
     seeks the wrong run's head and misses. One INSERT per row, so each row is
     its own run."""
-    client.execute_sql(
-        "CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL); "
-        "CREATE INDEX ON t(val)")
+    client.execute_sql("CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL); CREATE INDEX ON t(val)")
     insert(client, "t", [(-i, -i) for i in range(1, PAD + 1)])
     n = 6
     want = [(pk, (n + 1 - pk) * 100) for pk in range(1, n + 1)]
@@ -188,8 +199,8 @@ _BOUNDED = [(i, i % 7, i * 3, None if i % 20 == 19 else i % 50) for i in range(2
 @pytest.fixture
 def bounded(client):
     client.execute_sql(
-        "CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, g BIGINT NOT NULL,"
-        " v BIGINT NOT NULL, ind BIGINT)")
+        "CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, g BIGINT NOT NULL, v BIGINT NOT NULL, ind BIGINT)"
+    )
     insert(client, "t", _BOUNDED)
 
 
@@ -216,8 +227,8 @@ def test_an_index_changes_the_walk_never_the_answer(client, bounded, owner):
             q = f"SELECT g, COUNT(*) AS c, SUM(v) AS s FROM {owner} WHERE {where} GROUP BY g"
             assert access(client, q) == walk, q
             assert bag(rows(client, q)) == grouped(
-                [r for r in live if r[3] is not None and keep(r[3])],
-                lambda r: r[1], lambda r: 1, lambda r: r[2]), q
+                [r for r in live if r[3] is not None and keep(r[3])], lambda r: r[1], lambda r: 1, lambda r: r[2]
+            ), q
 
     check("full scan")
     client.execute_sql(f"CREATE INDEX by_ind ON {owner}(ind)")
@@ -238,8 +249,7 @@ def test_a_view_index_follows_its_aggregate(client, index_first):
     the new one, whether the index was built over the backfill or before it."""
     n = 2000
     view = "CREATE VIEW agg AS SELECT k, SUM(x) AS s FROM t GROUP BY k; CREATE INDEX ON agg(s)"
-    client.execute_sql(
-        "CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, k BIGINT NOT NULL, x BIGINT NOT NULL)")
+    client.execute_sql("CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, k BIGINT NOT NULL, x BIGINT NOT NULL)")
     if index_first:
         client.execute_sql(view)
     # Two rows per group, summing to the distinct 3k + 1.
@@ -287,13 +297,9 @@ def test_a_replicated_global_aggregate_grounds_on_an_empty_range(client):
     """A replicated base's global COUNT(*) view backfills over a provably-empty
     index range. The ground row must still be minted: COUNT(*) = 0, at weight 1,
     one row."""
-    client.execute_sql(
-        "CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, ind BIGINT NOT NULL)"
-        " WITH (replicated = true)")
+    client.execute_sql("CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, ind BIGINT NOT NULL) WITH (replicated = true)")
     insert(client, "t", [(i, i % 5) for i in range(100)])
-    client.execute_sql(
-        "CREATE INDEX ON t(ind); "
-        "CREATE VIEW mv AS SELECT COUNT(*) AS c FROM t WHERE ind = 999")
+    client.execute_sql("CREATE INDEX ON t(ind); CREATE VIEW mv AS SELECT COUNT(*) AS c FROM t WHERE ind = 999")
     assert bag(rows(client, "SELECT * FROM mv")) == {(0,): 1}
 
 
@@ -307,31 +313,46 @@ def abc(client):
     """`t (pk, a, b, c, d)` with four rows, `b` NOT NULL."""
     client.execute_sql(
         "CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, a BIGINT NOT NULL, "
-        "b BIGINT NOT NULL, c BIGINT NOT NULL, d BIGINT NOT NULL)")
-    insert(client, "t", [(10, 1, 100, 7, 1), (20, 1, 200, 8, 2), (25, 1, 200, 8, 60),
-                         (30, 2, 100, 9, 3)]
-           + [(-i, 100, i, i, i) for i in range(1, PAD + 1)])
+        "b BIGINT NOT NULL, c BIGINT NOT NULL, d BIGINT NOT NULL)"
+    )
+    insert(
+        client,
+        "t",
+        [(10, 1, 100, 7, 1), (20, 1, 200, 8, 2), (25, 1, 200, 8, 60), (30, 2, 100, 9, 3)]
+        + [(-i, 100, i, i, i) for i in range(1, PAD + 1)],
+    )
 
 
-@pytest.mark.parametrize("index,where,want", [
-    # Out-of-order WHERE binds each value to the index's declared column, not to
-    # AST order.
-    ("(a, b)", "b = 200 AND a = 1", [20, 25]),
-    # A range on the trailing column bounds the walk past the pinned prefix, up
-    # to the widest index there is.
-    ("(a, b)", "a = 1 AND b > 100", [20, 25]),
-    ("(a, b, c, d)", "a = 1 AND b = 200 AND c = 8 AND d > 0 AND d < 50", [20]),
-    # `a = 1` is consumed by the walk and `a > 5` stays a residual — excluded by
-    # the consumed conjunct's physical index, not by column, so it survives and
-    # (since a = 1) matches nothing. The companion proves that is the residual
-    # filtering rather than the walk returning nothing.
-    ("(a)", "a = 1 AND a > 5", []),
-    ("(a)", "a = 1 AND a > 0", [10, 20, 25]),
-    # Conjuncts on a column the walk does not cover filter after it.
-    ("(a)", "a = 1 AND d = 2", [20]),
-    ("(a)", "a = 1 AND c NOT BETWEEN 8 AND 9", [10]),
-], ids=["out-of-order", "trailing-range", "widest-trailing-range", "residual-empty",
-        "residual-kept", "residual-column", "residual-not-between"])
+@pytest.mark.parametrize(
+    "index,where,want",
+    [
+        # Out-of-order WHERE binds each value to the index's declared column, not to
+        # AST order.
+        ("(a, b)", "b = 200 AND a = 1", [20, 25]),
+        # A range on the trailing column bounds the walk past the pinned prefix, up
+        # to the widest index there is.
+        ("(a, b)", "a = 1 AND b > 100", [20, 25]),
+        ("(a, b, c, d)", "a = 1 AND b = 200 AND c = 8 AND d > 0 AND d < 50", [20]),
+        # `a = 1` is consumed by the walk and `a > 5` stays a residual — excluded by
+        # the consumed conjunct's physical index, not by column, so it survives and
+        # (since a = 1) matches nothing. The companion proves that is the residual
+        # filtering rather than the walk returning nothing.
+        ("(a)", "a = 1 AND a > 5", []),
+        ("(a)", "a = 1 AND a > 0", [10, 20, 25]),
+        # Conjuncts on a column the walk does not cover filter after it.
+        ("(a)", "a = 1 AND d = 2", [20]),
+        ("(a)", "a = 1 AND c NOT BETWEEN 8 AND 9", [10]),
+    ],
+    ids=[
+        "out-of-order",
+        "trailing-range",
+        "widest-trailing-range",
+        "residual-empty",
+        "residual-kept",
+        "residual-column",
+        "residual-not-between",
+    ],
+)
 def test_which_rows_a_composite_walk_returns(client, abc, index, where, want):
     """The walk and the rows it returns, asserted together: a row bag alone
     passes with every index dropped, and an access line alone passes on a walk
@@ -350,10 +371,15 @@ def test_a_leading_prefix_is_walked_only_over_not_null_columns(client, nullable)
     seek refuses key values that stop short; the full key walks either way."""
     client.execute_sql(
         "CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, a BIGINT NOT NULL, "
-        f"b BIGINT{'' if nullable else ' NOT NULL'}, c BIGINT NOT NULL)")
-    insert(client, "t", [(10, 1, 100, 7), (20, 1, 200, 8), (30, 2, 100, 9)]
-           + ([(40, 1, None, 11)] if nullable else [])
-           + [(-i, 100, i, i) for i in range(1, PAD + 1)])
+        f"b BIGINT{'' if nullable else ' NOT NULL'}, c BIGINT NOT NULL)"
+    )
+    insert(
+        client,
+        "t",
+        [(10, 1, 100, 7), (20, 1, 200, 8), (30, 2, 100, 9)]
+        + ([(40, 1, None, 11)] if nullable else [])
+        + [(-i, 100, i, i) for i in range(1, PAD + 1)],
+    )
     client.execute_sql("CREATE INDEX ON t(a, b)")
     tid, schema = client.resolve_table("t")
 
@@ -383,8 +409,8 @@ def pk_indexed(client):
     """A compound-PK table whose WHERE leaves the LEADING PK column free, so
     neither case below has a PK-range plan to fall back on."""
     client.execute_sql(
-        "CREATE TABLE t (a BIGINT UNSIGNED NOT NULL, b BIGINT UNSIGNED NOT NULL, "
-        "v BIGINT NOT NULL, PRIMARY KEY (a, b))")
+        "CREATE TABLE t (a BIGINT UNSIGNED NOT NULL, b BIGINT UNSIGNED NOT NULL, v BIGINT NOT NULL, PRIMARY KEY (a, b))"
+    )
     insert(client, "t", [(1000 + i, 0, 0) for i in range(PAD)])
 
 

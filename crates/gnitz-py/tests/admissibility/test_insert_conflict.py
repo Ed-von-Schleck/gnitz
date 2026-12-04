@@ -9,8 +9,8 @@ support are pinned in the planner's own tests.
 
 import re
 
-import pytest
 import gnitz
+import pytest
 from _read import bag, scanned
 from _serverproc import NEEDS_MULTI
 from _sql import insert
@@ -28,23 +28,31 @@ _REJECTED = {
     # Two copies of one row fold to one element at weight 2.
     "intra-batch identical": (_T, [], {"INSERT INTO t VALUES (1, 10), (1, 10)": _TWICE}),
     "mid-batch committed": (
-        _T, [(2, 200)], {"INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)": "Key (pk)=(2) already exists"}),
+        _T,
+        [(2, 200)],
+        {"INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)": "Key (pk)=(2) already exists"},
+    ),
     # The probe is scattered by the key, so it must partition at the table's own
     # router width: `CLUSTER BY a` hashes a proper prefix of the PK, and a probe
     # routed at the full-PK width lands on a worker that does not store the key
     # and lets the duplicate commit. Several keys, so no lucky co-location
     # passes it.
     "clustered": (
-        "CREATE TABLE t (a BIGINT NOT NULL, b BIGINT NOT NULL, v BIGINT NOT NULL, "
-        "PRIMARY KEY (a, b)) CLUSTER BY a",
+        "CREATE TABLE t (a BIGINT NOT NULL, b BIGINT NOT NULL, v BIGINT NOT NULL, PRIMARY KEY (a, b)) CLUSTER BY a",
         [(a, b, a * 100 + b) for a in range(8) for b in range(4)],
-        {f"INSERT INTO t VALUES ({a}, {b}, -1)": f"Key (a, b)=({a}, {b}) already exists"
-         for a, b in [(0, 0), (3, 2), (7, 3)]}),
+        {
+            f"INSERT INTO t VALUES ({a}, {b}, -1)": f"Key (a, b)=({a}, {b}) already exists"
+            for a, b in [(0, 0), (3, 2), (7, 3)]
+        },
+    ),
     # A replicated table is whole on every worker, so the probe single-sources
     # one copy — and the survivor still reads back once, not W times.
     "replicated": pytest.param(
-        _T + " WITH (replicated = true)", [(1, 100)],
-        {"INSERT INTO t VALUES (1, 999)": "Key (pk)=(1) already exists"}, marks=NEEDS_MULTI),
+        _T + " WITH (replicated = true)",
+        [(1, 100)],
+        {"INSERT INTO t VALUES (1, 999)": "Key (pk)=(1) already exists"},
+        marks=NEEDS_MULTI,
+    ),
 }
 
 

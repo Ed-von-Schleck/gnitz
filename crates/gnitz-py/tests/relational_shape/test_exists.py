@@ -14,6 +14,7 @@ rewritten to a BOOLEAN **mark** that ordinary expression evaluation consumes.
 
 Run with GNITZ_WORKERS=4: the correlation key is an exchange key.
 """
+
 import operator
 from collections import Counter
 
@@ -53,20 +54,32 @@ _TABLES = (
     "CREATE TABLE a (id BIGINT NOT NULL PRIMARY KEY, k BIGINT, k1 INT NOT NULL, "
     "k2 BIGINT NOT NULL, t BIGINT NOT NULL, x BIGINT, v BIGINT NOT NULL); "
     "CREATE TABLE b (id BIGINT NOT NULL PRIMARY KEY, k BIGINT, k1 BIGINT NOT NULL, "
-    "k2 BIGINT NOT NULL, t BIGINT NOT NULL, w BIGINT NOT NULL, y BIGINT); ")
+    "k2 BIGINT NOT NULL, t BIGINT NOT NULL, w BIGINT NOT NULL, y BIGINT); "
+)
 _EX = "SELECT 1 FROM b WHERE"
 
 
 def _rows(state):
     """The `a` and `b` rows of `state` as `{id: {column: value}}`."""
-    return ({i: dict(zip(cols, (i, *row))) for i, row in state[t].items()}
-            for t, cols in (("a", _A_COLS), ("b", _B_COLS)))
+    return (
+        {i: dict(zip(cols, (i, *row), strict=True)) for i, row in state[t].items()}
+        for t, cols in (("a", _A_COLS), ("b", _B_COLS))
+    )
+
 
 # (statement, table, {id: the rest of the row}); a `None` row deletes the id.
 _CHURN = [
     # a(5) shares a(1)'s `k`, `k1` and `k2` but not its `v`.
-    inserting("a", {1: (10, 7, 70, 50, 10, 100), 2: (20, 7, 71, 5, 20, 200),
-                    3: (None, 8, 70, 50, None, 300), 4: (30, 8, 80, 60, 30, 999), 5: (10, 7, 70, 50, None, 5)}),
+    inserting(
+        "a",
+        {
+            1: (10, 7, 70, 50, 10, 100),
+            2: (20, 7, 71, 5, 20, 200),
+            3: (None, 8, 70, 50, None, 300),
+            4: (30, 8, 80, 60, 30, 999),
+            5: (10, 7, 70, 50, None, 5),
+        },
+    ),
     # A NULL-keyed inner row, and an all-NULL range column: an empty threshold.
     inserting("b", {1: (None, 7, 70, 40, 5, None)}),
     inserting("b", {2: (10, 7, 70, 45, 8, 15)}),
@@ -96,9 +109,13 @@ def test_a_subquery_emits_each_outer_row_once_while_it_matches(client):
     marks compose, and a subquery body reads a derived table with its own."""
     client.execute_sql(
         _TABLES
-        + "; ".join(f"CREATE VIEW semi_{n} AS SELECT id FROM a WHERE {outer}EXISTS ({_EX} {corr}); "
-                    f"CREATE VIEW anti_{n} AS SELECT id FROM a WHERE {outer}NOT EXISTS ({_EX} {corr})"
-                    for n, (corr, _) in _CORR.items() for outer in [_OUTER.get(n, ("",))[0]]) + "; "
+        + "; ".join(
+            f"CREATE VIEW semi_{n} AS SELECT id FROM a WHERE {outer}EXISTS ({_EX} {corr}); "
+            f"CREATE VIEW anti_{n} AS SELECT id FROM a WHERE {outer}NOT EXISTS ({_EX} {corr})"
+            for n, (corr, _) in _CORR.items()
+            for outer in [_OUTER.get(n, ("",))[0]]
+        )
+        + "; "
         "CREATE VIEW in_k1 AS SELECT id FROM a WHERE k1 IN (SELECT k1 FROM b); "
         "CREATE VIEW not_in_k1 AS SELECT id FROM a WHERE k1 NOT IN (SELECT k1 FROM b); "
         "CREATE VIEW in_nullable AS SELECT id FROM a WHERE k IN (SELECT k FROM b); "
@@ -119,7 +136,8 @@ def test_a_subquery_emits_each_outer_row_once_while_it_matches(client):
         f"CREATE VIEW simple AS SELECT id, CASE EXISTS ({_EX} {_MARK['eq'][0]}) WHEN TRUE THEN 10 WHEN FALSE THEN 20 END AS f FROM a; "
         f"CREATE VIEW mark_two AS SELECT k1 FROM a WHERE EXISTS ({_EX} {_CORR['eq'][0]}) OR EXISTS ({_EX} {_MARK['band'][0]}); "
         f"CREATE VIEW derived_exists AS SELECT id FROM (SELECT id, k2 FROM a WHERE EXISTS ({_EX} {_CORR['eq'][0]})) d "
-        f"WHERE EXISTS ({_EX} b.k2 = d.k2)")
+        f"WHERE EXISTS ({_EX} b.k2 = d.k2)"
+    )
 
     state = {"a": {}, "b": {}}
     for sql in churn(client, state, _CHURN):
@@ -134,8 +152,7 @@ def test_a_subquery_emits_each_outer_row_once_while_it_matches(client):
         for n, (_, pred) in _CORR.items():
             outer = _OUTER.get(n, (None, lambda r: True))[1]
             assert bag(scanned(client, f"semi_{n}"), "id") == ids(lambda r: outer(r) and exists(pred)(r)), (sql, n)
-            assert bag(scanned(client, f"anti_{n}"), "id") == \
-                ids(lambda r: outer(r) and not exists(pred)(r)), (sql, n)
+            assert bag(scanned(client, f"anti_{n}"), "id") == ids(lambda r: outer(r) and not exists(pred)(r)), (sql, n)
         b_k1 = {br["k1"] for br in b.values()}
         assert bag(scanned(client, "in_k1"), "id") == ids(lambda r: r["k1"] in b_k1), sql
         assert bag(scanned(client, "not_in_k1"), "id") == ids(lambda r: r["k1"] not in b_k1), sql
@@ -143,10 +160,12 @@ def test_a_subquery_emits_each_outer_row_once_while_it_matches(client):
         assert bag(scanned(client, "in_nullable"), "id") == in_eq, sql
         assert bag(scanned(client, "over_views"), "id") == in_eq, sql
         assert bag(scanned(client, "above"), "id") == {i: 1 for i in in_eq if i[0] >= 2}, sql
-        for name, keep in (("star_eq", exists(_CORR["eq"][1])), ("star_band", exists(_CORR["band"][1])),
-                           ("star_mark", lambda r: r["v"] == 999 or exists(_MARK["eq"][1])(r))):
-            assert bag(scanned(client, name)) == {
-                tuple(r.values()): 1 for r in a.values() if keep(r)}, (sql, name)
+        for name, keep in (
+            ("star_eq", exists(_CORR["eq"][1])),
+            ("star_band", exists(_CORR["band"][1])),
+            ("star_mark", lambda r: r["v"] == 999 or exists(_MARK["eq"][1])(r)),
+        ):
+            assert bag(scanned(client, name)) == {tuple(r.values()): 1 for r in a.values() if keep(r)}, (sql, name)
 
         mark = exists(_MARK["eq"][1])
         for name, keep in (
@@ -159,14 +178,15 @@ def test_a_subquery_emits_each_outer_row_once_while_it_matches(client):
             assert bag(scanned(client, name), "id") == ids(keep), (sql, name)
         in_band = exists(_MARK["band"][1])
         assert bag(scanned(client, "mark_two"), "k1") == Counter(
-            (r["k1"],) for r in a.values() if exists(_CORR["eq"][1])(r) or in_band(r)), sql
-        assert bag(scanned(client, "derived_exists"), "id") == \
-            ids(lambda r: exists(_CORR["eq"][1])(r) and mark(r)), sql
-        for name, value in (("flag", lambda r: int(mark(r))),
-                            ("searched", lambda r: r["v"] if mark(r) else 0),
-                            ("simple", lambda r: 10 if mark(r) else 20)):
-            assert bag(scanned(client, name), "id", "f") == {
-                (r["id"], value(r)): 1 for r in a.values()}, (sql, name)
+            (r["k1"],) for r in a.values() if exists(_CORR["eq"][1])(r) or in_band(r)
+        ), sql
+        assert bag(scanned(client, "derived_exists"), "id") == ids(lambda r: exists(_CORR["eq"][1])(r) and mark(r)), sql
+        for name, value in (
+            ("flag", lambda r: int(mark(r))),
+            ("searched", lambda r: r["v"] if mark(r) else 0),
+            ("simple", lambda r: 10 if mark(r) else 20),
+        ):
+            assert bag(scanned(client, name), "id", "f") == {(r["id"], value(r)): 1 for r in a.values()}, (sql, name)
 
 
 def test_a_grouped_body_aggregates_the_rows_its_where_subqueries_keep(client):
@@ -183,7 +203,8 @@ def test_a_grouped_body_aggregates_the_rows_its_where_subqueries_keep(client):
         f"CREATE VIEW g_mark AS SELECT k1, COUNT(*) AS n FROM a WHERE v = 100 OR EXISTS ({_EX} {band}) "
         "GROUP BY k1 HAVING COUNT(*) >= 1; "
         "CREATE VIEW g_scalar AS SELECT k1, COUNT(*) AS n FROM a "
-        "WHERE v > (SELECT SUM(w) FROM b WHERE b.k2 = a.k2) GROUP BY k1")
+        "WHERE v > (SELECT SUM(w) FROM b WHERE b.k2 = a.k2) GROUP BY k1"
+    )
 
     gt = known(operator.gt)
     state = {"a": {}, "b": {}}
@@ -203,4 +224,5 @@ def test_a_grouped_body_aggregates_the_rows_its_where_subqueries_keep(client):
         assert bag(scanned(client, "g_in"), "n") == {(sum(r["k1"] in b_k1 for r in a.values()),): 1}, sql
         assert bag(scanned(client, "g_mark"), "k1", "n") == counts(lambda r: r["v"] == 100 or mark(r)), sql
         assert bag(scanned(client, "g_scalar"), "k1", "n") == counts(
-            lambda r: gt(r["v"], agg("SUM", [br["w"] for br in b.values() if br["k2"] == r["k2"]]))), sql
+            lambda r: gt(r["v"], agg("SUM", [br["w"] for br in b.values() if br["k2"] == r["k2"]]))
+        ), sql

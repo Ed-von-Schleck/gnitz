@@ -42,10 +42,10 @@ class Stats:
     views_admitted: int = 0
     adhoc_tried: int = 0
     adhoc_admitted: int = 0
-    checks: int = 0                  # relation comparisons with a verdict
-    unjudged: int = 0                # relation comparisons no reference could answer
+    checks: int = 0  # relation comparisons with a verdict
+    unjudged: int = 0  # relation comparisons no reference could answer
     abstained: Counter = field(default_factory=Counter)
-    refusals: Counter = field(default_factory=Counter)   # by message class
+    refusals: Counter = field(default_factory=Counter)  # by message class
     refusal_example: dict = field(default_factory=dict)  # class -> its first (message, SQL)
 
     def refused(self, msg: str, sql: str):
@@ -56,8 +56,10 @@ class Stats:
     def floor_failures(self) -> list[str]:
         out = []
         if self.views_tried and self.views_admitted / self.views_tried < MIN_ADMITTED:
-            out.append(f"gnitz admitted {self.views_admitted}/{self.views_tried} generated views, "
-                       f"under the {MIN_ADMITTED:.0%} floor: the generator has drifted into refused shapes")
+            out.append(
+                f"gnitz admitted {self.views_admitted}/{self.views_tried} generated views, "
+                f"under the {MIN_ADMITTED:.0%} floor: the generator has drifted into refused shapes"
+            )
         if self.checks == 0:
             out.append("no comparison had a reference answer: the run checked nothing")
         return out

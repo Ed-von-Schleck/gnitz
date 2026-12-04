@@ -26,38 +26,43 @@ _UUID_A = "550e8400-e29b-41d4-a716-446655440000"
 _UUID_B = "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
 
 
-_LADDER = ("CREATE TABLE {t} (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL, "
-           "cat BIGINT NOT NULL, u BIGINT NOT NULL, s TEXT); "
-           "CREATE INDEX ON {t} (cat); CREATE UNIQUE INDEX ON {t} (u)")
-_LADDER_SEED = "(1, 100, 10, 1, 'a'), (2, 200, 10, 2, 'past-the-inline-limit'), (3, 300, 30, 3, NULL), (4, 400, 40, 4, '')"
+_LADDER = (
+    "CREATE TABLE {t} (pk BIGINT NOT NULL PRIMARY KEY, val BIGINT NOT NULL, "
+    "cat BIGINT NOT NULL, u BIGINT NOT NULL, s TEXT); "
+    "CREATE INDEX ON {t} (cat); CREATE UNIQUE INDEX ON {t} (u)"
+)
+_LADDER_SEED = (
+    "(1, 100, 10, 1, 'a'), (2, 200, 10, 2, 'past-the-inline-limit'), (3, 300, 30, 3, NULL), (4, 400, 40, 4, '')"
+)
 # (statement, rows affected). Comments name what the statement has to see.
 _LADDER_STEPS = [
     ("INSERT INTO {t} VALUES (5, 250, 10, 5, 'born')", 1),
     ("UPDATE {t} SET val = val + 1 WHERE pk = 1", 1),
-    ("UPDATE {t} SET val = val + 1 WHERE pk = 1", 1),                  # compounds on the first
+    ("UPDATE {t} SET val = val + 1 WHERE pk = 1", 1),  # compounds on the first
     ("UPDATE {t} SET val = 350, cat = 99 WHERE pk = 3", 1),
-    ("UPDATE {t} SET val = 0 WHERE cat = 30", 0),                      # the override moved it out
-    ("UPDATE {t} SET val = val + 1 WHERE cat = 99", 1),                # a value only the buffer holds
-    ("UPDATE {t} SET val = val * 2 WHERE cat = 10", 3),                # a key group, born row included
-    ("DELETE FROM {t} WHERE pk = 4", 1),                               # born 5 is not swept in
-    ("UPDATE {t} SET val = 9 WHERE pk = 4", 0),                        # no resurrection
+    ("UPDATE {t} SET val = 0 WHERE cat = 30", 0),  # the override moved it out
+    ("UPDATE {t} SET val = val + 1 WHERE cat = 99", 1),  # a value only the buffer holds
+    ("UPDATE {t} SET val = val * 2 WHERE cat = 10", 3),  # a key group, born row included
+    ("DELETE FROM {t} WHERE pk = 4", 1),  # born 5 is not swept in
+    ("UPDATE {t} SET val = 9 WHERE pk = 4", 0),  # no resurrection
     ("DELETE FROM {t} WHERE pk = 4", 0),
-    ("INSERT INTO {t} VALUES (4, 55, 40, 4, 'again')", 1),             # the replace idiom
-    ("UPDATE {t} SET val = val + 1 WHERE val = 55", 1),                # the re-inserted payload
-    ("UPDATE {t} SET s = 'set' WHERE pk IN (1, 5, 5, 999)", 2),        # repeat once, absent nothing
-    ("UPDATE {t} SET val = 7 WHERE pk IN (2, 3) AND val > 360", 1),    # the set, post-filtered
+    ("INSERT INTO {t} VALUES (4, 55, 40, 4, 'again')", 1),  # the replace idiom
+    ("UPDATE {t} SET val = val + 1 WHERE val = 55", 1),  # the re-inserted payload
+    ("UPDATE {t} SET s = 'set' WHERE pk IN (1, 5, 5, 999)", 2),  # repeat once, absent nothing
+    ("UPDATE {t} SET val = 7 WHERE pk IN (2, 3) AND val > 360", 1),  # the set, post-filtered
     ("UPDATE {t} SET val = val + 1 WHERE pk NOT IN (2)", 4),
-    ("DELETE FROM {t} WHERE pk > 2 AND cat = 10", 1),                  # overridden 1 is below the cut
+    ("DELETE FROM {t} WHERE pk > 2 AND cat = 10", 1),  # overridden 1 is below the cut
     ("UPDATE {t} SET val = 1 WHERE u = 2", 1),
-    ("DELETE FROM {t} WHERE val IN (1, 57, 501)", 2),                  # tombstoned 5 carried 501
-    ("INSERT INTO {t} VALUES (1, 0, 0, 1, 'x'), (6, 60, 60, 6, 'y') "
-     "ON CONFLICT (pk) DO UPDATE SET val = val + 100", 2),
+    ("DELETE FROM {t} WHERE val IN (1, 57, 501)", 2),  # tombstoned 5 carried 501
+    ("INSERT INTO {t} VALUES (1, 0, 0, 1, 'x'), (6, 60, 60, 6, 'y') ON CONFLICT (pk) DO UPDATE SET val = val + 100", 2),
     ("INSERT INTO {t} VALUES (6, 0, 0, 6, 'x'), (7, 70, 70, 7, 'z') ON CONFLICT DO NOTHING", 1),
     ("DELETE FROM {t} WHERE pk = 6", 1),
-    ("INSERT INTO {t} VALUES (6, 7, 60, 6, 'w') "
-     "ON CONFLICT (pk) DO UPDATE SET val = val + 100", 1),             # a deleted key is no conflict
+    (
+        "INSERT INTO {t} VALUES (6, 7, 60, 6, 'w') ON CONFLICT (pk) DO UPDATE SET val = val + 100",
+        1,
+    ),  # a deleted key is no conflict
     ("UPDATE {t} SET val = val * 2", 4),
-    ("UPDATE {t} SET val = NULL WHERE pk = 9999", 0),                  # a NOT NULL column, no row
+    ("UPDATE {t} SET val = NULL WHERE pk = 9999", 0),  # a NOT NULL column, no row
     ("DELETE FROM {t} WHERE pk = 9999", 0),
 ]
 _LADDER_FINAL = [(1, 610, 10, 1, "set"), (3, 704, 99, 3, None), (6, 14, 60, 6, "w"), (7, 140, 70, 7, "z")]
@@ -65,26 +70,35 @@ _LADDER_FINAL = [(1, 610, 10, 1, "set"), (3, 704, 99, 3, None), (6, 14, 60, 6, "
 
 def _wide_key(pk_sql, key, other, other_py):
     """A key the expression VM has no register for, beside an ordinary one."""
-    return (f"CREATE TABLE {{t}} (id {pk_sql} NOT NULL PRIMARY KEY, v BIGINT NOT NULL)",
-            f"({key}, 1), ({other}, 2)",
-            [(f"UPDATE {{t}} SET v = 7 WHERE id = {other}", 1),
-             (f"UPDATE {{t}} SET v = 9 WHERE id = {key}", 1),
-             (f"UPDATE {{t}} SET v = 8 WHERE id IN ({other}, {other})", 1),
-             (f"DELETE FROM {{t}} WHERE id IN ({key})", 1)],
-            [(other_py, 8)])
+    return (
+        f"CREATE TABLE {{t}} (id {pk_sql} NOT NULL PRIMARY KEY, v BIGINT NOT NULL)",
+        f"({key}, 1), ({other}, 2)",
+        [
+            (f"UPDATE {{t}} SET v = 7 WHERE id = {other}", 1),
+            (f"UPDATE {{t}} SET v = 9 WHERE id = {key}", 1),
+            (f"UPDATE {{t}} SET v = 8 WHERE id IN ({other}, {other})", 1),
+            (f"DELETE FROM {{t}} WHERE id IN ({key})", 1),
+        ],
+        [(other_py, 8)],
+    )
 
 
 def _pk_in(opts):
     """A `pk IN (…)` list over keys spanning every worker: each present key it
     names is reached once, and absent keys add nothing."""
+
     def keys(hi):
         return ", ".join(map(str, range(1, hi + 1)))
 
-    return (f"CREATE TABLE {{t}} (id BIGINT UNSIGNED NOT NULL PRIMARY KEY, v BIGINT NOT NULL){opts}",
-            ", ".join(f"({i}, {i})" for i in range(0, 1010, 2)),
-            [(f"UPDATE {{t}} SET v = v + 1 WHERE id IN ({keys(1000)})", 500),
-             (f"DELETE FROM {{t}} WHERE id IN ({keys(500)})", 250)],
-            [(0, 0), *((i, i + 1) for i in range(502, 1001, 2)), *((i, i) for i in range(1002, 1010, 2))])
+    return (
+        f"CREATE TABLE {{t}} (id BIGINT UNSIGNED NOT NULL PRIMARY KEY, v BIGINT NOT NULL){opts}",
+        ", ".join(f"({i}, {i})" for i in range(0, 1010, 2)),
+        [
+            (f"UPDATE {{t}} SET v = v + 1 WHERE id IN ({keys(1000)})", 500),
+            (f"DELETE FROM {{t}} WHERE id IN ({keys(500)})", 250),
+        ],
+        [(0, 0), *((i, i + 1) for i in range(502, 1001, 2)), *((i, i) for i in range(1002, 1010, 2))],
+    )
 
 
 # name -> (CREATE for table {t}, seed VALUES, steps, final rows)
@@ -97,25 +111,37 @@ _SCENARIOS = {
         "CREATE TABLE {t} (a BIGINT NOT NULL, b BIGINT NOT NULL, v BIGINT NOT NULL, "
         "s TEXT NOT NULL, PRIMARY KEY (a, b))",
         "(1, 1, 0, 'p11'), (1, 9, 0, 'p19'), (2, 9, 0, 'p29'), (3, 3, 22, 'p33')",
-        [("INSERT INTO {t} VALUES (1, 7, 0, 'born')", 1),
-         ("DELETE FROM {t} WHERE a = 1 AND b > 5", 2),
-         ("UPDATE {t} SET v = v + 5 WHERE a = 1 AND b = 1", 1),
-         ("INSERT INTO {t} VALUES (1, 4, 0, 'born'), (5, 5, 0, 'born')", 2),
-         ("UPDATE {t} SET v = v + 1 WHERE a = 1", 2),
-         ("DELETE FROM {t} WHERE a > 2", 2),
-         ("DELETE FROM {t} WHERE v = 0", 1),
-         # A conflict target names the whole key: (1, 5) shares (1, 1)'s prefix.
-         ("INSERT INTO {t} VALUES (1, 1, 111, 'x'), (1, 5, 0, 'n') "
-          "ON CONFLICT (a, b) DO UPDATE SET v = EXCLUDED.v", 2)],
-        [(1, 1, 111, "p11"), (1, 4, 1, "born"), (1, 5, 0, "n")]),
+        [
+            ("INSERT INTO {t} VALUES (1, 7, 0, 'born')", 1),
+            ("DELETE FROM {t} WHERE a = 1 AND b > 5", 2),
+            ("UPDATE {t} SET v = v + 5 WHERE a = 1 AND b = 1", 1),
+            ("INSERT INTO {t} VALUES (1, 4, 0, 'born'), (5, 5, 0, 'born')", 2),
+            ("UPDATE {t} SET v = v + 1 WHERE a = 1", 2),
+            ("DELETE FROM {t} WHERE a > 2", 2),
+            ("DELETE FROM {t} WHERE v = 0", 1),
+            # A conflict target names the whole key: (1, 5) shares (1, 1)'s prefix.
+            (
+                "INSERT INTO {t} VALUES (1, 1, 111, 'x'), (1, 5, 0, 'n') "
+                "ON CONFLICT (a, b) DO UPDATE SET v = EXCLUDED.v",
+                2,
+            ),
+        ],
+        [(1, 1, 111, "p11"), (1, 4, 1, "born"), (1, 5, 0, "n")],
+    ),
     # A packed key past 16 bytes.
     "compound-3-pk": (
         "CREATE TABLE {t} (a BIGINT UNSIGNED NOT NULL, b BIGINT UNSIGNED NOT NULL, "
         "c BIGINT UNSIGNED NOT NULL, v BIGINT NOT NULL, PRIMARY KEY (a, b, c))",
         "(1, 1, 1, 10), (1, 1, 2, 20)",
-        [("INSERT INTO {t} VALUES (1, 1, 1, 111), (1, 1, 3, 30) "
-          "ON CONFLICT (a, b, c) DO UPDATE SET v = EXCLUDED.v", 2)],
-        [(1, 1, 1, 111), (1, 1, 2, 20), (1, 1, 3, 30)]),
+        [
+            (
+                "INSERT INTO {t} VALUES (1, 1, 1, 111), (1, 1, 3, 30) "
+                "ON CONFLICT (a, b, c) DO UPDATE SET v = EXCLUDED.v",
+                2,
+            )
+        ],
+        [(1, 1, 1, 111), (1, 1, 2, 20), (1, 1, 3, 30)],
+    ),
     "u64-max-key": _wide_key("BIGINT UNSIGNED", _U64_MAX, 1, 1),
     "i64-min-key": _wide_key("BIGINT", _I64_MIN, -1, -1),
     "uuid-key": _wide_key("UUID", f"'{_UUID_A}'", f"'{_UUID_B}'", _UUID_B),
@@ -123,38 +149,47 @@ _SCENARIOS = {
     "uuid-range": (
         "CREATE TABLE {t} (id UUID NOT NULL PRIMARY KEY, v BIGINT NOT NULL)",
         f"('{_UUID_A}', 1), ('{_UUID_B}', 2)",
-        [("INSERT INTO {t} VALUES ('7c9e6679-7425-40de-944b-e07fc1f90ae7', 3)", 1),
-         (f"UPDATE {{t}} SET v = 9 WHERE id >= '{_UUID_B}'", 2),
-         (f"DELETE FROM {{t}} WHERE id > '{_UUID_A}'", 2)],
-        [(_UUID_A, 1)]),
+        [
+            ("INSERT INTO {t} VALUES ('7c9e6679-7425-40de-944b-e07fc1f90ae7', 3)", 1),
+            (f"UPDATE {{t}} SET v = 9 WHERE id >= '{_UUID_B}'", 2),
+            (f"DELETE FROM {{t}} WHERE id > '{_UUID_A}'", 2),
+        ],
+        [(_UUID_A, 1)],
+    ),
     "u128-range": (
         "CREATE TABLE {t} (id UINT128 NOT NULL PRIMARY KEY, v BIGINT NOT NULL)",
         ", ".join(f"({i}, {i})" for i in range(1, 11)),
-        [("INSERT INTO {t} VALUES (20, 20), (0, 0)", 2),
-         ("DELETE FROM {t} WHERE id = 1", 1),
-         ("DELETE FROM {t} WHERE id > 5", 6)],
-        [(0, 0), *((i, i) for i in range(2, 6))]),
+        [
+            ("INSERT INTO {t} VALUES (20, 20), (0, 0)", 2),
+            ("DELETE FROM {t} WHERE id = 1", 1),
+            ("DELETE FROM {t} WHERE id > 5", 6),
+        ],
+        [(0, 0), *((i, i) for i in range(2, 6))],
+    ),
     "u128-index-range": (
         "CREATE TABLE {t} (id BIGINT NOT NULL PRIMARY KEY, u UINT128 NOT NULL, v BIGINT NOT NULL); "
         "CREATE INDEX ON {t} (u)",
         "(1, 1, 0), (2, 100, 0), (3, 200, 0)",
-        [("INSERT INTO {t} VALUES (4, 150, 0)", 1),
-         ("UPDATE {t} SET v = 1 WHERE u > 99", 3),
-         ("UPDATE {t} SET v = 2 WHERE u > 99 AND u < 160", 2),
-         ("DELETE FROM {t} WHERE u >= 200", 1)],
-        [(1, 1, 0), (2, 100, 2), (4, 150, 2)]),
+        [
+            ("INSERT INTO {t} VALUES (4, 150, 0)", 1),
+            ("UPDATE {t} SET v = 1 WHERE u > 99", 3),
+            ("UPDATE {t} SET v = 2 WHERE u > 99 AND u < 160", 2),
+            ("DELETE FROM {t} WHERE u >= 200", 1),
+        ],
+        [(1, 1, 0), (2, 100, 2), (4, 150, 2)],
+    ),
     "pk-in-list": _pk_in(""),
     "pk-in-list-replicated": _pk_in(" WITH (replicated = true)"),
 }
 
 
 @pytest.mark.parametrize("create,seed,steps,final", _SCENARIOS.values(), ids=_SCENARIOS.keys())
-def test_a_transaction_resolves_each_statement_as_autocommit_does(
-        client, create, seed, steps, final):
+def test_a_transaction_resolves_each_statement_as_autocommit_does(client, create, seed, steps, final):
     for t in ("ac", "tx"):
         client.execute_sql(
-            f"{create}; CREATE VIEW {{t}}v AS SELECT * FROM {{t}}; INSERT INTO {{t}} VALUES {seed}".format(t=t))
-    sqls, counts = zip(*steps)
+            f"{create}; CREATE VIEW {{t}}v AS SELECT * FROM {{t}}; INSERT INTO {{t}} VALUES {seed}".format(t=t)
+        )
+    sqls, counts = zip(*steps, strict=True)
 
     ac = [client.execute_sql(s.format(t="ac"))[0]["count"] for s in sqls]
     res = client.execute_sql("; ".join(["BEGIN", *sqls, "COMMIT"]).format(t="tx"))

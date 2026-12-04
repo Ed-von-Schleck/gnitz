@@ -32,7 +32,8 @@ def test_add_column_and_drop_not_null_reach_every_row_and_keep_the_index_serving
         f"INSERT INTO t VALUES {values((k, k * 10) for k in range(1, 41))}; "
         "CREATE INDEX ia ON t (a); "
         "ALTER TABLE t ADD COLUMN c BIGINT; ALTER TABLE t ADD COLUMN s TEXT; "
-        "ALTER TABLE t ALTER COLUMN a DROP NOT NULL")
+        "ALTER TABLE t ALTER COLUMN a DROP NOT NULL"
+    )
     got = rows(client, "SELECT * FROM t")
     assert got[0]._fields == ("id", "a", "c", "s")
     want = {(k, k * 10, None, None): 1 for k in range(1, 41)}
@@ -41,15 +42,18 @@ def test_add_column_and_drop_not_null_reach_every_row_and_keep_the_index_serving
     long = "a string comfortably past the inline prefix"
     client.execute_sql(
         f"INSERT INTO t VALUES {values([(41, 0, 4100, 'short'), (42, None, None, long)])}; "
-        "UPDATE t SET c = 55, s = 'set later' WHERE id = 1; DELETE FROM t WHERE id = 2")
+        "UPDATE t SET c = 55, s = 'set later' WHERE id = 1; DELETE FROM t WHERE id = 2"
+    )
     del want[(1, 10, None, None)], want[(2, 20, None, None)]
     want |= {(1, 10, 55, "set later"): 1, (41, 0, 4100, "short"): 1, (42, None, None, long): 1}
     assert bag(rows(client, "SELECT * FROM t")) == want
     assert bag(rows(client, "SELECT c FROM t WHERE id = 3")) == {(None,): 1}
     assert bag(rows(client, "SELECT id FROM t WHERE c = 55")) == {(1,): 1}
 
-    for q, hit in (("SELECT id, c FROM t WHERE a = 30", {(3, None): 1}),
-                   ("SELECT id, c FROM t WHERE a <= 10", {(1, 55): 1, (41, 4100): 1})):
+    for q, hit in (
+        ("SELECT id, c FROM t WHERE a = 30", {(3, None): 1}),
+        ("SELECT id, c FROM t WHERE a <= 10", {(1, 55): 1, (41, 4100): 1}),
+    ):
         assert access(client, q) == "index range on (a)", q
         assert bag(rows(client, q)) == hit, q
 
@@ -85,7 +89,8 @@ def test_drop_column_refuses_a_bound_column_until_the_binding_goes(client):
         "CREATE TABLE t (id BIGINT NOT NULL PRIMARY KEY, "
         "ref BIGINT NOT NULL REFERENCES p(id), ix BIGINT NOT NULL); "
         "CREATE INDEX iix ON t (ix); "
-        "INSERT INTO p VALUES (1); INSERT INTO t VALUES (1, 1, 5)")
+        "INSERT INTO p VALUES (1); INSERT INTO t VALUES (1, 1, 5)"
+    )
 
     for column, message in (("ref", "carries a foreign key"), ("ix", "covered by a secondary index")):
         with pytest.raises(gnitz.GnitzRefusedError, match=message):
@@ -109,12 +114,14 @@ def test_renames_keep_every_binding_and_every_store(client):
         "CREATE INDEX iv ON parent(v); "
         "CREATE VIEW j AS SELECT child.id AS cid, parent.v AS v "
         "FROM child JOIN parent ON child.ref = parent.id; "
-        "INSERT INTO parent VALUES (1, 100), (2, 200); INSERT INTO child VALUES (1, 1)")
+        "INSERT INTO parent VALUES (1, 100), (2, 200); INSERT INTO child VALUES (1, 1)"
+    )
     pid, schema = client.resolve_table("parent")
     stale = gnitz.ZSetBatch(schema).append(id=3, v=300)
     client.execute_sql(
         "ALTER TABLE parent RENAME COLUMN v TO w; ALTER TABLE parent RENAME TO parent2; "
-        "ALTER TABLE child RENAME TO child2; ALTER TABLE j RENAME TO j2")
+        "ALTER TABLE child RENAME TO child2; ALTER TABLE j RENAME TO j2"
+    )
 
     client.push(pid, stale)
     client.execute_sql("INSERT INTO child2 VALUES (2, 3)")

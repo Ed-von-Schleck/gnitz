@@ -1,8 +1,8 @@
 """`_system.clock` is the server's: no client write or DDL reaches it. What a
 view body may do with NOW() is pinned in the planner's own tests."""
 
-import pytest
 import gnitz
+import pytest
 
 
 @pytest.mark.parametrize(

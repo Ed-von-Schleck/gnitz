@@ -20,13 +20,63 @@ import datetime
 from decimal import Decimal
 
 from hypothesis import strategies as st
-
 from sqlast import (
-    BOOL, DATE, DEC3, DECIMAL, DECIMALS, DOUBLE, EXACT, I16, I32, INT, INTEGRAL, KEYABLE, NARROW,
-    NARROW_RANGE, NUMERIC, RANKS, STORED_KEY, TEMPORAL, TEXT, TIMESTAMP, TYPES, Agg, Arith, Between, Case, Cast,
-    Cmp, Col, Column, Concat, DateTrunc, Derived, Exists, Extract, Func, InList, InSub, IsNull,
-    Join, Like, Lit, Logic, Neg, Not, Order, Quant, Rel, Relation, Scalar, Select, SetOp,
-    can_raise, family, is_constant, join_type, narrows_int,
+    BOOL,
+    DATE,
+    DEC3,
+    DECIMAL,
+    DECIMALS,
+    DOUBLE,
+    EXACT,
+    I16,
+    I32,
+    INT,
+    INTEGRAL,
+    KEYABLE,
+    NARROW,
+    NARROW_RANGE,
+    NUMERIC,
+    RANKS,
+    STORED_KEY,
+    TEMPORAL,
+    TEXT,
+    TIMESTAMP,
+    TYPES,
+    Agg,
+    Arith,
+    Between,
+    Case,
+    Cast,
+    Cmp,
+    Col,
+    Column,
+    Concat,
+    DateTrunc,
+    Derived,
+    Exists,
+    Extract,
+    Func,
+    InList,
+    InSub,
+    IsNull,
+    Join,
+    Like,
+    Lit,
+    Logic,
+    Neg,
+    Not,
+    Order,
+    Quant,
+    Rel,
+    Relation,
+    Scalar,
+    Select,
+    SetOp,
+    can_raise,
+    family,
+    is_constant,
+    join_type,
+    narrows_int,
 )
 
 TEXTS = ("", "a", "b", "A", "B", "_", "ab", "a_b", "é", "ba", " a", "b ", "a,b")
@@ -34,14 +84,19 @@ LIKE_PATTERNS = ("a%", "%b", "_", "%", "a_b", "%_%", "B%", "")
 DATE0 = datetime.date(2026, 1, 1)
 TS0 = datetime.datetime(2026, 1, 1)
 PAYLOAD_TYPES = (INT, INT, I32, I16, TEXT, DOUBLE, BOOL, DECIMAL, DEC3, DATE, TIMESTAMP)
-ORDERED = frozenset(TYPES) - {BOOL}                    # types with a range order
+ORDERED = frozenset(TYPES) - {BOOL}  # types with a range order
 TRUTH_AGGS = ("BOOL_AND", "BOOL_OR")
 # The argument types each aggregate takes; COUNT takes any.
-AGG_TYPES = {"SUM": NUMERIC, "AVG": NUMERIC, "MIN": ORDERED, "MAX": ORDERED,
-             **dict.fromkeys(TRUTH_AGGS, frozenset({BOOL}))}
+AGG_TYPES = {
+    "SUM": NUMERIC,
+    "AVG": NUMERIC,
+    "MIN": ORDERED,
+    "MAX": ORDERED,
+    **dict.fromkeys(TRUTH_AGGS, frozenset({BOOL})),
+}
 # EXTRACT fields: PostgreSQL takes no time-of-day field from a DATE.
 DATE_FIELDS = ("YEAR", "MONTH", "DAY", "DOW", "DOY", "QUARTER")
-TS_FIELDS = DATE_FIELDS + ("HOUR", "MINUTE")
+TS_FIELDS = (*DATE_FIELDS, "HOUR", "MINUTE")
 TRUNC_UNITS = ("year", "month", "day", "hour")
 
 
@@ -54,8 +109,7 @@ def value(draw, t: str, key: bool = False, edges: bool = True):
         if t in NARROW and edges and draw(st.integers(0, 3)) == 0:
             lo, hi = NARROW_RANGE[t]
             return draw(st.sampled_from((lo, lo + 1, hi - 1, hi)))
-        return draw(st.one_of(st.integers(-5, 5), st.sampled_from((-1000, 1000))) if t == INT
-                    else st.integers(-5, 5))
+        return draw(st.one_of(st.integers(-5, 5), st.sampled_from((-1000, 1000))) if t == INT else st.integers(-5, 5))
     if t == TEXT:
         return draw(st.sampled_from(TEXTS))
     if t == DOUBLE:
@@ -69,8 +123,11 @@ def value(draw, t: str, key: bool = False, edges: bool = True):
     if t == DATE:
         return DATE0 + datetime.timedelta(days=draw(st.integers(0, 9)))
     if t == TIMESTAMP:
-        return TS0 + datetime.timedelta(days=draw(st.integers(0, 9)), hours=draw(st.sampled_from((0, 1, 13, 23))),
-                                        minutes=draw(st.sampled_from((0, 30))))
+        return TS0 + datetime.timedelta(
+            days=draw(st.integers(0, 9)),
+            hours=draw(st.sampled_from((0, 1, 13, 23))),
+            minutes=draw(st.sampled_from((0, 30))),
+        )
     raise AssertionError(t)
 
 
@@ -110,8 +167,7 @@ class Gen:
         return Lit(value(self.draw, t, edges=False), t)
 
     def cols(self, scope, types=None, notnull=False):
-        return [(q, c) for q, c in scope
-                if (types is None or c.type in types) and (not notnull or not c.nullable)]
+        return [(q, c) for q, c in scope if (types is None or c.type in types) and (not notnull or not c.nullable)]
 
     def col(self, scope, types=None, notnull=False) -> Col | None:
         cands = self.cols(scope, types, notnull)
@@ -125,8 +181,9 @@ class Gen:
 
     def shared_types(self, a, b, types, notnull=False) -> list[str]:
         """The types of `types` both scopes have a column of."""
-        return sorted({c.type for _, c in self.cols(a, types, notnull)}
-                      & {c.type for _, c in self.cols(b, types, notnull)})
+        return sorted(
+            {c.type for _, c in self.cols(a, types, notnull)} & {c.type for _, c in self.cols(b, types, notnull)}
+        )
 
     # ── scalar expressions ──────────────────────────────────────────────────
 
@@ -147,13 +204,15 @@ class Gen:
     def compound(self, scope, t: str, depth: int):
         if t == BOOL:
             return self.pred(scope, depth)
-        e = lambda tt=t: self.expr(scope, tt, depth)   # noqa: E731
+        e = lambda tt=t: self.expr(scope, tt, depth)
         null = Lit(None, t)
-        shapes = [lambda: Case(self.pred(scope, depth), e(), e()),
-                  lambda: Case(self.pred(scope, depth), e(), null),
-                  lambda: Func("COALESCE", (e(), e()), t),
-                  lambda: Func("COALESCE", (null, e()), t),
-                  lambda: Func("NULLIF", (e(), e()), t)]
+        shapes = [
+            lambda: Case(self.pred(scope, depth), e(), e()),
+            lambda: Case(self.pred(scope, depth), e(), null),
+            lambda: Func("COALESCE", (e(), e()), t),
+            lambda: Func("COALESCE", (null, e()), t),
+            lambda: Func("NULLIF", (e(), e()), t),
+        ]
         if t in ORDERED:
             shapes.append(lambda: Func(self.choice(("GREATEST", "LEAST")), (e(), e()), t))
         if t in NUMERIC:
@@ -176,8 +235,11 @@ class Gen:
             ]
         elif t in DECIMALS:
             # DECIMAL(6, 3) meets nothing that leaves its 999.999 when stored.
-            partner = (lambda: self.operand(scope, DECIMAL)) if t == DEC3 else \
-                (lambda: self.operand(scope, self.choice(sorted(INTEGRAL))))
+            partner = (
+                (lambda: self.operand(scope, DECIMAL))
+                if t == DEC3
+                else (lambda: self.operand(scope, self.choice(sorted(INTEGRAL))))
+            )
             shapes += [
                 lambda: Arith(self.choice("+-"), e(), e(), t),
                 lambda: Arith(self.choice("+-"), partner(), e(), t),
@@ -196,10 +258,17 @@ class Gen:
                 lambda: Func("LOWER", (e(),), TEXT),
                 lambda: Func("SUBSTR", (e(), Lit(1, INT), Lit(self.choice((1, 2)), INT)), TEXT),
                 lambda: Func(self.choice(("TRIM", "LTRIM", "RTRIM", "REVERSE")), (e(),), TEXT),
-                lambda: Func("REPLACE", (e(), Lit(self.choice(("a", " ")), TEXT), Lit(self.choice(("", "zz")), TEXT)), TEXT),
-                lambda: Func(self.choice(("LPAD", "RPAD")),
-                             (e(), Lit(self.choice((1, 3)), INT), Lit(self.choice(("*", "xy")), TEXT)), TEXT),
-                lambda: Func("SPLIT_PART", (e(), Lit(self.choice((",", "a", " ")), TEXT), Lit(self.choice((1, 2)), INT)), TEXT),
+                lambda: Func(
+                    "REPLACE", (e(), Lit(self.choice(("a", " ")), TEXT), Lit(self.choice(("", "zz")), TEXT)), TEXT
+                ),
+                lambda: Func(
+                    self.choice(("LPAD", "RPAD")),
+                    (e(), Lit(self.choice((1, 3)), INT), Lit(self.choice(("*", "xy")), TEXT)),
+                    TEXT,
+                ),
+                lambda: Func(
+                    "SPLIT_PART", (e(), Lit(self.choice((",", "a", " ")), TEXT), Lit(self.choice((1, 2)), INT)), TEXT
+                ),
                 lambda: Func(self.choice(("LEFT", "RIGHT")), (e(), Lit(self.choice((1, 2)), INT)), TEXT),
                 lambda: Func("CONCAT", (e(), e(self.choice((TEXT, INT)))), TEXT),
                 lambda: Cast(e(self.choice((INT, I32, DECIMAL, DATE, TIMESTAMP, BOOL))), TEXT),
@@ -221,8 +290,8 @@ class Gen:
         return self.lit(t) if is_constant(out) and can_raise(out) else out
 
     def integral_shapes(self, scope, t: str, depth: int) -> list:
-        e = lambda tt=t: self.expr(scope, tt, depth)   # noqa: E731
-        small = lambda vals: Lit(self.choice(vals), t)  # noqa: E731
+        e = lambda tt=t: self.expr(scope, tt, depth)
+        small = lambda vals: Lit(self.choice(vals), t)
         narrower = sorted(x for x in INTEGRAL if narrows_int(t, x))
         wider = sorted(x for x in INTEGRAL if narrows_int(x, t))
         shapes = [
@@ -237,8 +306,10 @@ class Gen:
             lambda: Cast(e(DECIMAL), t),
         ]
         if narrower:
-            shapes += [lambda: Arith(self.choice("+-"), self.expr(scope, self.choice(narrower), depth), e(), t),
-                       lambda: Cast(self.expr(scope, self.choice(narrower), depth), t)]
+            shapes += [
+                lambda: Arith(self.choice("+-"), self.expr(scope, self.choice(narrower), depth), e(), t),
+                lambda: Cast(self.expr(scope, self.choice(narrower), depth), t),
+            ]
         if wider:
             shapes.append(lambda: Cast(self.expr(scope, self.choice(wider), depth), t))
         if t == INT:
@@ -285,8 +356,9 @@ class Gen:
             items = tuple(self.lit(t) for _ in range(self.draw(st.integers(1, 3))))
             return InList(self.expr(scope, t, 0), items, self.draw(st.booleans()))
         if k == "like":
-            return Like(self.col(scope, {TEXT}), self.choice(LIKE_PATTERNS), self.draw(st.booleans()),
-                        ci=self.chance(3))
+            return Like(
+                self.col(scope, {TEXT}), self.choice(LIKE_PATTERNS), self.draw(st.booleans()), ci=self.chance(3)
+            )
         if k == "boolcol":
             return self.col(scope, {BOOL})
         if k == "not":
@@ -312,8 +384,7 @@ class Gen:
 
     def order(self, e, desc: bool | None = None) -> Order:
         """`e` in an ORDER BY, its NULL placement written now and then."""
-        return Order(e, self.draw(st.booleans()) if desc is None else desc,
-                     self.choice((None, None, "FIRST", "LAST")))
+        return Order(e, self.draw(st.booleans()) if desc is None else desc, self.choice((None, None, "FIRST", "LAST")))
 
     # ── sources ─────────────────────────────────────────────────────────────
 
@@ -372,8 +443,21 @@ class Gen:
     # ── query shapes ────────────────────────────────────────────────────────
 
     def view_body(self):
-        shapes = ["project", "join", "join", "aggregate", "aggregate", "join_aggregate", "distinct",
-                  "setop", "subquery", "subquery", "scalar", "derived", "topn"]
+        shapes = [
+            "project",
+            "join",
+            "join",
+            "aggregate",
+            "aggregate",
+            "join_aggregate",
+            "distinct",
+            "setop",
+            "subquery",
+            "subquery",
+            "scalar",
+            "derived",
+            "topn",
+        ]
         if self.buildable(need_key=True):
             shapes += ["window", "window", "qualify"]
         return getattr(self, "q_" + self.choice(shapes))()
@@ -492,8 +576,10 @@ class Gen:
             # `<> ALL` is NOT IN, which a nullable outer operand cannot take.
             outer_notnull = (op, q) == ("<>", "ALL")
             quantifiable = EXACT | TEMPORAL
-            types = sorted({c.type for _, c in self.cols(os_, quantifiable, outer_notnull)}
-                           & {c.type for _, c in self.cols(is_, quantifiable, True)})
+            types = sorted(
+                {c.type for _, c in self.cols(os_, quantifiable, outer_notnull)}
+                & {c.type for _, c in self.cols(is_, quantifiable, True)}
+            )
             if not types:
                 return self.q_project()
             t = self.choice(types)
@@ -518,7 +604,7 @@ class Gen:
             t = self.choice(types)
             where = Cmp("=", self.col(is_, {t}), self.col(os_, {t}))
         sub = Select(((Agg(fn, arg), "v"),), inner, where)
-        items = self.items(os_, 1, 2) + ((Scalar(sub), "sub"),)
+        items = (*self.items(os_, 1, 2), (Scalar(sub), "sub"))
         return Select(items, outer, self.maybe_where(os_))
 
     def q_derived(self):
@@ -547,9 +633,14 @@ class Gen:
         src = src or self.rel_src()
         scope = src.scope()
         items = self.ordered_items(scope, 1, 4)
-        return Select(items, src, self.maybe_where(scope), order=self.total_order(items),
-                      limit=self.draw(st.integers(1, 5)) if cut or self.draw(st.booleans()) else None,
-                      offset=self.draw(st.integers(1, 3)) if self.chance(3) else None)
+        return Select(
+            items,
+            src,
+            self.maybe_where(scope),
+            order=self.total_order(items),
+            limit=self.draw(st.integers(1, 5)) if cut or self.draw(st.booleans()) else None,
+            offset=self.draw(st.integers(1, 3)) if self.chance(3) else None,
+        )
 
     def window(self, src: Rel, fn: str | None = None) -> Agg:
         scope = src.scope()
@@ -608,6 +699,7 @@ class Gen:
 
 # ── schemas ──────────────────────────────────────────────────────────────────
 
+
 def table_schema(draw, name: str, stream: bool, tables: list[Relation]) -> Relation:
     """A table or stream. A table sometimes has a UNIQUE column, and a foreign
     key onto the single-column key of a table that exists."""
@@ -635,8 +727,15 @@ def table_schema(draw, name: str, stream: bool, tables: list[Relation]) -> Relat
             fk = Column("fk", target.col(target.pk[0]).type, draw(st.booleans()))
             payload.append(fk)
             refs = ((fk.name, target.name, target.pk[0]),)
-    return Relation(name, "stream" if stream else "table", tuple(pk_cols + payload),
-                    pk=tuple(c.name for c in pk_cols), opts=opts, unique=unique, refs=refs)
+    return Relation(
+        name,
+        "stream" if stream else "table",
+        tuple(pk_cols + payload),
+        pk=tuple(c.name for c in pk_cols),
+        opts=opts,
+        unique=unique,
+        refs=refs,
+    )
 
 
 def rows(draw, rel: Relation, n: int, distinct_keys: bool) -> tuple[tuple, ...]:

@@ -14,6 +14,7 @@ in a column no view reads coincide once it is dropped from the join payload.
 
 Run with GNITZ_WORKERS=4: the fill must cancel per worker.
 """
+
 from collections import Counter
 
 from _read import bag, scanned
@@ -58,23 +59,26 @@ def test_each_join_kind_owes_a_weight_two_identity_its_own_weight(client):
         "CREATE TABLE b (id BIGINT NOT NULL PRIMARY KEY, k BIGINT NOT NULL, y BIGINT NOT NULL); "
         "CREATE TABLE l (pk BIGINT NOT NULL PRIMARY KEY, k BIGINT NOT NULL, kept BIGINT NOT NULL, "
         "dropped BIGINT NOT NULL); "
-        "CREATE VIEW uv AS SELECT k, x FROM s1 UNION ALL SELECT k, x FROM s2; "
-        + views_ddl(_KINDS) + "; "
+        "CREATE VIEW uv AS SELECT k, x FROM s1 UNION ALL SELECT k, x FROM s2; " + views_ddl(_KINDS) + "; "
         "CREATE VIEW pruned AS SELECT l.kept, b.y FROM l LEFT JOIN b ON l.k = b.k; "
         # (5, 10) and (9, 99) each arrive from both branches.
         "INSERT INTO s1 VALUES (1, 5, 10), (2, 9, 99); "
         "INSERT INTO s2 VALUES (1, 5, 10), (2, 9, 99); "
-        "INSERT INTO l VALUES (1, 5, 9, 100), (2, 5, 9, 200)")
+        "INSERT INTO l VALUES (1, 5, 9, 100), (2, 5, 9, 200)"
+    )
     uv = {(5, 10): 2, (9, 99): 2}
 
     b = {}
-    for sql in churn(client, {"b": b}, [
-        (None, {}),
-        inserting("b", {5: (5, 50)}),
-        inserting("b", {6: (5, 60)}),
-        ("DELETE FROM b", "b", {5: None, 6: None}),
-    ]):
-
+    for sql in churn(
+        client,
+        {"b": b},
+        [
+            (None, {}),
+            inserting("b", {5: (5, 50)}),
+            inserting("b", {6: (5, 60)}),
+            ("DELETE FROM b", "b", {5: None, 6: None}),
+        ],
+    ):
         for name, (_, match, owes) in _KINDS.items():
             want = Counter()
             for (k, x), w in uv.items():
@@ -90,4 +94,5 @@ def test_each_join_kind_owes_a_weight_two_identity_its_own_weight(client):
 
         # Both `l` rows coincide on (k, kept) once `dropped` is pruned.
         assert bag(scanned(client, "pruned"), "kept", "y") == (
-            {(9, y): 2 for _, y in b.values()} if b else {(9, None): 2}), sql
+            {(9, y): 2 for _, y in b.values()} if b else {(9, None): 2}
+        ), sql

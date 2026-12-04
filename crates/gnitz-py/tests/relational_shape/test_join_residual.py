@@ -10,9 +10,9 @@ test_outer_join.py's.
 Ground truth is recomputed from the rows the test wrote, never scanned back
 from the engine, and compared as a weighted bag.
 """
+
 from _read import bag, scanned
 from _sql import churn, inserting
-
 
 # name -> (the predicate beyond `a.k = b.k`, the same over (a row, b row)). A
 # residual comparison against NULL is UNKNOWN and drops the pair; a join carries
@@ -37,12 +37,25 @@ _B = ("id", "k", "v", "hi", "y", "s")
 
 # (statement, table, {id: the rest of the row}); a `None` row deletes the id.
 _CHURN = [
-    inserting("b", {10: (1, 5, 50, 5, "commonprefix_BBBB"), 11: (1, 8, 10, 5, "commonprefix_SAME"),
-                    12: (2, 9, 99, 0, "commonprefix_ZZZZ")}),
+    inserting(
+        "b",
+        {
+            10: (1, 5, 50, 5, "commonprefix_BBBB"),
+            11: (1, 8, 10, 5, "commonprefix_SAME"),
+            12: (2, 9, 99, 0, "commonprefix_ZZZZ"),
+        },
+    ),
     # a(5)'s key has no b at all, so no predicate can readmit it.
-    inserting("a", {1: (1, 5, 20, 9, "commonprefix_AAAA"), 2: (1, 7, 5, 1, "commonprefix_SAME"),
-                    3: (2, None, 1, 200, "commonprefix_SAME"), 4: (1, None, 1, 160, "commonprefix_AAAB"),
-                    5: (99, 1, 1, 400, "commonprefix_SAME")}),
+    inserting(
+        "a",
+        {
+            1: (1, 5, 20, 9, "commonprefix_AAAA"),
+            2: (1, 7, 5, 1, "commonprefix_SAME"),
+            3: (2, None, 1, 200, "commonprefix_SAME"),
+            4: (1, None, 1, 160, "commonprefix_AAAB"),
+            5: (99, 1, 1, 400, "commonprefix_SAME"),
+        },
+    ),
     # Deltas that change only a residual's outcome must still enter or leave.
     ("UPDATE b SET v = 7 WHERE id = 11", "b", {11: (1, 7, 10, 5, "commonprefix_SAME")}),
     ("UPDATE a SET v = 6 WHERE id = 1", "a", {1: (1, 6, 20, 9, "commonprefix_AAAA")}),
@@ -63,16 +76,22 @@ def test_a_residual_filters_the_join_output_through_churn(client):
         "lo BIGINT NOT NULL, x BIGINT NOT NULL, s TEXT NOT NULL); "
         "CREATE TABLE b (id BIGINT NOT NULL PRIMARY KEY, k BIGINT NOT NULL, v BIGINT NOT NULL, "
         "hi BIGINT NOT NULL, y BIGINT NOT NULL, s TEXT NOT NULL); "
-        + "; ".join(f"CREATE VIEW on_{n} AS {pair} ON a.k = b.k AND ({p}); "
-                    f"CREATE VIEW where_{n} AS {pair} ON a.k = b.k WHERE {p}"
-                    for n, (p, _) in _PREDICATES.items()) + "; "
+        + "; ".join(
+            f"CREATE VIEW on_{n} AS {pair} ON a.k = b.k AND ({p}); "
+            f"CREATE VIEW where_{n} AS {pair} ON a.k = b.k WHERE {p}"
+            for n, (p, _) in _PREDICATES.items()
+        )
+        + "; "
         # The second range rides above a pure range join too.
-        + f"CREATE VIEW pure_second_range AS {pair} ON {_PREDICATES['second_range'][0]}")
+        + f"CREATE VIEW pure_second_range AS {pair} ON {_PREDICATES['second_range'][0]}"
+    )
 
     state = {"a": {}, "b": {}}
     for sql in churn(client, state, _CHURN):
-        a, b = ({i: dict(zip(cols, (i, *row))) for i, row in state[t].items()}
-                for t, cols in (("a", _A), ("b", _B)))
+        a, b = (
+            {i: dict(zip(cols, (i, *row), strict=True)) for i, row in state[t].items()}
+            for t, cols in (("a", _A), ("b", _B))
+        )
 
         def pairs(on):
             return {(ar["id"], br["id"]): 1 for ar in a.values() for br in b.values() if on(ar, br)}
@@ -81,5 +100,4 @@ def test_a_residual_filters_the_join_output_through_churn(client):
             want = pairs(lambda ar, br, p=p: ar["k"] == br["k"] and p(ar, br))
             for form in ("on", "where"):
                 assert bag(scanned(client, f"{form}_{n}"), "aid", "bid") == want, (sql, form, n)
-        assert bag(scanned(client, "pure_second_range"), "aid", "bid") == \
-            pairs(_PREDICATES["second_range"][1]), sql
+        assert bag(scanned(client, "pure_second_range"), "aid", "bid") == pairs(_PREDICATES["second_range"][1]), sql

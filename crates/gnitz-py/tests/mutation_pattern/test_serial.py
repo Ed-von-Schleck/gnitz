@@ -32,13 +32,16 @@ def test_every_width_numbers_rows_around_its_payload(client, ty):
         f"CREATE TABLE t (a BIGINT, id {ty} PRIMARY KEY, b TEXT); "
         "INSERT INTO t (a, b) VALUES (10, 'x'), (NULL, NULL); "
         "INSERT INTO t VALUES (30, 'z'); "
-        "DELETE FROM t WHERE id = 3")
+        "DELETE FROM t WHERE id = 3"
+    )
     values = ", ".join(f"('n{i}')" for i in range(200))
     first = min(r.id for r in rows(client, f"INSERT INTO t (b) VALUES {values} RETURNING id"))
     assert first > 3
     assert bag(scanned(client, "t"), "id", "a", "b") == {
-        (1, 10, "x"): 1, (2, None, None): 1,
-        **{(first + i, None, f"n{i}"): 1 for i in range(200)}}
+        (1, 10, "x"): 1,
+        (2, None, None): 1,
+        **{(first + i, None, f"n{i}"): 1 for i in range(200)},
+    }
 
 
 def test_returning_answers_from_the_stamped_ids(client, serial_t):
@@ -47,12 +50,13 @@ def test_returning_answers_from_the_stamped_ids(client, serial_t):
     the rows written. It binds as a SELECT list: expressions, and no key
     required."""
     for names, returning, want in [
-            ("('a'), ('b')", "id", [{"id": 1}, {"id": 2}]),
-            ("('c')", "*", [{"id": 3, "name": "c"}]),
-            ("('d')", "id, name", [{"id": 4, "name": "d"}]),
-            ("('e')", "* EXCEPT (name)", [{"id": 5}]),
-            ("('f')", "name, id + 1 AS nxt", [{"name": "f", "nxt": 7}]),
-            ("('g')", "name", [{"name": "g"}])]:
+        ("('a'), ('b')", "id", [{"id": 1}, {"id": 2}]),
+        ("('c')", "*", [{"id": 3, "name": "c"}]),
+        ("('d')", "id, name", [{"id": 4, "name": "d"}]),
+        ("('e')", "* EXCEPT (name)", [{"id": 5}]),
+        ("('f')", "name, id + 1 AS nxt", [{"name": "f", "nxt": 7}]),
+        ("('g')", "name", [{"name": "g"}]),
+    ]:
         got = ordered(rows(client, f"INSERT INTO t (name) VALUES {names} RETURNING {returning}"))
         assert got == [(tuple(w.items()), 1) for w in want], returning
     assert bag(scanned(client, "t")) == {(i + 1, n): 1 for i, n in enumerate("abcdefg")}

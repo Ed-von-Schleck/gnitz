@@ -1,8 +1,8 @@
 """ON DELETE CASCADE: what a delete of a referenced row takes with it, decided
 by the write's fold and committed with the write or not at all."""
 
-import pytest
 import _fk
+import pytest
 from _read import bag, rows
 from _serverproc import NEEDS_MULTI
 
@@ -44,12 +44,11 @@ _PLACEMENTS = {
 }
 
 
-_TREE = ("CREATE TABLE tree (id BIGINT PRIMARY KEY,"
-         " parent_id BIGINT REFERENCES tree(id) ON DELETE CASCADE)")
+_TREE = "CREATE TABLE tree (id BIGINT PRIMARY KEY, parent_id BIGINT REFERENCES tree(id) ON DELETE CASCADE)"
 # Two trees of depth six, three children under every inner node of the first.
 _TREE_A = [(1, None)] + [(n * 10 + k, n) for n in (1, 11, 111, 1111, 11111) for k in (1, 2, 3)]
 _B_CHAIN = [2, 22, 202, 2002, 20002, 200002]
-_TREE_B = [(2, None), *zip(_B_CHAIN[1:], _B_CHAIN)]
+_TREE_B = [(2, None), *zip(_B_CHAIN[1:], _B_CHAIN, strict=False)]
 _TWO_PARENTS = (
     "CREATE TABLE parent (id BIGINT PRIMARY KEY); "
     "CREATE TABLE child (cid BIGINT PRIMARY KEY,"
@@ -110,124 +109,190 @@ _SOFT_HARD = (
 )
 _SOFT_HARD_ROWS = {"parent": [(1,), (2,)], "soft": [(1, 1), (2, 2)], "hard": [(1, 1)]}
 # The FK column leads the child's compound PK.
-_LEAD_CHILD = ("CREATE TABLE parent (id BIGINT UNSIGNED PRIMARY KEY); "
-               "CREATE TABLE child (pid BIGINT UNSIGNED REFERENCES parent(id) ON DELETE CASCADE,"
-               " line BIGINT UNSIGNED, PRIMARY KEY (pid, line))")
+_LEAD_CHILD = (
+    "CREATE TABLE parent (id BIGINT UNSIGNED PRIMARY KEY); "
+    "CREATE TABLE child (pid BIGINT UNSIGNED REFERENCES parent(id) ON DELETE CASCADE,"
+    " line BIGINT UNSIGNED, PRIMARY KEY (pid, line))"
+)
 
 # `(ddl, rows seeded per table, the write as `_fk.write` takes it, every table's
 # rows after — or None where the write is refused and every table keeps its seed)`.
 _WRITES = {
     # A delete, then one of a row with no descendants left and of one that never existed.
-    **{f"every level of descendants, {name}": pytest.param(
-        _chain(**with_) + _PER_B, _CHAIN_ROWS,
-        "DELETE FROM a WHERE id IN (2, 3); DELETE FROM b WHERE a_id = 1; DELETE FROM a WHERE id IN (1, 99)",
-        {**_GONE, "per_b": [(b, 2) for b, _ in _GONE["b"]]}, marks=marks)
-       for name, (with_, marks) in _PLACEMENTS.items()},
+    **{
+        f"every level of descendants, {name}": pytest.param(
+            _chain(**with_) + _PER_B,
+            _CHAIN_ROWS,
+            "DELETE FROM a WHERE id IN (2, 3); DELETE FROM b WHERE a_id = 1; DELETE FROM a WHERE id IN (1, 99)",
+            {**_GONE, "per_b": [(b, 2) for b, _ in _GONE["b"]]},
+            marks=marks,
+        )
+        for name, (with_, marks) in _PLACEMENTS.items()
+    },
     "a binary delete": (_chain(), _CHAIN_ROWS, ("delete", "a", [2, 3]), _chain_after({2, 3})),
     # A retraction and an insert folding to a surviving row delete nothing.
     "a push folding to a surviving row": (
-        _chain(), _CHAIN_ROWS, ("push", "a", [{"id": 1, "val": 10, "_weight": -1}, {"id": 1, "val": 11}]),
-        {**_CHAIN_ROWS, "a": [(1, 11), *_A[1:]]}),
+        _chain(),
+        _CHAIN_ROWS,
+        ("push", "a", [{"id": 1, "val": 10, "_weight": -1}, {"id": 1, "val": 11}]),
+        {**_CHAIN_ROWS, "a": [(1, 11), *_A[1:]]},
+    ),
     # The cascade's delete of row 2 is applied behind the push's own write of it.
     "a push deleting a row and rewriting its child": (
-        _TREE, {"tree": [(1, None), (2, 1), (3, 2), (4, None)]},
+        _TREE,
+        {"tree": [(1, None), (2, 1), (3, 2), (4, None)]},
         ("push", "tree", [{"id": 1, "parent_id": None, "_weight": -1}, {"id": 2, "parent_id": 1}]),
-        {"tree": [(4, None)]}),
+        {"tree": [(4, None)]},
+    ),
     "a root's whole subtree, and not the other tree": (
-        _TREE, {"tree": _TREE_A + _TREE_B}, "DELETE FROM tree WHERE id = 1", {"tree": _TREE_B}),
+        _TREE,
+        {"tree": _TREE_A + _TREE_B},
+        "DELETE FROM tree WHERE id = 1",
+        {"tree": _TREE_B},
+    ),
     "an inner node's subtree": (
-        _TREE, {"tree": _TREE_A + _TREE_B}, "DELETE FROM tree WHERE id = 111",
-        {"tree": [r for r in _TREE_A if not str(r[0]).startswith("111")] + _TREE_B}),
+        _TREE,
+        {"tree": _TREE_A + _TREE_B},
+        "DELETE FROM tree WHERE id = 111",
+        {"tree": [r for r in _TREE_A if not str(r[0]).startswith("111")] + _TREE_B},
+    ),
     # The cascade comes back round to the row the statement deletes.
     "a ring": (
-        _TREE, {"tree": [(1, 3), (2, 1), (3, 2), (4, 4), (5, None)]}, "DELETE FROM tree WHERE id = 1",
-        {"tree": [(4, 4), (5, None)]}),
-    "a row referencing only itself": (
-        _TREE, {"tree": [(4, 4), (5, 4)]}, "DELETE FROM tree WHERE id = 4", {"tree": []}),
+        _TREE,
+        {"tree": [(1, 3), (2, 1), (3, 2), (4, 4), (5, None)]},
+        "DELETE FROM tree WHERE id = 1",
+        {"tree": [(4, 4), (5, None)]},
+    ),
+    "a row referencing only itself": (_TREE, {"tree": [(4, 4), (5, 4)]}, "DELETE FROM tree WHERE id = 4", {"tree": []}),
     # Row 10 is reached through both columns, row 11 through one; a NULL
     # reference is none.
     "a row reached through two columns": (
         _TWO_PARENTS,
-        {"parent": [(1,), (2,), (3,)],
-         "child": [(10, 1, 2), (11, 1, None), (12, None, 3), (13, 3, 3), (14, None, None), (15, 3, 1)]},
+        {
+            "parent": [(1,), (2,), (3,)],
+            "child": [(10, 1, 2), (11, 1, None), (12, None, 3), (13, 3, 3), (14, None, None), (15, 3, 1)],
+        },
         "DELETE FROM parent WHERE id IN (1, 2)",
-        {"parent": [(3,)], "child": [(12, None, 3), (13, 3, 3), (14, None, None)],
-         "per_p1": [(None, 2), (3, 1)]}),
+        {"parent": [(3,)], "child": [(12, None, 3), (13, 3, 3), (14, None, None)], "per_p1": [(None, 2), (3, 1)]},
+    ),
     # The fold decides: a child the transaction moves away or deletes itself is
     # the transaction's, and the rest are the cascade's.
     "a child moved off the parent the transaction deletes": (
-        _PAIR, _PAIR_ROWS,
+        _PAIR,
+        _PAIR_ROWS,
         "BEGIN; UPDATE child SET pid = 2 WHERE cid = 10; DELETE FROM child WHERE cid = 11; "
         "DELETE FROM parent WHERE id = 1; COMMIT",
-        {"parent": [(2, 200)], "child": [(10, 0, 2), (20, 0, 2)]}),
+        {"parent": [(2, 200)], "child": [(10, 0, 2), (20, 0, 2)]},
+    ),
     "a child updated under the parent the transaction deletes": (
-        _PAIR, _PAIR_ROWS,
+        _PAIR,
+        _PAIR_ROWS,
         "BEGIN; UPDATE child SET note = 7 WHERE cid = 10; DELETE FROM parent WHERE id = 1; COMMIT",
-        {"parent": [(2, 200)], "child": [(20, 0, 2)]}),
+        {"parent": [(2, 200)], "child": [(20, 0, 2)]},
+    ),
     "a child inserted under the parent the transaction deletes": (
-        _PAIR, _PAIR_ROWS,
-        "BEGIN; DELETE FROM parent WHERE id = 1; INSERT INTO child VALUES (13, 0, 1); COMMIT", None),
+        _PAIR,
+        _PAIR_ROWS,
+        "BEGIN; DELETE FROM parent WHERE id = 1; INSERT INTO child VALUES (13, 0, 1); COMMIT",
+        None,
+    ),
     # As in PostgreSQL, a DELETE inside a transaction cascades at once: a parent
     # inserted again under its key has lost its children.
     "a parent deleted and re-inserted": (
-        _PAIR, _PAIR_ROWS,
+        _PAIR,
+        _PAIR_ROWS,
         "BEGIN; DELETE FROM parent WHERE id = 1; INSERT INTO parent VALUES (1, 101); COMMIT",
-        {"parent": [(1, 101), (2, 200)], "child": [(20, 0, 2)]}),
+        {"parent": [(1, 101), (2, 200)], "child": [(20, 0, 2)]},
+    ),
     "a parent's payload update": (
-        _PAIR, _PAIR_ROWS, "UPDATE parent SET val = 101 WHERE id = 1",
-        {**_PAIR_ROWS, "parent": [(1, 101), (2, 200)]}),
+        _PAIR,
+        _PAIR_ROWS,
+        "UPDATE parent SET val = 101 WHERE id = 1",
+        {**_PAIR_ROWS, "parent": [(1, 101), (2, 200)]},
+    ),
     # Through a UNIQUE column that is no key: the delete of its row cascades, a
     # NULL code references nothing, and moving the code off a surviving row is
     # an update, which no action covers. A code handed on after its row's
     # delete has taken its references with it.
     "a referenced code's row": (
-        _CODE, _CODE_ROWS, "DELETE FROM p WHERE pid = 1",
-        {"p": [(2, 200), (3, None)], "c": [(20, 200), (30, None)]}),
+        _CODE,
+        _CODE_ROWS,
+        "DELETE FROM p WHERE pid = 1",
+        {"p": [(2, 200), (3, None)], "c": [(20, 200), (30, None)]},
+    ),
     "a row holding a NULL code": (
-        _CODE, _CODE_ROWS, "DELETE FROM p WHERE pid = 3", {"p": [(1, 100), (2, 200)], "c": _CODE_ROWS["c"]}),
+        _CODE,
+        _CODE_ROWS,
+        "DELETE FROM p WHERE pid = 3",
+        {"p": [(1, 100), (2, 200)], "c": _CODE_ROWS["c"]},
+    ),
     "a referenced code moved off its row": (_CODE, _CODE_ROWS, "UPDATE p SET code = 101 WHERE pid = 1", None),
     "a referenced code handed to another row": (
-        _CODE, _CODE_ROWS,
+        _CODE,
+        _CODE_ROWS,
         "BEGIN; DELETE FROM p WHERE pid = 1; UPDATE p SET code = 100 WHERE pid = 3; COMMIT",
-        {"p": [(2, 200), (3, 100)], "c": [(20, 200), (30, None)]}),
+        {"p": [(2, 200), (3, 100)], "c": [(20, 200), (30, None)]},
+    ),
     "second-level references through a key member and a payload column": (
-        _DEEP, _DEEP_ROWS, "DELETE FROM a WHERE id = 1",
-        {"a": [(2,)], "b": [(8, 80, 2, 800)], "by_key": [(3, 80), (4, None)],
-         "by_code": [(2, 800), (3, None)], "leaf": [(2, 2), (3, 3)]}),
+        _DEEP,
+        _DEEP_ROWS,
+        "DELETE FROM a WHERE id = 1",
+        {
+            "a": [(2,)],
+            "b": [(8, 80, 2, 800)],
+            "by_key": [(3, 80), (4, None)],
+            "by_code": [(2, 800), (3, None)],
+            "leaf": [(2, 2), (3, 3)],
+        },
+    ),
     # Code 200 is handed to row 1, which the cascade from `a` then deletes: it
     # leaves with that row, and its references go with it.
     "a code moved onto a row the cascade deletes": (
-        _MOVED, _MOVED_ROWS,
-        "BEGIN; DELETE FROM p WHERE pid = 2; UPDATE p SET code = 200 WHERE pid = 1; "
-        "DELETE FROM a WHERE id = 1; COMMIT",
-        {"a": [(2,)], "p": [(3, 2, 300)], "c": [(11, 300)]}),
+        _MOVED,
+        _MOVED_ROWS,
+        "BEGIN; DELETE FROM p WHERE pid = 2; UPDATE p SET code = 200 WHERE pid = 1; DELETE FROM a WHERE id = 1; COMMIT",
+        {"a": [(2,)], "p": [(3, 2, 300)], "c": [(11, 300)]},
+    ),
     # Two rows of the transaction claim `u = 5`, and the cascade deletes one of
     # them: the rules hold of the bundle the cascade completes.
     "a unique value the cascade leaves one row holding": (
-        _UNIQUE_CHILD, {"parent": [(1,), (2,)], "child": [(10, 1, 1)]},
+        _UNIQUE_CHILD,
+        {"parent": [(1,), (2,)], "child": [(10, 1, 1)]},
         "BEGIN; UPDATE child SET u = 5 WHERE cid = 10; INSERT INTO child VALUES (11, 5, 2); "
         "DELETE FROM parent WHERE id = 1; COMMIT",
-        {"parent": [(2,)], "child": [(11, 5, 2)]}),
+        {"parent": [(2,)], "child": [(11, 5, 2)]},
+    ),
     # The same hand-over where nothing deletes row 1: the delete of row 2 took
     # code 200's reference with it.
     "a code moved onto a row that stays": (
-        _MOVED, _MOVED_ROWS,
+        _MOVED,
+        _MOVED_ROWS,
         "BEGIN; DELETE FROM p WHERE pid = 2; UPDATE p SET code = 200 WHERE pid = 1; COMMIT",
-        {"a": [(1,), (2,)], "p": [(1, 1, 200), (3, 2, 300)], "c": [(11, 300)]}),
+        {"a": [(1,), (2,)], "p": [(1, 1, 200), (3, 2, 300)], "c": [(11, 300)]},
+    ),
     # One restricting reference refuses the whole delete; once nothing restricts
     # the rows the cascade reaches, it runs.
     "a restricting grandchild": (_chain(last="RESTRICT"), _CHAIN_ROWS, "DELETE FROM a WHERE id IN (2, 3)", None),
     "a restricting grandchild cleared first": (
-        _chain(last="RESTRICT"), _CHAIN_ROWS,
-        "DELETE FROM c WHERE b_id >= 20 AND b_id < 40; DELETE FROM a WHERE id IN (2, 3)", _chain_after({2, 3})),
+        _chain(last="RESTRICT"),
+        _CHAIN_ROWS,
+        "DELETE FROM c WHERE b_id >= 20 AND b_id < 40; DELETE FROM a WHERE id IN (2, 3)",
+        _chain_after({2, 3}),
+    ),
     "children found by a leading PK member": (
-        _LEAD_CHILD, {"parent": [(1,), (2,), (3,)], "child": [(1, 7), (1, 8), (2, 9)]},
-        "DELETE FROM parent WHERE id = 1", {"parent": [(2,), (3,)], "child": [(2, 9)]}),
+        _LEAD_CHILD,
+        {"parent": [(1,), (2,), (3,)], "child": [(1, 7), (1, 8), (2, 9)]},
+        "DELETE FROM parent WHERE id = 1",
+        {"parent": [(2,), (3,)], "child": [(2, 9)]},
+    ),
     # A cascading sibling's rows are no reason to spare the restricting one's.
     "a restricting sibling": (_SOFT_HARD, _SOFT_HARD_ROWS, "DELETE FROM parent WHERE id = 1", None),
     "a cascading sibling beside an unreferencing restricting one": (
-        _SOFT_HARD, _SOFT_HARD_ROWS, "DELETE FROM parent WHERE id = 2",
-        {"parent": [(1,)], "soft": [(1, 1)], "hard": [(1, 1)]}),
+        _SOFT_HARD,
+        _SOFT_HARD_ROWS,
+        "DELETE FROM parent WHERE id = 2",
+        {"parent": [(1,)], "soft": [(1, 1)], "hard": [(1, 1)]},
+    ),
 }
 
 
@@ -244,15 +309,18 @@ _PG_CH = (
     "CREATE TABLE ch (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p(id) ON DELETE CASCADE, v BIGINT)"
 )
 _AFTER_DELETE = {
-    "an UPDATE of a cascaded row touches nothing": (
-        ["UPDATE ch SET pid = 2 WHERE id = 10"], [0], [(20, 2, 0)]),
+    "an UPDATE of a cascaded row touches nothing": (["UPDATE ch SET pid = 2 WHERE id = 10"], [0], [(20, 2, 0)]),
     "an upsert of a cascaded row's key inserts": (
-        ["INSERT INTO ch VALUES (10, 2, 8) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v"], [1],
-        [(10, 2, 8), (20, 2, 0)]),
+        ["INSERT INTO ch VALUES (10, 2, 8) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v"],
+        [1],
+        [(10, 2, 8), (20, 2, 0)],
+    ),
     "an INSERT of a cascaded row's key is no duplicate": (
-        ["INSERT INTO ch VALUES (10, 2, 7)"], [1], [(10, 2, 7), (20, 2, 0)]),
-    "an UPDATE under the deleted parent finds nothing": (
-        ["UPDATE ch SET v = v + 1 WHERE pid = 1"], [0], [(20, 2, 0)]),
+        ["INSERT INTO ch VALUES (10, 2, 7)"],
+        [1],
+        [(10, 2, 7), (20, 2, 0)],
+    ),
+    "an UPDATE under the deleted parent finds nothing": (["UPDATE ch SET v = v + 1 WHERE pid = 1"], [0], [(20, 2, 0)]),
 }
 
 
@@ -277,8 +345,10 @@ def test_a_cascade_in_a_transaction_runs_down_every_level(client):
     skipped, and a ROLLBACK TO SAVEPOINT takes all of it back."""
     q = client.execute_sql
     _fk.seed(client, _chain(), _CHAIN_ROWS)
-    q("BEGIN; INSERT INTO b VALUES (19, 1); INSERT INTO c VALUES (190, 'new', 19); "
-      "DELETE FROM c WHERE id = 100; SAVEPOINT s")
+    q(
+        "BEGIN; INSERT INTO b VALUES (19, 1); INSERT INTO c VALUES (190, 'new', 19); "
+        "DELETE FROM c WHERE id = 100; SAVEPOINT s"
+    )
     assert q("DELETE FROM a WHERE id = 1")[0]["count"] == 1
     for t in "abc":
         assert bag(rows(client, f"SELECT * FROM {t}")) == _fk.want(_chain_after({1}))[t]

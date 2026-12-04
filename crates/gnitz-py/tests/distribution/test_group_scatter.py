@@ -16,9 +16,9 @@ from _sql import churn, insert, values
 
 pytestmark = NEEDS_MULTI
 
-_I32 = [-2**31, 0, 2**31 - 1]
-_I64 = [-2**63, 0, 2**63 - 1]
-_N = [None, 0, -2**63, 2**63 - 1]
+_I32 = [-(2**31), 0, 2**31 - 1]
+_I64 = [-(2**63), 0, 2**63 - 1]
+_N = [None, 0, -(2**63), 2**63 - 1]
 
 # (a, b, c, g, h, n, v), `c` the row's index: twelve `(a, b)` groups of six,
 # each payload group column at both ends of its range, NULL beside zero in `n`,
@@ -40,7 +40,7 @@ def _top(group):
 
 
 def _set(c, **cols):
-    return tuple(cols.get(name, v) for name, v in zip(_COL, _ROWS[c]))
+    return tuple(cols.get(name, v) for name, v in zip(_COL, _ROWS[c], strict=True))
 
 
 # The backfill alone is observed first; then rows move between the zero and the
@@ -55,8 +55,10 @@ _CHURN = [
     ("DELETE FROM t WHERE c = 0", {0: None}),
     ("DELETE FROM t WHERE a = 1 AND b = 2", {r[2]: None for r in _ROWS if r[:2] == (1, 2)}),
     ("UPDATE t SET v = 1000 WHERE c = 71", {71: _set(71, v=1000)}),
-    (f"DELETE FROM t WHERE n IS NULL AND g = {_I32[2]}",
-     {r[2]: None for r in _ROWS if r[5] is None and r[3] == _I32[2]}),
+    (
+        f"DELETE FROM t WHERE n IS NULL AND g = {_I32[2]}",
+        {r[2]: None for r in _ROWS if r[5] is None and r[3] == _I32[2]},
+    ),
 ]
 
 
@@ -66,25 +68,30 @@ def _groups(state, group):
 
 
 def _want_fold(state, group):
-    return {(*k, len(rs), sum(r[6] for r in rs), min(r[6] for r in rs), max(r[6] for r in rs)): 1
-            for k, rs in _groups(state, group).items()}
+    return {
+        (*k, len(rs), sum(r[6] for r in rs), min(r[6] for r in rs), max(r[6] for r in rs)): 1
+        for k, rs in _groups(state, group).items()
+    }
 
 
 def _want_top(state, group):
-    return {(r[2], *k, r[6]): 1 for k, rs in _groups(state, group).items()
-            for r in sorted(rs, key=lambda r: -r[6])[:2]}
+    return {(r[2], *k, r[6]): 1 for k, rs in _groups(state, group).items() for r in sorted(rs, key=lambda r: -r[6])[:2]}
 
 
 @pytest.mark.parametrize("cluster", ["", " CLUSTER BY a, b", " CLUSTER BY a"])
 def test_a_scattered_group_holds_one_row_per_group(client, cluster):
     client.execute_sql(
         "CREATE TABLE t (a BIGINT NOT NULL, b BIGINT NOT NULL, c BIGINT NOT NULL, g INT NOT NULL, "
-        f"h BIGINT NOT NULL, n BIGINT, v BIGINT NOT NULL, PRIMARY KEY (a, b, c)){cluster}")
+        f"h BIGINT NOT NULL, n BIGINT, v BIGINT NOT NULL, PRIMARY KEY (a, b, c)){cluster}"
+    )
     # Half the rows before the views (backfill) and half after (the tick).
     insert(client, "t", _ROWS[:36])
-    client.execute_sql("; ".join(
-        [f"CREATE VIEW {view} AS {_fold(group)}" for view, group in _FOLDS.items()]
-        + [f"CREATE VIEW {view} AS {_top(group)}" for view, group in _TOPS.items()]))
+    client.execute_sql(
+        "; ".join(
+            [f"CREATE VIEW {view} AS {_fold(group)}" for view, group in _FOLDS.items()]
+            + [f"CREATE VIEW {view} AS {_top(group)}" for view, group in _TOPS.items()]
+        )
+    )
     state = {r[2]: r for r in _ROWS[:36]}
     for sql in churn(client, state, _CHURN):
         for view, group in _FOLDS.items():

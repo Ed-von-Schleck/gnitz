@@ -20,15 +20,23 @@ _PARKED_VIEW = {(g, PARKED_ROWS // PARKED_GROUPS): 1 for g in range(PARKED_GROUP
 _T = "CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, c BIGINT NOT NULL)"
 
 
-@pytest.mark.parametrize("before, stmts, read", [
-    ([_T, "INSERT INTO t VALUES (1, 100), (2, 200)"],
-     ["CREATE INDEX ix ON t (c)", "DELETE FROM t WHERE c = 100"],
-     ("t", {(2, 200): 1})),
-    ([], [_T, "BEGIN", f"INSERT INTO t VALUES {values((i, i * 10) for i in range(64))}", "COMMIT"],
-     ("t", {(i, i * 10): 1 for i in range(64)})),
-    ([], ["CREATE VIEW v2 AS SELECT val, COUNT(*) AS n FROM src GROUP BY val"],
-     ("v2", _PARKED_VIEW)),
-], ids=["index-then-indexed-delete", "table-then-transactional-insert", "view-over-the-parked-source"])
+@pytest.mark.parametrize(
+    "before, stmts, read",
+    [
+        (
+            [_T, "INSERT INTO t VALUES (1, 100), (2, 200)"],
+            ["CREATE INDEX ix ON t (c)", "DELETE FROM t WHERE c = 100"],
+            ("t", {(2, 200): 1}),
+        ),
+        (
+            [],
+            [_T, "BEGIN", f"INSERT INTO t VALUES {values((i, i * 10) for i in range(64))}", "COMMIT"],
+            ("t", {(i, i * 10): 1 for i in range(64)}),
+        ),
+        ([], ["CREATE VIEW v2 AS SELECT val, COUNT(*) AS n FROM src GROUP BY val"], ("v2", _PARKED_VIEW)),
+    ],
+    ids=["index-then-indexed-delete", "table-then-transactional-insert", "view-over-the-parked-source"],
+)
 def test_a_ddl_during_an_in_flight_tick(own_server, before, stmts, read):
     """The indexed DELETE needs the index on every worker; the transaction's rows
     need the table on every worker, so a worker missing it shows in the rows; and
@@ -41,8 +49,9 @@ def test_a_ddl_during_an_in_flight_tick(own_server, before, stmts, read):
     waiting on that lock. Nothing here asks for a checkpoint, the lock's other
     taker, and the first of `stmts` is the only DDL issued after the push, so the
     hold's logged release proves it landed on a mid-epoch tick."""
-    own_server.start(workers=MULTI, extra_env={
-        "GNITZ_INJECT_TICK_HOLD_FOR_DDL": "1", "GNITZ_TICK_COALESCE_ROWS": str(COALESCE_ROWS)})
+    own_server.start(
+        workers=MULTI, extra_env={"GNITZ_INJECT_TICK_HOLD_FOR_DDL": "1", "GNITZ_TICK_COALESCE_ROWS": str(COALESCE_ROWS)}
+    )
     with gnitz.connect(own_server.target) as c:
         if before:
             c.execute_sql("; ".join(before))

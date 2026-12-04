@@ -10,7 +10,6 @@ stream or `NOW()`, or summing floats, may differ by design.
 import time
 
 import gnitz
-
 from _read import bag, rows, scanned
 from _serverproc import ServerProc
 
@@ -21,6 +20,7 @@ def replicated_sequence(seq_id):
     """Whether a follower takes `sequences` row `seq_id`: the next catalog id
     and every SERIAL table's. The rest are each server's own."""
     return seq_id == 1 or seq_id >= gnitz.FIRST_USER_TABLE_ID
+
 
 CATALOG = ("schemas", "tables", "views", "columns", "indices", "circuits")
 
@@ -36,11 +36,10 @@ CREATE INDEX ON orders (customer);
 
 
 def load(conn, lo, hi):
+    conn.execute_sql("INSERT INTO orders VALUES " + ", ".join(f"({i}, {i % 7}, {i * 3})" for i in range(lo, hi)))
     conn.execute_sql(
-        "INSERT INTO orders VALUES " + ", ".join(f"({i}, {i % 7}, {i * 3})" for i in range(lo, hi))
-    )
-    conn.execute_sql(
-        "INSERT INTO customers VALUES " + ", ".join(f"({c}, 'c{c}')" for c in range(7))
+        "INSERT INTO customers VALUES "
+        + ", ".join(f"({c}, 'c{c}')" for c in range(7))
         + " ON CONFLICT (id) DO UPDATE SET name = excluded.name"
     )
     conn.execute_sql("INSERT INTO seq (note) VALUES ('a'), ('b')")
@@ -87,12 +86,10 @@ def caught_up(leader_target, follower_target, timeout=30.0):
     with gnitz.connect(follower_target) as f:
         while True:
             got = f.replication_status(at=position, wait=max(0.0, deadline - time.monotonic()))
-            if got[0] == history and got[1] >= position or time.monotonic() >= deadline:
+            if (got[0] == history and got[1] >= position) or time.monotonic() >= deadline:
                 break
             time.sleep(0.05)
-    assert got[0] == history and got[1] >= position, (
-        f"the follower is at {got}, the primary at {(history, position)}"
-    )
+    assert got[0] == history and got[1] >= position, f"the follower is at {got}, the primary at {(history, position)}"
     return position
 
 
@@ -101,7 +98,11 @@ def user_relations(conn, family):
     schemas = {r.schema_id: r.name for r in rows(conn, "SELECT * FROM _system.schemas")}
     if family == "tables":
         found = rows(conn, "SELECT table_id, schema_id, name, stream FROM _system.tables")
-        return {f"{schemas[r.schema_id]}.{r.name}": r.table_id for r in found if r.table_id >= gnitz.FIRST_USER_TABLE_ID and not r.stream}
+        return {
+            f"{schemas[r.schema_id]}.{r.name}": r.table_id
+            for r in found
+            if r.table_id >= gnitz.FIRST_USER_TABLE_ID and not r.stream
+        }
     found = rows(conn, "SELECT view_id, schema_id, name FROM _system.views WHERE owner_view_id = 0")
     return {f"{schemas[r.schema_id]}.{r.name}": r.view_id for r in found}
 

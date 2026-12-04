@@ -16,6 +16,7 @@ def adhoc_or_refused(client, q):
     except gnitz.GnitzDataError:
         return None
 
+
 # Expressions per projection view, so a table of them stays inside one
 # program's register file.
 _PER_VIEW = 12
@@ -41,19 +42,20 @@ def projected(client, seed, exprs, key="id"):
     value independently, and cancel only if every computed cell matches byte for
     byte."""
     items = list(exprs.items())
-    parts = [items[k:k + _PER_VIEW] for k in range(0, len(items), _PER_VIEW)]
-    bodies = [f"SELECT {key}, " + ", ".join(f"{e} AS c{n}" for n, (e, _) in enumerate(part))
-              + " FROM t" for part in parts]
+    parts = [items[k : k + _PER_VIEW] for k in range(0, len(items), _PER_VIEW)]
+    bodies = [
+        f"SELECT {key}, " + ", ".join(f"{e} AS c{n}" for n, (e, _) in enumerate(part)) + " FROM t" for part in parts
+    ]
     views = [(f"m{n}", f"b{n}") for n in range(len(parts))]
 
-    client.execute_sql("; ".join(f"CREATE VIEW {m} AS {b}" for (m, _), b in zip(views, bodies)))
+    client.execute_sql("; ".join(f"CREATE VIEW {m} AS {b}" for (m, _), b in zip(views, bodies, strict=True)))
     client.execute_sql(seed)
-    client.execute_sql("; ".join(f"CREATE VIEW {b} AS {s}" for (_, b), s in zip(views, bodies)))
+    client.execute_sql("; ".join(f"CREATE VIEW {b} AS {s}" for (_, b), s in zip(views, bodies, strict=True)))
 
     keys = sorted(k for (k,) in bag(scanned(client, "t"), key))
-    for (m, b), part, body in zip(views, parts, bodies):
+    for (m, b), part, body in zip(views, parts, bodies, strict=True):
         assert list(declared(client, m).values())[1:] == [ty for _, (ty, _) in part], body
-        want = dict.fromkeys(zip(keys, *(vs for _, (_, vs) in part)), 1)
+        want = dict.fromkeys(zip(keys, *(vs for _, (_, vs) in part), strict=True), 1)
         assert bag(scanned(client, m)) == want, body
         assert bag(scanned(client, b)) == want, body
         for e, (_, vs) in part:
@@ -62,7 +64,7 @@ def projected(client, seed, exprs, key="id"):
             if got is None:
                 assert None in vs, f"{q}: refused, but no value is NULL"
             else:
-                assert got == dict.fromkeys(zip(keys, vs), 1), q
+                assert got == dict.fromkeys(zip(keys, vs, strict=True), 1), q
 
     client.execute_sql("DELETE FROM t")
     for m, b in views:
@@ -76,8 +78,7 @@ def filtered(client, preds, key="id"):
     ad-hoc read of its WHERE, or that the read is refused for a value with none.
     `held(p, ...)` reads only the views named."""
     views = {p: f"f{n}" for n, p in enumerate(preds)}
-    client.execute_sql("; ".join(
-        f"CREATE VIEW {v} AS SELECT {key} FROM t WHERE {p}" for p, v in views.items()))
+    client.execute_sql("; ".join(f"CREATE VIEW {v} AS SELECT {key} FROM t WHERE {p}" for p, v in views.items()))
 
     def held(*only):
         got = {}

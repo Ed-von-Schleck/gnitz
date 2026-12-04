@@ -7,6 +7,7 @@ holds them together is here: every name, parameter and default of the stub is
 compared against the built extension, and the package with a consumer's module
 type-checks under ty with every warning an error.
 """
+
 import ast
 import builtins
 import copy
@@ -30,7 +31,15 @@ STUB_ONLY = {"Row.__getattr__", "Row._fields", "Row._keys"}
 
 # Runtime names no stub declares: what every class or module has.
 _IMPLICIT = set(vars(object)) - {"__new__"} | {
-    "__module__", "__weakref__", "__all__", "__file__", "__loader__", "__name__", "__package__", "__spec__"}
+    "__module__",
+    "__weakref__",
+    "__all__",
+    "__file__",
+    "__loader__",
+    "__name__",
+    "__package__",
+    "__spec__",
+}
 
 # The tp_flags bit of a type that can be subclassed.
 _BASETYPE = 1 << 10
@@ -122,7 +131,9 @@ def _problems(where, body, obj, seen):
         else:
             method = isinstance(obj, type)
             # A class's signature is its constructor's, without `cls`.
-            runtime = _shown(inspect.signature(obj), False) if name == "__new__" else _shown(inspect.signature(value), method)
+            runtime = (
+                _shown(inspect.signature(obj), False) if name == "__new__" else _shown(inspect.signature(value), method)
+            )
             stub = _stub_signature(node, method)
             if stub != runtime:
                 problems.append(f"{at}: stub {stub} != runtime {runtime}")
@@ -138,8 +149,11 @@ def test_the_stub_matches_the_extension():
     and defaults, each attribute is one, and each class agrees on its bases and
     its layout."""
     problems = _problems("", STUB.body, _native, {})
-    stub_all = next(ast.literal_eval(n.value) for n in STUB.body
-                    if isinstance(n, ast.Assign) and [ast.unparse(t) for t in n.targets] == ["__all__"])
+    stub_all = next(
+        ast.literal_eval(n.value)
+        for n in STUB.body
+        if isinstance(n, ast.Assign) and [ast.unparse(t) for t in n.targets] == ["__all__"]
+    )
     if set(stub_all) != set(_native.__all__):
         problems.append(f"__all__: stub {sorted(stub_all)} != runtime {sorted(_native.__all__)}")
     for at in sorted(STUB_ONLY):
@@ -152,8 +166,12 @@ def test_the_stub_matches_the_extension():
 def test_the_package_type_checks():
     """The package, its stub, and a consumer's module, under the `[tool.ty]`
     settings of the project."""
-    done = subprocess.run([sys.executable, "-m", "ty", "check", "--python", sys.executable],
-                          cwd=PACKAGE.parents[1], capture_output=True, text=True)
+    done = subprocess.run(
+        [sys.executable, "-m", "ty", "check", "--python", sys.executable],
+        cwd=PACKAGE.parents[1],
+        capture_output=True,
+        text=True,
+    )
     assert done.returncode == 0, done.stdout + done.stderr
 
 
@@ -162,8 +180,9 @@ def test_a_generic_class_takes_a_parameter_at_runtime():
     assert _native.Txn[int].__origin__ is _native.Txn
 
 
-@pytest.mark.parametrize("cls", [getattr(gnitz, n) for n in gnitz.__all__ if n.endswith("Error")],
-                         ids=lambda c: c.__name__)
+@pytest.mark.parametrize(
+    "cls", [getattr(gnitz, n) for n in gnitz.__all__ if n.endswith("Error")], ids=lambda c: c.__name__
+)
 def test_an_error_pickles_as_its_own_class(cls):
     """An exception pickles by its module and name — what a multiprocessing
     queue or a process pool sends."""

@@ -12,10 +12,53 @@ from __future__ import annotations
 import dataclasses
 
 from sqlast import (
-    BOOL, DATE, DEC3, DECIMAL, DOUBLE, I16, I32, INT, INTEGRAL, NARROW_RANGE, RANKS, TEMPORAL, TEXT, can_raise,
-    TIMESTAMP, Abstain, Agg, Arith, Between, Case, Cast, Cmp, Col, Column, Concat, DateTrunc,
-    Derived, Exists, Extract, Func, InList, InSub, IsNull, Join, Like, Lit, Logic, Neg, Not, Order,
-    Quant, Rel, Relation, Scalar, Select, SetOp, Write,
+    BOOL,
+    DATE,
+    DEC3,
+    DECIMAL,
+    DOUBLE,
+    I16,
+    I32,
+    INT,
+    INTEGRAL,
+    NARROW_RANGE,
+    RANKS,
+    TEMPORAL,
+    TEXT,
+    TIMESTAMP,
+    Abstain,
+    Agg,
+    Arith,
+    Between,
+    Case,
+    Cast,
+    Cmp,
+    Col,
+    Column,
+    Concat,
+    DateTrunc,
+    Derived,
+    Exists,
+    Extract,
+    Func,
+    InList,
+    InSub,
+    IsNull,
+    Join,
+    Like,
+    Lit,
+    Logic,
+    Neg,
+    Not,
+    Order,
+    Quant,
+    Rel,
+    Relation,
+    Scalar,
+    Select,
+    SetOp,
+    Write,
+    can_raise,
 )
 
 
@@ -27,7 +70,7 @@ def widen(e):
     """A node whose narrow result can leave its type ([`Expr.overflows`]) as
     the same computation over BIGINT operands, typed BIGINT; a narrowing cast
     as its operand."""
-    wide = lambda a: Cast(a, INT)   # noqa: E731
+    wide = lambda a: Cast(a, INT)
     if isinstance(e, Cast):
         return e.a
     if isinstance(e, Arith):
@@ -144,8 +187,7 @@ class Dialect:
         return f"AVG({arg}){over}"
 
     def order_item(self, o: Order) -> str:
-        return (self.expr(o.expr) + (" DESC" if o.desc else "")
-                + (f" NULLS {o.nulls}" if o.nulls else ""))
+        return self.expr(o.expr) + (" DESC" if o.desc else "") + (f" NULLS {o.nulls}" if o.nulls else "")
 
     def e_Agg(self, e: Agg):
         over = ""
@@ -233,8 +275,9 @@ class Dialect:
         return False
 
     def qualify_as_subquery(self, q: Select) -> str:
-        inner = dataclasses.replace(q, items=q.items + ((q.qualify, "keep_"),), qualify=None,
-                                    distinct=False, order=(), limit=None, offset=None)
+        inner = dataclasses.replace(
+            q, items=(*q.items, (q.qualify, "keep_")), qualify=None, distinct=False, order=(), limit=None, offset=None
+        )
         cols = ", ".join(f"qualified_.{a}" for _, a in q.items)
         return f"SELECT {cols} FROM ({self.select(inner)}) AS qualified_ WHERE qualified_.keep_"
 
@@ -267,12 +310,12 @@ class Dialect:
     # ── writes ──────────────────────────────────────────────────────────────
 
     def values(self, rows, columns) -> str:
-        return ", ".join("(" + ", ".join(self.lit(v, c.type) for v, c in zip(row, columns)) + ")"
-                         for row in rows)
+        return ", ".join(
+            "(" + ", ".join(self.lit(v, c.type) for v, c in zip(row, columns, strict=True)) + ")" for row in rows
+        )
 
     def insert(self, rel: Relation, rows, columns) -> str:
-        return (f"INSERT INTO {rel.name} ({', '.join(c.name for c in columns)}) "
-                f"VALUES {self.values(rows, columns)}")
+        return f"INSERT INTO {rel.name} ({', '.join(c.name for c in columns)}) VALUES {self.values(rows, columns)}"
 
     def write(self, w: Write) -> str:
         t = w.table
@@ -285,8 +328,9 @@ class Dialect:
         where = self.expr(w.where) if w.where is not None else None
         if w.rows:
             where = " OR ".join(
-                "(" + " AND ".join(f"{k} = {self.lit(v, t.col(k).type)}" for k, v in zip(t.pk, key)) + ")"
-                for key in w.rows)
+                "(" + " AND ".join(f"{k} = {self.lit(v, t.col(k).type)}" for k, v in zip(t.pk, key, strict=True)) + ")"
+                for key in w.rows
+            )
         if w.kind == "update":
             out = f"UPDATE {t.name} SET " + ", ".join(f"{c} = {self.expr(e)}" for c, e in w.set_)
         elif w.kind == "delete":
@@ -298,16 +342,27 @@ class Dialect:
 
 class Gnitz(Dialect):
     name = "gnitz"
-    TYPES = {INT: "BIGINT", I32: "INT", I16: "SMALLINT", TEXT: "TEXT", DOUBLE: "DOUBLE", BOOL: "BOOLEAN",
-             DECIMAL: "DECIMAL(12, 2)", DEC3: "DECIMAL(6, 3)", DATE: "DATE", TIMESTAMP: "TIMESTAMP"}
+    TYPES = {
+        INT: "BIGINT",
+        I32: "INT",
+        I16: "SMALLINT",
+        TEXT: "TEXT",
+        DOUBLE: "DOUBLE",
+        BOOL: "BOOLEAN",
+        DECIMAL: "DECIMAL(12, 2)",
+        DEC3: "DECIMAL(6, 3)",
+        DATE: "DATE",
+        TIMESTAMP: "TIMESTAMP",
+    }
 
     def native_qualify(self):
         return True
 
     @staticmethod
     def with_(opts: dict) -> str:
-        items = [f"{k} = {v!r}" if isinstance(v, str) else f"{k} = true"
-                 for k, v in opts.items() if v and k != "cluster_by"]
+        items = [
+            f"{k} = {v!r}" if isinstance(v, str) else f"{k} = true" for k, v in opts.items() if v and k != "cluster_by"
+        ]
         out = f" WITH ({', '.join(items)})" if items else ""
         if opts.get("cluster_by"):
             out += f" CLUSTER BY {', '.join(opts['cluster_by'])}"
@@ -436,8 +491,7 @@ class RefDialect(Dialect):
         if not self.gnitz_semantics("quotient-is-double"):
             return super().exact_avg(arg, over)
         # gnitz's AVG: the exact SUM cast to DOUBLE, divided by the count.
-        return (f"(CAST(SUM({arg}){over} AS {self.type_name(DOUBLE)}) "
-                f"/ NULLIF(COUNT({arg}){over}, 0))")
+        return f"(CAST(SUM({arg}){over} AS {self.type_name(DOUBLE)}) / NULLIF(COUNT({arg}){over}, 0))"
 
     def order_item(self, o):
         # Postgres's NULL placement: last ascending, first descending. gnitz is
@@ -455,8 +509,7 @@ class RefDialect(Dialect):
     def create_table(self, rel):
         if rel.kind != "stream":
             return super().create_table(rel)
-        cols = [f"{c.name} {self.type_name(c.type)}{'' if c.nullable else ' NOT NULL'}"
-                for c in (*rel.columns, SEQ)]
+        cols = [f"{c.name} {self.type_name(c.type)}{'' if c.nullable else ' NOT NULL'}" for c in (*rel.columns, SEQ)]
         return f"CREATE TABLE {rel.name} ({', '.join(cols)})"
 
     def write(self, w):
@@ -471,14 +524,34 @@ class Postgres(RefDialect):
     def statement_unique(self):
         return " DEFERRABLE"
 
-    TYPES = {INT: "BIGINT", I32: "INTEGER", I16: "SMALLINT", TEXT: "TEXT", DOUBLE: "DOUBLE PRECISION",
-             BOOL: "BOOLEAN", DECIMAL: "NUMERIC(12, 2)", DEC3: "NUMERIC(6, 3)", DATE: "DATE", TIMESTAMP: "TIMESTAMP"}
+    TYPES = {
+        INT: "BIGINT",
+        I32: "INTEGER",
+        I16: "SMALLINT",
+        TEXT: "TEXT",
+        DOUBLE: "DOUBLE PRECISION",
+        BOOL: "BOOLEAN",
+        DECIMAL: "NUMERIC(12, 2)",
+        DEC3: "NUMERIC(6, 3)",
+        DATE: "DATE",
+        TIMESTAMP: "TIMESTAMP",
+    }
 
 
 class DuckDB(RefDialect):
     name = "duckdb"
-    TYPES = {INT: "BIGINT", I32: "INTEGER", I16: "SMALLINT", TEXT: "VARCHAR", DOUBLE: "DOUBLE", BOOL: "BOOLEAN",
-             DECIMAL: "DECIMAL(12, 2)", DEC3: "DECIMAL(6, 3)", DATE: "DATE", TIMESTAMP: "TIMESTAMP"}
+    TYPES = {
+        INT: "BIGINT",
+        I32: "INTEGER",
+        I16: "SMALLINT",
+        TEXT: "VARCHAR",
+        DOUBLE: "DOUBLE",
+        BOOL: "BOOLEAN",
+        DECIMAL: "DECIMAL(12, 2)",
+        DEC3: "DECIMAL(6, 3)",
+        DATE: "DATE",
+        TIMESTAMP: "TIMESTAMP",
+    }
     CANNOT = {"quotient-is-double": "DuckDB averages an integer as DOUBLE, not NUMERIC"}
 
     def write(self, w):
@@ -512,10 +585,35 @@ class DuckDB(RefDialect):
 class SQLite(RefDialect):
     name = "sqlite"
     # No DECIMAL: SQLite has no exact decimal type, nor a timestamp.
-    TYPES = {INT: "INTEGER", I32: "INTEGER", I16: "INTEGER", TEXT: "TEXT", DOUBLE: "REAL", BOOL: "INTEGER", DATE: "TEXT"}
+    TYPES = {
+        INT: "INTEGER",
+        I32: "INTEGER",
+        I16: "INTEGER",
+        TEXT: "TEXT",
+        DOUBLE: "REAL",
+        BOOL: "INTEGER",
+        DATE: "TEXT",
+    }
     # Functions SQLite has not, or has with another meaning.
-    NO_FUNCS = frozenset({"GREATEST", "LEAST", "MOD", "REVERSE", "LPAD", "RPAD", "SPLIT_PART", "LEFT", "RIGHT",
-                          "STRPOS", "CEIL", "FLOOR", "TRUNC", "SIGN", "CONCAT"})
+    NO_FUNCS = frozenset(
+        {
+            "GREATEST",
+            "LEAST",
+            "MOD",
+            "REVERSE",
+            "LPAD",
+            "RPAD",
+            "SPLIT_PART",
+            "LEFT",
+            "RIGHT",
+            "STRPOS",
+            "CEIL",
+            "FLOOR",
+            "TRUNC",
+            "SIGN",
+            "CONCAT",
+        }
+    )
     CANNOT = {
         "evaluation-error-is-null": "SQLite gives NULL on a zero divisor where Postgres raises",
         "quotient-is-double": "SQLite averages as REAL, not NUMERIC",

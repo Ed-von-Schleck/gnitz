@@ -70,13 +70,13 @@ def test_a_predicate_follows_the_three_valued_table_across_a_retraction(client):
     verdict is recomputed on the retraction, so a row moving across the unknown
     boundary in either direction must cancel exactly — a stale verdict leaves
     the old row at weight 1 beside the new one."""
-    client.execute_sql(
-        "CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, a BIGINT, b BIGINT, s TEXT)")
+    client.execute_sql("CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, a BIGINT, b BIGINT, s TEXT)")
     held = filtered(client, _PREDICATES, key="pk")
     client.execute_sql(
         "INSERT INTO t VALUES (1, 1, 1, 'x'), (2, 1, 0, 'x'), (3, 0, 1, 'y'), (4, 0, 0, 'y'), "
         "(5, NULL, 1, NULL), (6, NULL, 0, NULL), (7, 1, NULL, 'x'), (8, 0, NULL, 'y'), "
-        "(9, NULL, NULL, NULL)")
+        "(9, NULL, NULL, NULL)"
+    )
     assert held() == _PREDICATES
 
     # A definite value becomes unknown, and an unknown becomes definite.
@@ -85,7 +85,7 @@ def test_a_predicate_follows_the_three_valued_table_across_a_retraction(client):
     assert held()["a = 0"] == {4, 5, 8}
 
     client.execute_sql("DELETE FROM t")
-    assert held() == dict.fromkeys(_PREDICATES, set())
+    assert held() == {p: set() for p in _PREDICATES}
 
 
 # Each branch form against its value on ids 1..6, over the `(a, b)` rows
@@ -113,5 +113,9 @@ def test_a_branch_is_taken_on_true_alone_and_a_missing_else_is_null(client):
     stating is where each differs: COALESCE walks to its first non-NULL over any
     arity, and NULLIF *introduces* a NULL."""
     client.execute_sql("CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, a BIGINT, b BIGINT)")
-    projected(client, "INSERT INTO t VALUES (1, 20, NULL), (2, 1, 2), (3, 2, NULL), "
-                      "(4, -3, -3), (5, NULL, NULL), (6, 0, 0)", _BRANCHES, key="pk")
+    projected(
+        client,
+        "INSERT INTO t VALUES (1, 20, NULL), (2, 1, 2), (3, 2, NULL), (4, -3, -3), (5, NULL, NULL), (6, 0, 0)",
+        _BRANCHES,
+        key="pk",
+    )

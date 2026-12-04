@@ -20,8 +20,8 @@ import operator
 import uuid
 from decimal import Decimal
 
-import pytest
 import gnitz
+import pytest
 from _read import access, bag, rows, scanned
 from _sql import insert, values
 
@@ -37,17 +37,25 @@ U64_MAX = 18446744073709551615
 # packed key as one wide integer would invert the order the leading column
 # dictates.
 _COMPOUND = [
-    pytest.param(["BIGINT UNSIGNED", "BIGINT UNSIGNED"],
-                 [(2, 1, 21), (1, U64_MAX, 1399), (1, 5, 15), (1, 0, 10), (2, 0, 20)], id="stride16"),
-    pytest.param(["BIGINT", "BIGINT UNSIGNED"],
-                 [(2, 0, 20), (-3, U64_MAX, 399), (-3, 0, 30), (-1, 5, 15), (2, 1, 21)],
-                 id="stride16-signed"),
-    pytest.param(["BIGINT UNSIGNED", "INT UNSIGNED"],
-                 [(1, 0, 10), (1, 4294967295, 11), (1, 7, 17), (2, 0, 20)], id="stride12"),
+    pytest.param(
+        ["BIGINT UNSIGNED", "BIGINT UNSIGNED"],
+        [(2, 1, 21), (1, U64_MAX, 1399), (1, 5, 15), (1, 0, 10), (2, 0, 20)],
+        id="stride16",
+    ),
+    pytest.param(
+        ["BIGINT", "BIGINT UNSIGNED"],
+        [(2, 0, 20), (-3, U64_MAX, 399), (-3, 0, 30), (-1, 5, 15), (2, 1, 21)],
+        id="stride16-signed",
+    ),
+    pytest.param(
+        ["BIGINT UNSIGNED", "INT UNSIGNED"], [(1, 0, 10), (1, 4294967295, 11), (1, 7, 17), (2, 0, 20)], id="stride12"
+    ),
     # Two rows agree on their first 16 bytes and differ only in `c`.
-    pytest.param(["BIGINT", "BIGINT UNSIGNED", "BIGINT UNSIGNED"],
-                 [(-3, 1, 1, 311), (-3, 1, 2, 312), (-3, U64_MAX, 0, 1399), (-3, 2, 1, 321), (2, 1, 1, 211)],
-                 id="stride24"),
+    pytest.param(
+        ["BIGINT", "BIGINT UNSIGNED", "BIGINT UNSIGNED"],
+        [(-3, 1, 1, 311), (-3, 1, 2, 312), (-3, U64_MAX, 0, 1399), (-3, 2, 1, 321), (2, 1, 1, 211)],
+        id="stride24",
+    ),
 ]
 
 
@@ -73,31 +81,34 @@ def test_an_earlier_key_column_dominates_a_later_one(client, types, seed):
     order names a row that does not exist, and the retraction is then dropped
     without an error.
     """
-    key = "abc"[:len(types)]
-    decls = [f"{c} {t} NOT NULL" for c, t in reversed(list(zip(key, types)))]
+    key = "abc"[: len(types)]
+    decls = [f"{c} {t} NOT NULL" for c, t in reversed(list(zip(key, types, strict=True)))]
     decls.insert(1, "payload BIGINT")
     client.execute_sql(
         f"CREATE TABLE t ({', '.join(decls)}, PRIMARY KEY ({', '.join(key)})); "
-        f"INSERT INTO t ({', '.join(key)}, payload) VALUES {values(seed)}")
+        f"INSERT INTO t ({', '.join(key)}, payload) VALUES {values(seed)}"
+    )
     assert bag(scanned(client, "t"), *key, "payload") == dict.fromkeys(seed, 1)
 
     def at(k):
-        return bag(rows(client, "SELECT payload FROM t WHERE "
-                        + " AND ".join(f"{c} = {v}" for c, v in zip(key, k))))
+        return bag(
+            rows(
+                client, "SELECT payload FROM t WHERE " + " AND ".join(f"{c} = {v}" for c, v in zip(key, k, strict=True))
+            )
+        )
 
     for *k, p in seed:
         assert at(k) == {(p,): 1}, k
     lo = min(r[0] for r in seed)
     group = sorted(r[:-1] for r in seed if r[0] == lo)
     assert at((*group[0][:-1], 99)) == {}
-    assert bag(rows(client, f"SELECT payload FROM t WHERE a = {lo} AND b > {group[0][1]}")) == \
-        {(r[-1],): 1 for r in seed if r[0] == lo and r[1] > group[0][1]}
+    assert bag(rows(client, f"SELECT payload FROM t WHERE a = {lo} AND b > {group[0][1]}")) == {
+        (r[-1],): 1 for r in seed if r[0] == lo and r[1] > group[0][1]
+    }
 
-    client.execute_sql(
-        "DELETE FROM t WHERE " + " AND ".join(f"{c} = {v}" for c, v in zip(key, group[-1])))
+    client.execute_sql("DELETE FROM t WHERE " + " AND ".join(f"{c} = {v}" for c, v in zip(key, group[-1], strict=True)))
     client.delete(*client.resolve_table("t"), [group[0]])
-    assert bag(scanned(client, "t"), *key, "payload") == \
-        {r: 1 for r in seed if r[:-1] not in (group[0], group[-1])}
+    assert bag(scanned(client, "t"), *key, "payload") == {r: 1 for r in seed if r[:-1] not in (group[0], group[-1])}
 
 
 # Rows no predicate below selects, so the index is the walk the store takes:
@@ -105,35 +116,49 @@ def test_an_earlier_key_column_dominates_a_later_one(client, types, seed):
 _PAD = 1000
 
 
-@pytest.mark.parametrize("pk_ddl,cols,keys,pad", [
-    pytest.param("a BIGINT UNSIGNED NOT NULL, b BIGINT UNSIGNED NOT NULL, "
-                 "c BIGINT UNSIGNED NOT NULL", "a, b, c",
-                 [(1, 1, 1), (1, 1, 2), (3, 4, 5)], lambda i: (10 + i, 0, 0), id="source-24"),
-    pytest.param("a UUID NOT NULL", "a",
-                 [("00000000-0000-0000-0000-000000000001",),
-                  ("00000000-0000-0000-0000-000000000002",),
-                  ("ffffffff-ffff-ffff-ffff-ffffffffffff",)],
-                 lambda i: (str(uuid.UUID(int=10 + i)),), id="source-16"),
-])
-def test_an_index_key_grows_with_its_sources_key_and_stays_exact(
-        client, pk_ddl, cols, keys, pad):
+@pytest.mark.parametrize(
+    "pk_ddl,cols,keys,pad",
+    [
+        pytest.param(
+            "a BIGINT UNSIGNED NOT NULL, b BIGINT UNSIGNED NOT NULL, c BIGINT UNSIGNED NOT NULL",
+            "a, b, c",
+            [(1, 1, 1), (1, 1, 2), (3, 4, 5)],
+            lambda i: (10 + i, 0, 0),
+            id="source-24",
+        ),
+        pytest.param(
+            "a UUID NOT NULL",
+            "a",
+            [
+                ("00000000-0000-0000-0000-000000000001",),
+                ("00000000-0000-0000-0000-000000000002",),
+                ("ffffffff-ffff-ffff-ffff-ffffffffffff",),
+            ],
+            lambda i: (str(uuid.UUID(int=10 + i)),),
+            id="source-16",
+        ),
+    ],
+)
+def test_an_index_key_grows_with_its_sources_key_and_stays_exact(client, pk_ddl, cols, keys, pad):
     """An index row is keyed by the indexed column followed by the whole source
     key, so its own key is 8 + the source's — 32 and 24 here, both past the
     packed-compare width. An index key truncated at the narrow width would fold
     the two rows sharing payload 100 into one entry and lose a row.
     """
     client.execute_sql(
-        f"CREATE TABLE src ({pk_ddl}, payload BIGINT NOT NULL, PRIMARY KEY ({cols})); "
-        "CREATE INDEX ON src (payload)")
+        f"CREATE TABLE src ({pk_ddl}, payload BIGINT NOT NULL, PRIMARY KEY ({cols})); CREATE INDEX ON src (payload)"
+    )
     # The first two rows share payload 100; the third carries 200.
-    insert(client, "src", [(*k, p) for k, p in zip(keys, [100, 100, 200])]
-           + [(*pad(i), 1000 + i) for i in range(_PAD)])
+    insert(
+        client,
+        "src",
+        [(*k, p) for k, p in zip(keys, [100, 100, 200], strict=True)] + [(*pad(i), 1000 + i) for i in range(_PAD)],
+    )
 
     q = f"SELECT {cols} FROM src WHERE payload = 100"
     assert access(client, q) == "index range on (payload)"
     assert bag(rows(client, q)) == {keys[0]: 1, keys[1]: 1}
-    assert bag(rows(client, f"SELECT {cols} FROM src WHERE payload = 200")) == \
-        {keys[2]: 1}
+    assert bag(rows(client, f"SELECT {cols} FROM src WHERE payload = 200")) == {keys[2]: 1}
 
 
 # ---------------------------------------------------------------------------
@@ -144,16 +169,24 @@ def test_an_index_key_grows_with_its_sources_key_and_stays_exact(
 # column's type, or between two of its values, must mean the same on both.
 # ---------------------------------------------------------------------------
 
-_OPS = [("=", operator.eq), ("<>", operator.ne), ("<", operator.lt),
-        ("<=", operator.le), (">", operator.gt), (">=", operator.ge)]
+_OPS = [
+    ("=", operator.eq),
+    ("<>", operator.ne),
+    ("<", operator.lt),
+    ("<=", operator.le),
+    (">", operator.gt),
+    (">=", operator.ge),
+]
 
 # (key type, keys, literals outside the type or between two of its values)
 _LITERALS = [
-    pytest.param("BIGINT UNSIGNED", [0, 1, 2**63, U64_MAX],
-                 ["-5", "-1", "0", str(U64_MAX), str(U64_MAX + 1)], id="u64-outside"),
+    pytest.param(
+        "BIGINT UNSIGNED", [0, 1, 2**63, U64_MAX], ["-5", "-1", "0", str(U64_MAX), str(U64_MAX + 1)], id="u64-outside"
+    ),
     pytest.param("BIGINT", [-2, -1, 0, 1, 2, 3], ["1.5", "-1.5"], id="i64-fraction"),
-    pytest.param("DECIMAL(6, 2)", [Decimal(i - 6) / 4 for i in range(12)],
-                 ["1.255", "-0.505", "1.25"], id="decimal-finer"),
+    pytest.param(
+        "DECIMAL(6, 2)", [Decimal(i - 6) / 4 for i in range(12)], ["1.255", "-0.505", "1.25"], id="decimal-finer"
+    ),
 ]
 
 
@@ -176,22 +209,26 @@ def test_a_literal_bounds_a_key_walk_as_it_bounds_the_filter(client, sql, keys, 
                 assert bag(rows(client, q)) == want, q
 
 
-@pytest.mark.parametrize("sql,vals", [
-    ("SMALLINT", [-32768, -1, 0, 1, 32767]),
-    ("INT", [-2147483648, -1, 0, 1, 2147483647]),
-    ("BIGINT UNSIGNED", [0, 1, 2**63, U64_MAX]),
-], ids=["i16", "i32", "u64"])
+@pytest.mark.parametrize(
+    "sql,vals",
+    [
+        ("SMALLINT", [-32768, -1, 0, 1, 32767]),
+        ("INT", [-2147483648, -1, 0, 1, 2147483647]),
+        ("BIGINT UNSIGNED", [0, 1, 2**63, U64_MAX]),
+    ],
+    ids=["i16", "i32", "u64"],
+)
 def test_a_unique_index_refuses_a_value_a_second_push_repeats(client, sql, vals):
     """An index key at each width enforces across pushes at both ends of its
     range and on both sides of its sign bit: each seeded value is refused under
     a new PK, and a value no row holds lands."""
     client.execute_sql(
-        f"CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, val {sql} NOT NULL); "
-        "CREATE UNIQUE INDEX ON t(val)")
+        f"CREATE TABLE t (pk BIGINT NOT NULL PRIMARY KEY, val {sql} NOT NULL); CREATE UNIQUE INDEX ON t(val)"
+    )
     seed = list(enumerate(vals))
     insert(client, "t", seed)
     for pk, val in seed:
-        with pytest.raises(gnitz.GnitzIntegrityError, match="Unique index violation on '[^']*' column 'val'"):
+        with pytest.raises(gnitz.GnitzIntegrityError, match=r"Unique index violation on '[^']*' column 'val'"):
             insert(client, "t", [(pk + 100, val)])
     insert(client, "t", [(200, 8)])
-    assert bag(scanned(client, "t")) == dict.fromkeys(seed + [(200, 8)], 1)
+    assert bag(scanned(client, "t")) == dict.fromkeys([*seed, (200, 8)], 1)
