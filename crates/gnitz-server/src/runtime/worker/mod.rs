@@ -20,6 +20,7 @@ use crate::runtime::mesh::Mesh;
 use crate::runtime::sal::{Apply, Inbound, Ingest, Read, SalReader};
 use crate::runtime::w2m::W2mWriter;
 use gnitz_foundation::fault::Switch;
+use gnitz_foundation::perf::Counter;
 use gnitz_foundation::posix_io::monotonic_ns;
 use gnitz_foundation::{gnitz_debug, gnitz_note};
 use gnitz_store::relation::{IndexClaim, RelationRegistry, Snapshot, upkeep_ns};
@@ -48,10 +49,20 @@ pub(super) struct WorkerProcess<'c> {
     /// How many polls an exchange wait spends on its part before it parks: zero
     /// unless this worker has a core of its own, where a spin holds off no peer.
     spins: u32,
-    /// `Some` when every `Tick` group logs a record of itself: the
-    /// nanoseconds this worker has spent in exchange waits, less its stores'
-    /// upkeep there.
-    waited_ns: Option<u64>,
+    /// `Some` when every `Tick` group logs a record of itself.
+    tick_record: Option<TickRecord>,
+}
+
+/// What a worker that records its ticks has spent in exchange waits, which a
+/// tick's record subtracts from what the tick took.
+struct TickRecord {
+    /// This thread's user-mode instructions since the worker began.
+    instructions: Counter,
+    /// Nanoseconds spent in exchange waits, less the stores' upkeep there.
+    waited_ns: u64,
+    /// Instructions retired in exchange waits: spin polls, and the SAL groups
+    /// served there.
+    waited_instructions: u64,
 }
 
 /// `GNITZ_TICK_RECORD` (default off): every worker logs a record of each
@@ -84,7 +95,11 @@ impl<'c> WorkerProcess<'c> {
             snapshots: FxHashMap::default(),
             seals_ahead: false,
             spins: if pinned { SPINS_BEFORE_PARK } else { 0 },
-            waited_ns: records_ticks.then_some(0),
+            tick_record: records_ticks.then(|| TickRecord {
+                instructions: Counter::instructions_running(),
+                waited_ns: 0,
+                waited_instructions: 0,
+            }),
         }
     }
 
@@ -138,20 +153,29 @@ impl<'c> WorkerProcess<'c> {
 
     /// Run a `Tick` group: each source's tick, in the group's order. A
     /// recorded group then logs when it ran on this worker, how long it spent
-    /// in exchange waits apart from upkeep, and how long its stores' upkeep
-    /// took.
+    /// in exchange waits apart from upkeep, how long its stores' upkeep took,
+    /// and the user-mode instructions this thread retired running it outside
+    /// exchange waits.
     fn tick_group(&mut self, first_round: u64, tids: &[u64]) -> Result<(), String> {
-        let start = self.waited_ns.map(|waited| (monotonic_ns(), waited, upkeep_ns()));
+        let start = (self.tick_record.as_ref()).map(|r| {
+            (
+                monotonic_ns(),
+                r.waited_ns,
+                upkeep_ns(),
+                r.instructions.total() - r.waited_instructions,
+            )
+        });
         let ran = (0..tids.len()).try_for_each(|i| {
             self.seals_ahead = i + 1 < tids.len();
             crate::query::tick(self, tids[i], first_round + i as u64)
         });
-        if let (Some((began, waited, upkept)), Some(now_waited)) = (start, self.waited_ns) {
+        if let (Some((began, waited, upkept, instructions)), Some(r)) = (start, &self.tick_record) {
             gnitz_note!(
-                "tick {first_round} began {began} ended {} waited {} upkeep {}",
+                "tick {first_round} began {began} ended {} waited {} upkeep {} instr {}",
                 monotonic_ns(),
-                now_waited - waited,
+                r.waited_ns - waited,
                 upkeep_ns() - upkept,
+                r.instructions.total() - r.waited_instructions - instructions,
             );
         }
         ran
@@ -245,7 +269,8 @@ impl DriveHost for WorkerProcess<'_> {
     /// Publish `lanes` as this worker's rounds — one, or as few as hold them —
     /// and wait out every part of each, serving the SAL and sending owed reply
     /// frames meanwhile. A recorded wait counts its time but for the upkeep of
-    /// the pushes it served, which a tick's record counts as upkeep.
+    /// the pushes it served, which a tick's record counts as upkeep, and every
+    /// instruction it retired.
     fn exchange<'b>(
         &mut self,
         mut lanes: impl ExactSizeIterator<Item = Lane<'b>>,
@@ -256,10 +281,11 @@ impl DriveHost for WorkerProcess<'_> {
         while lanes.len() > 0 {
             let mut round = self.mesh.open(lanes.by_ref().take(max), drained);
             all &= loop {
-                let start = self.waited_ns.map(|_| monotonic_ns() - upkeep_ns());
+                let start = (self.tick_record.as_ref()).map(|r| (monotonic_ns() - upkeep_ns(), r.instructions.total()));
                 self.turn();
-                if let (Some(start), Some(waited)) = (start, &mut self.waited_ns) {
-                    *waited += monotonic_ns() - upkeep_ns() - start;
+                if let (Some((ns, instructions)), Some(r)) = (start, &mut self.tick_record) {
+                    r.waited_ns += monotonic_ns() - upkeep_ns() - ns;
+                    r.waited_instructions += r.instructions.total() - instructions;
                 }
                 if let Some(drained) = self.mesh.step(&mut round, gathered) {
                     break drained;

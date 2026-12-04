@@ -9,7 +9,9 @@ record: each layer perturbs what it observes.
     writes   every shard byte each store wrote, and the part a manifest published
     ticks    where the workers' time went, tick by tick: computing, in
              exchange waits, outside its own part of a tick, and no tick at all;
-             the least a slower worker accounts for; and store upkeep
+             the least a slower worker accounts for; store upkeep; and the
+             instructions of each tick's busiest worker, the critical path in a
+             count no other load on the machine moves
 
 `ticks` reads the record each worker logs of every tick under
 `GNITZ_TICK_RECORD`.
@@ -376,18 +378,18 @@ def phase_finder(phases):
     return phase_at
 
 
-_TICK = re.compile(r"tick (\d+) began (\d+) ended (\d+) waited (\d+) upkeep (\d+)$")
+_TICK = re.compile(r"tick (\d+)((?: \w+ \d+)+)$")
 
 
 def tick_records(worker_logs):
-    """Every tick one boot's `worker_logs` record, as each worker's
-    `[began, ended, waited, upkeep]` of it."""
+    """Every tick one boot's `worker_logs` record, as each worker's fields of
+    it by name: `began`, `ended`, `waited`, `upkeep`, `instr`."""
     by_round = defaultdict(list)
     for text in worker_logs:
         for line in text.splitlines():
             if m := _TICK.search(line):
-                rnd, *ns = map(int, m.groups())
-                by_round[rnd].append(ns)
+                words = m[2].split()
+                by_round[int(m[1])].append(dict(zip(words[::2], map(int, words[1::2]))))
     return list(by_round.values())
 
 
@@ -398,29 +400,34 @@ def tick_report(ticks, phases):
     before that part starts and after it ends. Of the time not computed, at
     least the difference to the slowest worker's compute is spent on a slower
     worker: the tick's whole compute, not each exchange's, so a different
-    worker slowest at each exchange hides some."""
+    worker slowest at each exchange hides some. A worker's instructions count
+    its own thread outside exchange waits; the most any worker retired,
+    summed over ticks, is the critical path the barriers make every worker
+    wait out."""
     phase_at, by_name = phase_finder(phases), defaultdict(list)
     for t in ticks:
-        by_name[phase_at(min(r[0] for r in t) / 1e9)].append(t)
+        by_name[phase_at(min(r["began"] for r in t) / 1e9)].append(t)
     by_phase, data = {}, {}
     for p in phases:
         if not (ticks := by_name[p["name"]]):
             continue
         workers = max(len(t) for t in ticks)
         whole = workers * p["wall_s"] * 1e9
-        computing = waited = outside = slower = slower_bare = upkeep = 0
+        computing = waited = outside = slower = slower_bare = upkeep = critical = instructions = 0
         spans = []
         for t in ticks:
-            span = max(r[1] for r in t) - min(r[0] for r in t)
-            c = [ended - began - w for began, ended, w, _ in t]
-            bare = [ci - r[3] for ci, r in zip(c, t)]
+            span = max(r["ended"] for r in t) - min(r["began"] for r in t)
+            c = [r["ended"] - r["began"] - r["waited"] for r in t]
+            bare = [ci - r["upkeep"] for ci, r in zip(c, t)]
             spans.append(span)
             computing += sum(c)
-            waited += sum(r[2] for r in t)
-            outside += sum(span - (r[1] - r[0]) for r in t)
+            waited += sum(r["waited"] for r in t)
+            outside += sum(span - (r["ended"] - r["began"]) for r in t)
             slower += len(t) * max(c) - sum(c)
             slower_bare += len(t) * max(bare) - sum(bare)
-            upkeep += sum(r[3] for r in t)
+            upkeep += sum(r["upkeep"] for r in t)
+            critical += max(r["instr"] for r in t)
+            instructions += sum(r["instr"] for r in t)
         spans.sort()
         share = {"computing": computing / whole, "in exchange waits": waited / whole,
                  "outside its part": outside / whole,
@@ -432,9 +439,12 @@ def tick_report(ticks, phases):
             + f"; on a slower worker at least {slower / whole:.0%}",
             f"store upkeep: {upkeep / whole:.0%} of worker time; without it, a slower worker would account "
             f"for at least {slower_bare / whole:.0%}",
+            f"tick instructions per row: on each tick's busiest worker {critical / max(p['rows'], 1):,.0f}, "
+            f"on all workers {instructions / max(p['rows'], 1):,.0f}",
         ]
         data[p["name"]] = {"ticks": len(ticks), **share, "slower worker": slower / whole,
-                           "upkeep": upkeep / whole, "slower worker without upkeep": slower_bare / whole}
+                           "upkeep": upkeep / whole, "slower worker without upkeep": slower_bare / whole,
+                           "busiest worker instructions": critical, "tick instructions": instructions}
     return {"by_phase": by_phase, "data": data, "files": []}
 
 

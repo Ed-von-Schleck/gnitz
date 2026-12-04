@@ -16,7 +16,7 @@ struct PerfEventAttr {
     sample_period: u64,
     sample_type: u64,
     read_format: u64,
-    /// Bit 0 `disabled`, bit 5 `exclude_kernel`, bit 6 `exclude_hv`.
+    /// Bit 0 `disabled`, bit 2 `pinned`, bit 5 `exclude_kernel`, bit 6 `exclude_hv`.
     flags: u64,
     wakeup_events: u32,
     bp_type: u32,
@@ -30,6 +30,7 @@ const PERF_COUNT_HW_CPU_CYCLES: u64 = 0;
 const PERF_COUNT_HW_INSTRUCTIONS: u64 = 1;
 const PERF_COUNT_HW_BRANCH_MISSES: u64 = 5;
 const FLAG_DISABLED: u64 = 1 << 0;
+const FLAG_PINNED: u64 = 1 << 2;
 const FLAG_EXCLUDE_KERNEL: u64 = 1 << 5;
 const FLAG_EXCLUDE_HV: u64 = 1 << 6;
 const FORMAT_TOTAL_TIME_ENABLED: u64 = 1 << 0;
@@ -81,6 +82,11 @@ pub struct Counters<const N: usize> {
 impl<const N: usize> Counters<N> {
     /// Panics where the kernel refuses an event.
     pub fn open(events: [Event; N]) -> Self {
+        Self::open_with(events, FLAG_DISABLED)
+    }
+
+    /// The group, its leader opened with `leader_flags`.
+    fn open_with(events: [Event; N], leader_flags: u64) -> Self {
         const { assert!(N > 0, "a group has a leader") };
         let mut leader = -1;
         let fds = events.map(|e| {
@@ -89,8 +95,8 @@ impl<const N: usize> Counters<N> {
                 size: std::mem::size_of::<PerfEventAttr>() as u32,
                 config: e.config,
                 read_format: FORMAT_GROUP | FORMAT_TOTAL_TIME_ENABLED | FORMAT_TOTAL_TIME_RUNNING,
-                // Only the leader starts disabled: a member follows its leader.
-                flags: (if leader < 0 { FLAG_DISABLED } else { 0 })
+                // Only the leader is disabled or pinned: a member follows its leader.
+                flags: (if leader < 0 { leader_flags } else { 0 })
                     | (if e.kernel { 0 } else { FLAG_EXCLUDE_KERNEL })
                     | FLAG_EXCLUDE_HV,
                 ..Default::default()
@@ -111,10 +117,7 @@ impl<const N: usize> Counters<N> {
     ///
     /// # Panics
     ///
-    /// Where the group was not counting for the whole of every window it was
-    /// enabled for — the kernel multiplexed it with other events, or the
-    /// thread ran on a core the events do not cover — since its counts would
-    /// then be partial.
+    /// As [`Self::read`] does.
     pub fn measure<T>(&self, f: impl FnOnce() -> T) -> (T, [u64; N]) {
         let fd = self.fds[0].as_raw_fd();
         unsafe {
@@ -123,6 +126,18 @@ impl<const N: usize> Counters<N> {
         }
         let out = f();
         unsafe { libc::ioctl(fd, IOC_DISABLE, IOC_FLAG_GROUP) };
+        (out, self.read())
+    }
+
+    /// The counts since the last reset.
+    ///
+    /// # Panics
+    ///
+    /// Where the group was not counting for the whole of every window it was
+    /// enabled for — the kernel multiplexed it with other events, or the
+    /// thread ran on a core the events do not cover — since its counts would
+    /// then be partial.
+    fn read(&self) -> [u64; N] {
         // `{ nr, time_enabled, time_running, value[nr] }`. The times add up
         // over every window and only advance in one, so they stay equal while
         // each window counted throughout.
@@ -130,7 +145,7 @@ impl<const N: usize> Counters<N> {
         (&self.fds[0]).read_exact(&mut buf).expect("read the perf counters");
         let word = |i: usize| u64::from_ne_bytes(buf[8 * i..8 * i + 8].try_into().unwrap());
         assert_eq!(word(1), word(2), "the perf counters ran for part of their window");
-        (out, std::array::from_fn(|i| word(3 + i)))
+        std::array::from_fn(|i| word(3 + i))
     }
 }
 
@@ -148,6 +163,19 @@ impl Counter {
     pub fn measure<T>(&self, f: impl FnOnce() -> T) -> (T, u64) {
         let (out, [n]) = self.0.measure(f);
         (out, n)
+    }
+
+    /// Counting from now on, for [`Self::total`], and pinned: the kernel
+    /// schedules it ahead of every unpinned perf user on the core, so it stays
+    /// exact beside them.
+    pub fn instructions_running() -> Self {
+        Counter(Counters::open_with([Event::INSTRUCTIONS], FLAG_PINNED))
+    }
+
+    /// The instructions this thread has retired since the counter was opened
+    /// by [`Self::instructions_running`]. Panics as [`Counters::measure`] does.
+    pub fn total(&self) -> u64 {
+        self.0.read()[0]
     }
 }
 
