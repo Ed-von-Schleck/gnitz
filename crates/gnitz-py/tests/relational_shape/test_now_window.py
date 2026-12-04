@@ -7,9 +7,10 @@ below are seconds wide.
 """
 
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import gnitz
+import pytest
 from _read import bag, rows
 from _serverproc import MULTI
 
@@ -85,7 +86,7 @@ def test_rows_leave_and_enter_as_the_clock_moves(own_server):
 
         clock = rows(c, "SELECT * FROM _system.clock")
         assert len(clock) == 1 and clock[0]._weight == 1
-        assert abs(clock[0].now.replace(tzinfo=UTC).timestamp() - time.time()) < 5
+        assert clock[0].now.replace(tzinfo=UTC) == pytest.approx(datetime.now(UTC), abs=timedelta(seconds=5))
 
 
 def test_a_view_over_the_clock_is_rebuilt_at_boot(own_server):
