@@ -25,8 +25,9 @@ use gnitz_wire::{MAX_FRAME_PAYLOAD, WireFault, WireStatus};
 use gnitz_zset::repr::MemBatch;
 use gnitz_zset::schema::decode_schema_record;
 
-/// The directory under the data directory that holds the history and segments.
-const DIR: &str = "repl";
+/// The directory under the data directory that holds what replication keeps:
+/// the history and segments here, and a follower's lineage.
+pub(crate) const DIR: &str = "repl";
 const HISTORY: &str = "history";
 
 /// The refusal of a replication position this server does not hold: dropped
@@ -35,10 +36,17 @@ pub(crate) fn expired(text: String) -> WireFault {
     WireFault { status: WireStatus::ReplExpired, text }
 }
 
+/// The refusal of a position this server may yet apply as far as: asked
+/// again, it may answer.
+pub(crate) fn behind(text: String) -> WireFault {
+    WireFault { status: WireStatus::ReplBehind, text }
+}
+
 /// The retention of one data directory.
 pub(crate) struct Retention {
     dir: PathBuf,
-    /// The bytes of segments kept at most; the newest is kept whatever its size.
+    /// The bytes of segments kept at most; the newest that holds a zone is kept
+    /// whatever its size.
     budget: u64,
     history: u64,
     /// Every segment, oldest first.
@@ -92,6 +100,40 @@ impl Retention {
         self.history
     }
 
+    /// `data_dir`'s history, `None` where none was minted: what [`Self::open`]
+    /// reads, without minting one.
+    pub(crate) fn stored_history(data_dir: &str) -> Result<Option<u64>, String> {
+        read_history(&Path::new(data_dir).join(DIR).join(HISTORY))
+    }
+
+    /// Whether epoch `epoch` is kept.
+    pub(super) fn keeps(&self, epoch: u32) -> bool {
+        self.segments.borrow().iter().any(|s| s.epoch == epoch)
+    }
+
+    /// The oldest epoch kept, `None` while none is.
+    pub(crate) fn first_epoch(&self) -> Option<u32> {
+        self.segments.borrow().first().map(|s| s.epoch)
+    }
+
+    /// Give up `data_dir`'s history and every epoch kept under it: the next
+    /// [`Self::open`] mints another. What a server whose log drops zones it
+    /// already committed does, since a follower may hold them.
+    pub(crate) fn forget(data_dir: &str) -> Result<(), String> {
+        let dir = Path::new(data_dir).join(DIR);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return Ok(());
+        };
+        for entry in entries {
+            let path = entry.map_err(|e| format!("read '{}': {e}", dir.display()))?.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            if name == HISTORY || name.ends_with(".seg") {
+                std::fs::remove_file(&path).map_err(|e| format!("remove '{}': {e}", path.display()))?;
+            }
+        }
+        posix_io::fsync_dir(&dir).map_err(|e| format!("sync '{}': {e}", dir.display()))
+    }
+
     fn segment_path(&self, epoch: u32) -> PathBuf {
         self.dir.join(segment_name(epoch))
     }
@@ -116,7 +158,9 @@ impl Retention {
         segments.push(Segment::new(epoch, end));
         segments.sort_unstable_by_key(|s| s.epoch);
         let mut total: u64 = segments.iter().map(|s| s.size).sum();
-        while total > self.budget && segments.len() > 1 {
+        // The newest epoch holding a zone is kept whatever its size: a
+        // follower resumes from its last zone, whatever empty epochs follow.
+        while total > self.budget && segments[1..].iter().any(|s| s.size > 0) {
             let Segment { epoch: e, size, .. } = segments.remove(0);
             if let Err(err) = std::fs::remove_file(self.segment_path(e)) {
                 gnitz_warn!("replication: dropping epoch {e} failed: {err}");
@@ -129,11 +173,10 @@ impl Retention {
     /// Every kept epoch from `first` on, oldest first, each mapped; `None` for
     /// an empty one. Expired when `first` itself is not kept.
     pub(super) fn mapped_from(&self, first: u32) -> Result<Vec<(u32, Mapped)>, WireFault> {
-        let segments = self.segments.borrow();
-        if !segments.iter().any(|s| s.epoch == first) {
+        if !self.keeps(first) {
             return Err(expired(format!("epoch {first} of the log is no longer kept")));
         }
-        (segments.iter())
+        (self.segments.borrow().iter())
             .filter(|s| s.epoch >= first)
             .map(|s| {
                 if let Some(mapped) = s.mapped.get() {
@@ -155,20 +198,24 @@ fn segment_name(epoch: u32) -> std::ffi::OsString {
 /// The history in `path`, minted there if there is none. Never 0, which is
 /// the history of no position.
 fn read_or_mint_history(path: &Path) -> Result<u64, String> {
+    if let Some(history) = read_history(path)? {
+        return Ok(history);
+    }
+    let mut bytes = [0u8; 8];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes)
+        .map_err(|_| "no randomness for a replication history".to_string())?;
+    bytes[0] |= 1;
+    posix_io::write_file_durable(path, &bytes, 0o644).map_err(|e| format!("write '{}': {e}", path.display()))?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+/// The history at `path`, `None` where none was minted.
+fn read_history(path: &Path) -> Result<Option<u64>, String> {
     match std::fs::read(path) {
-        Ok(bytes) => bytes
-            .try_into()
-            .map(u64::from_le_bytes)
+        Ok(bytes) => (bytes.try_into())
+            .map(|bytes| Some(u64::from_le_bytes(bytes)))
             .map_err(|_| format!("'{}' is not a replication history", path.display())),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let mut bytes = [0u8; 8];
-            ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes)
-                .map_err(|_| "no randomness for a replication history".to_string())?;
-            bytes[0] |= 1;
-            posix_io::write_file_durable(path, &bytes, 0o644)
-                .map_err(|e| format!("write '{}': {e}", path.display()))?;
-            Ok(u64::from_le_bytes(bytes))
-        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("read '{}': {e}", path.display())),
     }
 }

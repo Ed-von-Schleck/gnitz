@@ -31,7 +31,7 @@ fn replicated() -> TableProps {
 /// the master's recovery and then the worker's, with no fork between them.
 fn boot(dir: &str, slot: Slot, log: &SalWriter) -> CatalogEngine {
     let mut tail = CommittedTail::read(*log.log()).unwrap();
-    let mut engine = master_pre_fork_recovery(dir, slot.of, Default::default(), &mut tail).unwrap();
+    let (mut engine, _) = master_pre_fork_recovery(dir, slot.of, Default::default(), &mut tail).unwrap();
     worker_boot_recovery(&mut engine, &tail, slot).unwrap();
     engine
 }
@@ -160,7 +160,7 @@ fn a_tail_lands_above_the_cut_of_a_scanned_table() {
     let kept = engine.create_table("public.kept", &u64_i64_cols(), &[0]).unwrap();
     let rejected = engine.create_table("public.rejected", &u64_i64_cols(), &[0]).unwrap();
     register_identity_view(&mut engine, kept, "v_kept", &u64_i64_cols());
-    let g = engine.advance_durable_generation().unwrap();
+    let g = engine.advance_durable_generation(0).unwrap();
     engine.flush_ephemeral_round(g).unwrap();
     // Created after the checkpoint, so the boot rebuilds it.
     let v_rejected = register_identity_view(&mut engine, rejected, "v_rejected", &u64_i64_cols());

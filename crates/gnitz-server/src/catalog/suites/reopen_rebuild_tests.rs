@@ -162,7 +162,7 @@ fn checkpointed_table_with_index(dir: &str) -> (u64, u64) {
     let mut engine = CatalogEngine::open(dir, 1).unwrap();
     let tid = base_with_index(&mut engine);
 
-    let g = engine.advance_durable_generation().unwrap();
+    let g = engine.advance_durable_generation(0).unwrap();
 
     // The index is the only rederived store this table owns, so the ephemeral
     // round publishes exactly it.
@@ -242,7 +242,7 @@ fn checkpointed_traced_view(dir: &str) -> (u64, u64) {
 
     let vid = traced_view(&mut engine, tid, "v_traced", &cols);
 
-    let g = engine.advance_durable_generation().unwrap();
+    let g = engine.advance_durable_generation(0).unwrap();
     engine.flush_ephemeral_round(g).unwrap();
 
     engine.close();
@@ -290,7 +290,7 @@ fn an_unrun_view_checkpoints_its_traces_and_resumes() {
         !engine.dag.state_opened(vid),
         "traces already at the round's generation stay closed"
     );
-    let g2 = engine.advance_durable_generation().unwrap();
+    let g2 = engine.advance_durable_generation(0).unwrap();
     engine.flush_ephemeral_round(g2).unwrap();
     assert!(engine.dag.state_opened(vid), "a moved generation restamps the traces");
     engine.close();
@@ -375,7 +375,7 @@ fn a_chain_resumes_or_rebuilds_as_one() {
         "a tick passes through it"
     );
 
-    let g = engine.advance_durable_generation().unwrap();
+    let g = engine.advance_durable_generation(0).unwrap();
     engine.flush_ephemeral_round(g).unwrap();
     engine.close();
 
@@ -461,7 +461,7 @@ fn a_rebuilt_chain_takes_its_owners_dependents() {
     let (seg, top) = register_chain(&mut engine, &traced_circuit(tid, &cols), &cols, identity, &cols);
     let over_top = register_identity_view(&mut engine, top, "over_top", &cols);
     backfill_set(&mut engine, &[seg, top, over_top]);
-    let g = engine.advance_durable_generation().unwrap();
+    let g = engine.advance_durable_generation(0).unwrap();
     engine.flush_ephemeral_round(g).unwrap();
     engine.close();
 

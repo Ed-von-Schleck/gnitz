@@ -195,6 +195,7 @@ fn walk_frame(root: &[u8], frame: &[u8], ctrl: DecodedControl, anatomy: &mut Ana
         | ClientVerb::ReplOpen
         | ClientVerb::ReplStatus
         | ClientVerb::Promote
+        | ClientVerb::ReplJoin
         | ClientVerb::Backup
         | ClientVerb::DeltaPoll
         | ClientVerb::ScanMulti => None,

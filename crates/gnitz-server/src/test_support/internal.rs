@@ -488,7 +488,8 @@ impl CatalogEngine {
     /// without `close` is a crash.
     pub(crate) fn close(mut self) {
         let _ = self.registry.checkpoint_base();
-        let _ = self.flush_all_system_tables();
+        let floor = self.stored_floor();
+        let _ = self.flush_all_system_tables(floor);
     }
 
     /// Build a table directly in the catalog: allocate the id, then apply its

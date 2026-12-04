@@ -146,6 +146,14 @@ pub fn relation_dir(base_dir: &str, id: u64) -> String {
     format!("{}/{id}", relations_dir(base_dir))
 }
 
+/// The checkpoint mark of the manifest a system family's store published —
+/// its store is its relation directory — read without opening the store;
+/// `None` where none was published.
+pub fn stored_mark(base_dir: &str, id: u64) -> Result<Option<u64>, String> {
+    let dir = relation_dir(base_dir, id);
+    crate::storage::read_mark(&dir).map_err(|e| format!("read the manifest of '{dir}': {e}"))
+}
+
 /// The relation id `name` denotes, or `None` unless [`relation_dir`] gives that
 /// id exactly this name.
 pub(super) fn parse_relation_dir_name(name: &str) -> Option<u64> {

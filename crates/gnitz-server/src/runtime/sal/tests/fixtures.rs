@@ -209,6 +209,18 @@ impl SalWriter {
         self.commit_zone(&groups)
     }
 
+    /// A committed zone of one control-only `Push` group per target carrying
+    /// `origin`, as a follower lays out a zone it replicates: its LSN.
+    pub(crate) fn replicated_zone(&self, targets: &[u64], origin: u64) -> u64 {
+        let mut excl = self.excl();
+        let mut scope = excl.begin();
+        scope.set_origin(origin);
+        for &tid in targets {
+            scope.write(&control_push(tid), true).expect("group fits");
+        }
+        scope.commit().expect("the zone was open")
+    }
+
     /// A committed zone of one `Push` group per target, every worker sent its
     /// own payload of [`zone_rows`].
     pub(crate) fn push_zone(&self, targets: &[u64]) -> (u64, Vec<u64>) {

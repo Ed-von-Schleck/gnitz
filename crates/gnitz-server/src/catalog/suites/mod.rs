@@ -237,7 +237,7 @@ fn assert_unreplayed_source_rebuilds_at_reopen(mut engine: CatalogEngine, source
     // The generation advanced the way a boot advances it, then every view's
     // output store published through an ephemeral round at
     // that generation — a completed checkpoint.
-    let g = engine.advance_durable_generation().unwrap();
+    let g = engine.advance_durable_generation(0).unwrap();
     engine.registry.checkpoint_ephemeral([], g, |_| true).unwrap();
     engine.close();
 
@@ -265,7 +265,7 @@ fn assert_round_publishes_nothing_reaching(mut engine: CatalogEngine, source: u6
     let downstream = traced_view(&mut engine, direct, "v_downstream", source_cols);
     let over_table = traced_view(&mut engine, tid, "v_table", &cols);
 
-    let g = engine.advance_durable_generation().unwrap();
+    let g = engine.advance_durable_generation(0).unwrap();
     engine.flush_ephemeral_round(g).unwrap();
 
     assert_eq!(published_children(dir, direct), Vec::<String>::new());

@@ -179,6 +179,12 @@ fn read(dir: &str) -> Result<Option<Manifest>, StorageError> {
     }
 }
 
+/// The checkpoint mark of `dir`'s manifest, read without opening its store;
+/// `None` where none was published.
+pub(crate) fn read_mark(dir: &str) -> Result<Option<u64>, StorageError> {
+    Ok(read(dir)?.map(|m| m.checkpoint_mark))
+}
+
 /// [`read`], with damage read as absence: only a failed read is an error.
 pub(crate) fn read_intact(dir: &str) -> Result<Option<Manifest>, StorageError> {
     match read(dir) {

@@ -474,6 +474,12 @@ wire_enum! {
         ReplStatus = 20,
         /// Stop following: from the ACK on, a follower takes writes.
         Promote = 21,
+        /// Where a server whose last zone is `arg1` of history `arg0` stands in
+        /// this server's log, answered with the [`crate::repl::ReplJoined`]
+        /// that says so. Refused [`WireStatus::ReplExpired`] where this log
+        /// holds no such point, and [`WireStatus::ReplBehind`] while this
+        /// server has not yet applied that far of the history it follows.
+        ReplJoin = 22,
     }
 }
 
@@ -502,7 +508,8 @@ impl ClientVerb {
             | ClientVerb::SnapshotClose
             | ClientVerb::ReplOpen
             | ClientVerb::ReplStatus
-            | ClientVerb::Promote => ([Never, Never], None),
+            | ClientVerb::Promote
+            | ClientVerb::ReplJoin => ([Never, Never], None),
         }
     }
 }
@@ -657,6 +664,9 @@ wire_enum! {
         /// A replication position the server no longer retains, or one of
         /// another history: the follower bootstraps again.
         ReplExpired = 10,
+        /// A server asked where another stands in its log has not applied as
+        /// far of the history it follows as the other has: ask again.
+        ReplBehind = 11,
     }
 }
 

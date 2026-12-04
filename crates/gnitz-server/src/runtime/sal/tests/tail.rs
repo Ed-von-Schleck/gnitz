@@ -430,3 +430,50 @@ fn a_zone_member_that_is_no_ingest_fails_the_replay() {
         assert!(tail.ingests().next().is_some_and(|g| g.is_err()), "{case}");
     }
 }
+
+// -----------------------------------------------------------------------
+// Origins and a replay limit
+// -----------------------------------------------------------------------
+
+/// A limit drops every zone past it, as if it had never closed: the zones up
+/// to the last at or below it are replayed.
+#[test]
+fn a_replay_limit_ends_the_tail_at_the_last_zone_below_it() {
+    let w = test_log(SIZE, NW, 1);
+    let (first, _) = w.zone(&[16]);
+    let (second, _) = w.zone(&[17]);
+    w.zone(&[18]);
+    for (limit, targets) in [(second, vec![16, 17]), (second + 8, vec![16, 17]), (first, vec![16])] {
+        let mut tail = CommittedTail::read(*w.log()).unwrap();
+        tail.limit_to(limit);
+        assert_eq!(
+            tail.groups().map(|m| m.head.request.target_id).collect::<Vec<_>>(),
+            targets
+        );
+    }
+    let mut tail = CommittedTail::read(*w.log()).unwrap();
+    tail.limit_to(tail.start());
+    assert_eq!((tail.groups().count(), tail.last_zone()), (0, None));
+}
+
+/// Each zone the tail closes carries its origin, a zone of the server's own
+/// none; the origin a boot goes on from is the last past the lineage's base.
+#[test]
+fn a_tails_zones_carry_their_origins() {
+    let w = test_log(SIZE, NW, 1);
+    let first = w.replicated_zone(&[16], 10);
+    let base = w.position();
+    let (own, _) = w.zone(&[17]);
+    let third = w.replicated_zone(&[18], 30);
+    let tail = CommittedTail::read(*w.log()).unwrap();
+    assert_eq!(tail.zones().collect::<Vec<_>>(), [(first, 10), (own, 0), (third, 30)]);
+    assert_eq!(tail.last_zone(), Some(third));
+    assert_eq!(tail.origin_after(0), 30);
+    assert_eq!(tail.origin_after(third), 0);
+    let tail = {
+        let mut tail = tail;
+        tail.limit_to(base);
+        tail
+    };
+    assert_eq!(tail.origin_after(0), 10);
+}

@@ -329,9 +329,19 @@ class ServerProc:
         `extra_env` applies to *this boot only*, which is what a fault injected
         for one boot and then recovered from needs; put configuration that must
         survive a reboot in `self.extra_env` instead."""
+        return self.spawn(workers=workers, extra_env=extra_env).await_ready(timeout)
+
+    def spawn(self, *, workers=None, extra_env=None, extra_args=()):
+        """Spawn without waiting for the server to be ready, as `start` does
+        otherwise; `await_ready` waits. Spawned from the thread that started the
+        test, which the server outlives only as long as that thread lives."""
         if workers is not None:
             self.workers = workers
-        self.proc = self._popen(extra_env)
+        self.proc = self._popen(extra_env, extra_args)
+        return self
+
+    def await_ready(self, timeout=10.0):
+        """Wait until the spawned server declares itself ready. Returns self."""
         try:
             await_log(self.proc, self.log_text, gnitz._native.READY_LINE, timeout)
         except TimeoutError as e:
@@ -348,9 +358,7 @@ class ServerProc:
         master's log or a worker's — so a boot that died of anything else fails.
         `extra_args` follow the arguments every boot gets, so a flag given there
         replaces its default."""
-        if workers is not None:
-            self.workers = workers
-        self.proc = self._popen(extra_env, extra_args)
+        self.spawn(workers=workers, extra_env=extra_env, extra_args=extra_args)
         deadline = time.time() + timeout
         while time.time() < deadline:
             rc = self.proc.poll()

@@ -144,19 +144,19 @@ fn test_boot_generation_advance_monotonic() {
     {
         let mut engine = CatalogEngine::open(dir, 1).unwrap();
         let fresh = engine.durable_generation();
-        assert_eq!(engine.advance_durable_generation().unwrap(), fresh + 1);
-        assert_eq!(engine.advance_durable_generation().unwrap(), fresh + 2);
+        assert_eq!(engine.advance_durable_generation(0).unwrap(), fresh + 1);
+        assert_eq!(engine.advance_durable_generation(0).unwrap(), fresh + 2);
         engine.close();
     }
     let recovered = {
         let mut engine = CatalogEngine::open(dir, 1).unwrap();
         let recovered = engine.durable_generation();
-        assert_eq!(engine.advance_durable_generation().unwrap(), recovered + 1);
+        assert_eq!(engine.advance_durable_generation(0).unwrap(), recovered + 1);
         assert_eq!(
             engine.boot.resume_at, recovered,
             "the resume point stays the recovered generation"
         );
-        assert_eq!(engine.advance_durable_generation().unwrap(), recovered + 2);
+        assert_eq!(engine.advance_durable_generation(0).unwrap(), recovered + 2);
         engine.close();
         recovered
     };
@@ -176,7 +176,7 @@ fn a_flush_ahead_of_a_base_round_advances_the_generation_iff_pushes() {
         let user_seq = engine.create_serial_table("public.t").unwrap();
         let generation = engine.durable_generation();
         reserve(&mut engine, user_seq, 64).unwrap();
-        engine.flush_ahead_of_base_round(false).unwrap();
+        engine.flush_ahead_of_base_round(false, 0).unwrap();
         assert_eq!(engine.durable_generation(), generation);
         // Crash semantics: no `close()`, so only what the flush wrote survives.
         drop(engine);
@@ -187,7 +187,7 @@ fn a_flush_ahead_of_a_base_round_advances_the_generation_iff_pushes() {
         assert_eq!(engine.durable_generation(), generation);
         assert_eq!(engine.sequence_value(user_seq), Some(64));
         reserve(&mut engine, user_seq, 64).unwrap();
-        engine.flush_ahead_of_base_round(true).unwrap();
+        engine.flush_ahead_of_base_round(true, 0).unwrap();
         assert_eq!(engine.durable_generation(), generation + 1);
         drop(engine);
     }
@@ -209,7 +209,7 @@ fn a_dropped_relations_id_is_not_handed_out_again() {
         let mut engine = CatalogEngine::open(dir, 1).unwrap();
         tid = engine.create_table("public.dropped", &cols, &[0]).unwrap();
         engine.submit_retraction(SysFamily::Table, tid).unwrap();
-        engine.flush_all_system_tables().unwrap();
+        engine.flush_all_system_tables(0).unwrap();
         engine.close();
     }
     let mut engine = CatalogEngine::open(dir, 1).unwrap();
@@ -252,7 +252,7 @@ fn an_id_allocated_before_this_boot_creates_nothing() {
         let mut engine = CatalogEngine::open(dir, 1).unwrap();
         sid = engine.schema_id("public").unwrap();
         stale = engine.allocate_ids(1).unwrap();
-        engine.flush_all_system_tables().unwrap();
+        engine.flush_all_system_tables(0).unwrap();
         engine.close();
     }
     let mut engine = CatalogEngine::open(dir, 1).unwrap();
@@ -399,31 +399,25 @@ fn test_ddl_sync() {
     engine.close();
 }
 
-// ── the_newest_applied_zone_is_every_familys_replay_floor ──────────────
+// ── a_system_flushs_floor_is_every_familys_replay_floor ──────────────
 
-/// `close` also writes the next-id `sequences` row outside any zone, which must
-/// not move a floor.
 #[test]
-fn the_newest_applied_zone_is_every_familys_replay_floor() {
+fn a_system_flushs_floor_is_every_familys_replay_floor() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().to_str().unwrap();
     let mut engine = CatalogEngine::open(dir, 1).unwrap();
     let cols = vec![col_def("id", TypeCode::U64), col_def("val", TypeCode::U64)];
 
     engine.create_schema("z").unwrap();
-    engine.mark_zone_applied(5);
     engine.create_table("z.t", &cols, &[0]).unwrap();
-    engine.mark_zone_applied(7);
-    engine.create_table("z.t2", &cols, &[0]).unwrap();
-    engine.mark_zone_applied(9);
-    assert_eq!(engine.applied_zone, 9);
+    engine.flush_all_system_tables(9).unwrap();
 
-    engine.close();
+    drop(engine);
     let engine = CatalogEngine::open(dir, 1).unwrap();
     for family in SysFamily::ALL {
         assert_eq!(engine.replay_floor(family), 9, "{family:?} flushed zone 9");
     }
-    assert_eq!(engine.applied_zone, 9);
+    assert_eq!(engine.stored_floor(), 9);
 }
 
 // ── replayed_ddl_sync_group_is_not_replayed_after_a_flush ────────────
@@ -443,7 +437,10 @@ fn replayed_ddl_sync_group_is_not_replayed_after_a_flush() {
         CatalogEngine::open_master(dir, 1, Default::default(), tail).unwrap()
     };
 
-    boot().close();
+    // A boot flushes at the tail's last zone.
+    let mut engine = boot();
+    engine.flush_all_system_tables(500).unwrap();
+    drop(engine);
     let engine = boot();
     assert_eq!(engine.replay_floor(SysFamily::Schema), 500);
     let key = gnitz_wire::sys_key(sid);

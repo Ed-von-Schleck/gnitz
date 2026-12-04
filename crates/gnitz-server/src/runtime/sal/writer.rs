@@ -159,6 +159,9 @@ pub(crate) struct SalWriter {
     retention: Option<Retention>,
     /// The replication position of the last zone committed.
     zones: Level,
+    /// The origin of the last zone committed with one ([`SalScope::set_origin`])
+    /// since this boot or [`Self::forget_origin`], `0` while there is none.
+    origin: Cell<u64>,
 }
 
 impl SalWriter {
@@ -166,12 +169,15 @@ impl SalWriter {
     /// once every worker has published the position its drain starts at. A
     /// worker publishes it behind its boot recovery, which flushes the rows it
     /// replayed from the tail to its stores: until then the tail is those rows'
-    /// only durable copy, which the rewind gives up.
+    /// only durable copy, which the rewind gives up. `last_zone` is the log's
+    /// last zone, the tail's or, past a checkpoint, the one the stores were
+    /// last folded through.
     pub(crate) async fn boot(
         tail: CommittedTail,
         parks: WorkerParks,
         reactor: Reactor,
         retention: Option<Retention>,
+        last_zone: u64,
     ) -> Self {
         // Kept before the rewind drops it: the tail's committed groups, which
         // are every one a follower was ever sent of its epoch.
@@ -181,7 +187,7 @@ impl SalWriter {
         reactor.applied_through(epoch_word(tail.live_epoch, 0)).await;
         let mut writer = Self::rewound(tail.log, parks, tail.live_epoch);
         writer.retention = retention;
-        writer.zones.raise(epoch_word(tail.epoch, tail.end));
+        writer.zones.raise(last_zone);
         writer
     }
 
@@ -210,6 +216,7 @@ impl SalWriter {
             durable: Durable::default(),
             retention: None,
             zones: Level::default(),
+            origin: Cell::default(),
         };
         writer.rewind(epoch);
         writer
@@ -475,6 +482,18 @@ impl SalWriter {
         epoch_word(self.epoch.get(), self.write_cursor.get())
     }
 
+    /// The origin of the last zone committed with one since this boot or
+    /// [`Self::forget_origin`]; `0` while there is none.
+    pub(crate) fn last_origin(&self) -> u64 {
+        self.origin.get()
+    }
+
+    /// Forget the last origin: the zones committed from here on carry origins
+    /// of another history than those before.
+    pub(crate) fn forget_origin(&self) {
+        self.origin.set(0);
+    }
+
     /// The replication position of the last zone committed.
     pub(crate) fn zones(&self) -> &Level {
         &self.zones
@@ -483,6 +502,40 @@ impl SalWriter {
     /// Where closed epochs are kept for followers.
     pub(crate) fn retention(&self) -> Option<&Retention> {
         self.retention.as_ref()
+    }
+
+    /// Each ring a walk from replication position `position` reads, in log
+    /// order: every kept epoch from `position`'s on, each through its last
+    /// committed zone, then the live one through its durable end. `visit` is
+    /// called with the epoch, its ring, the offset the walk starts at in it —
+    /// `position`'s in its own epoch, `0` in every later one — and the highest
+    /// zone LSN it may read; it answers whether to go on. Expired for a
+    /// position this server does not hold.
+    fn each_ring(
+        &self,
+        position: u64,
+        mut visit: impl FnMut(u32, Ring<'_>, u64, u64) -> Result<bool, WireFault>,
+    ) -> Result<(), WireFault> {
+        let retention = (self.retention.as_ref()).ok_or("this server keeps no log for followers")?;
+        let live = self.epoch.get();
+        let mut from = word_offset(position);
+        let kept = match word_epoch(position) {
+            e if e == live && from > self.write_cursor.get() => {
+                return Err(expired(format!(
+                    "replication position {position:#x} is past the log's end"
+                )));
+            }
+            e if e == live => Vec::new(),
+            e => retention.mapped_from(e)?,
+        };
+        for (epoch, map) in &kept {
+            let ring = Ring::of(map.as_ref().as_ref().map_or(&[], Mmap::as_slice));
+            if !visit(*epoch, ring, from, u64::MAX)? {
+                return Ok(());
+            }
+            from = 0;
+        }
+        visit(live, self.log.ring(), from, self.durable.level().get()).map(drop)
     }
 
     /// Cork the frames of the committed zones after replication position
@@ -496,44 +549,64 @@ impl SalWriter {
         budget: usize,
         out: &mut Vec<u8>,
     ) -> Result<(u64, usize), WireFault> {
-        let retention = (self.retention.as_ref()).ok_or("this server keeps no log for followers")?;
-        let live = self.epoch.get();
-        let mut from = word_offset(position);
-        let kept = match word_epoch(position) {
-            e if e == live && from > self.write_cursor.get() => {
-                return Err(expired(format!(
-                    "replication position {position:#x} is past the log's end"
-                )));
-            }
-            e if e == live => Vec::new(),
-            e => retention.mapped_from(e)?,
-        };
-        let sources = (kept.iter())
-            .map(|(e, map)| {
-                (
-                    *e,
-                    Ring::of(map.as_ref().as_ref().map_or(&[], Mmap::as_slice)),
-                    u64::MAX,
-                )
-            })
-            .chain([(live, self.log.ring(), self.durable.level().get())]);
         let start = out.len();
         let (mut reached, mut zones) = (position, 0);
-        for (epoch, ring, limit) in sources {
+        self.each_ring(position, |epoch, ring, from, limit| {
             reached = epoch_word(epoch, from);
             let left = budget.saturating_sub(out.len() - start);
             if left == 0 && zones > 0 {
-                break;
+                return Ok(false);
             }
             let walked = cork_zones(ring, epoch, from, limit, left, out)?;
             zones += walked.zones;
             reached = epoch_word(epoch, walked.at);
-            if !walked.exhausted {
-                break;
-            }
-            from = 0;
-        }
+            Ok(walked.exhausted)
+        })?;
         Ok((reached, zones))
+    }
+
+    /// Whether a walk from replication position `position` can read on: this
+    /// server keeps its epoch, and it is not past the log's end.
+    pub(crate) fn holds(&self, position: u64) -> bool {
+        self.retention
+            .as_ref()
+            .is_some_and(|retention| match word_epoch(position) {
+                e if e == self.epoch.get() => word_offset(position) <= self.write_cursor.get(),
+                e => retention.keeps(e),
+            })
+    }
+
+    /// The replication position at which this log holds what a log replicating
+    /// the same history through `origin` of it holds: the end of the last zone
+    /// past `base` whose origin is at most `origin`, or `base` where none is.
+    /// `base` is a position of this log whose state is where its origins start
+    /// ([`SalScope::set_origin`]); the walk stops at the first zone past it
+    /// whose origin is past `origin`, that carries none, or that ends past
+    /// `end`. Where this server no longer keeps `base`'s epoch, the walk starts
+    /// at the epoch after it, and answers only from a zone it finds: no state
+    /// between is one it knows the position of. Expired where it finds none.
+    pub(crate) fn locate(&self, base: u64, origin: u64, end: u64) -> Result<u64, WireFault> {
+        let anchored = self.holds(base);
+        let from = match anchored {
+            true => base,
+            false => {
+                let retention = (self.retention.as_ref()).ok_or("this server keeps no log for followers")?;
+                let first = retention.first_epoch().unwrap_or(self.epoch.get());
+                epoch_word(first.max(word_epoch(base) + 1), 0)
+            }
+        };
+        let mut at = anchored.then_some(base);
+        self.each_ring(from, |epoch, ring, from, _| {
+            for msg in ring.walk(from, epoch).filter(|m| m.head.zone_end()) {
+                let zone = msg.head.origin();
+                if zone == 0 || zone > origin || epoch_word(epoch, msg.end) > end {
+                    return Ok(false);
+                }
+                at = Some(epoch_word(epoch, msg.end));
+            }
+            Ok(true)
+        })?;
+        at.ok_or_else(|| expired(format!("this server no longer keeps where position {origin:#x} stands")))
     }
 
     /// Start making every group published at or below `lsn` durable, without
@@ -573,7 +646,8 @@ impl SalWriter {
 
 /// Sole write access. Dropping it wakes each worker a group written under it
 /// reached that no earlier wake did. Held across no await except a base
-/// round's ACKs.
+/// round's: its ACKs, and the durable record a follower makes ahead of its
+/// fold.
 pub(crate) struct SalExcl<'a> {
     writer: &'a SalWriter,
     /// The workers groups laid out since the last [`Self::wake`] reached.
@@ -660,6 +734,7 @@ impl<'a> SalExcl<'a> {
             },
             in_unit: false,
             refused: None,
+            origin: 0,
             excl: self,
         }
     }
@@ -720,9 +795,17 @@ pub(crate) struct SalScope<'s, 'w> {
     /// The open unit's refusal, which its groups behind the one refused are
     /// measured into.
     refused: Option<SalFull>,
+    /// The origin the zone's last member is stamped with, `0` for none.
+    origin: u64,
 }
 
 impl SalScope<'_, '_> {
+    /// Stamp the scope's zone, once it closes, with `origin`: the position of
+    /// the zone it replicates, in the history this server follows.
+    pub(crate) fn set_origin(&mut self, origin: u64) {
+        self.origin = origin;
+    }
+
     /// Lay `g` out inside the scope, unpublished. `zoned` puts it in the
     /// scope's atomic zone. A refusal outside a unit is judged from the scope's
     /// start, all a retry lays out again; inside one, see [`Self::unit`].
@@ -819,7 +902,12 @@ impl SalScope<'_, '_> {
                     w.holds_pushes.set(true);
                 }
                 // SAFETY: as `publish`.
-                Header::set_zone_end(unsafe { w.log.header_mut(last) });
+                let hdr = unsafe { w.log.header_mut(last) };
+                Header::set_zone_end(hdr);
+                if self.origin != 0 {
+                    Header::set_origin(hdr, self.origin);
+                    w.origin.set(self.origin);
+                }
                 w.publish_range(from, last);
                 if ZONE_PANIC.at(if zone_pushes { "commit" } else { "ddl" }) {
                     std::process::abort();

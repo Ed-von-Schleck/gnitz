@@ -14,7 +14,7 @@ mod suites;
 
 pub(crate) use manifest::VERSION as MANIFEST_VERSION;
 pub(crate) use manifest::{
-    RecoverySource, link_stores, manifest_path, read_at, read_intact, retire_stores, shard_files,
+    RecoverySource, link_stores, manifest_path, read_at, read_intact, read_mark, retire_stores, shard_files,
 };
 pub(crate) use table::{DEFAULT_RAM_TIER_BYTES, Table, flush_barrier};
 pub use table::{StoreSize, upkeep_ns};

@@ -41,6 +41,39 @@ impl ReplCut {
     }
 }
 
+/// A `REPL_JOIN` answer: a server whose last zone of the history it follows is
+/// `fork` of it, where `fork` is not `None`, holds from there what this server
+/// holds at `position` of `history`, and goes on following it from there. A
+/// server past `fork` first drops the zones it holds past it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplJoined {
+    pub history: u64,
+    pub position: u64,
+    pub fork: Option<u64>,
+}
+
+impl ReplJoined {
+    /// The answer's header: the history in `target_id`, the position in
+    /// `arg0`, the fork in `arg1`, `0` for none — no position is 0.
+    pub fn header(&self) -> ControlHeader {
+        ControlHeader {
+            target_id: self.history,
+            arg0: self.position,
+            arg1: self.fork.unwrap_or(0),
+            ..Default::default()
+        }
+    }
+
+    /// The answer a [`Self::header`] carries.
+    pub fn read(hdr: &ControlHeader) -> ReplJoined {
+        ReplJoined {
+            history: hdr.target_id,
+            position: hdr.arg0,
+            fork: (hdr.arg1 != 0).then_some(hdr.arg1),
+        }
+    }
+}
+
 /// What a follower asks a primary for: the zones committed after `after` in
 /// `history`, up to about `budget` bytes of rows — always at least one whole
 /// zone — waiting up to `wait_ms` while there is none.

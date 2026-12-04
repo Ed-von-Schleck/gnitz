@@ -3,7 +3,9 @@
 //! - Processes: `bootstrap` boots the server and forks the workers; `executor`
 //!   serves clients on the master's `reactor`, through the `master` dispatcher;
 //!   `worker` is a worker's event loop. `signals` and `affinity` set up each
-//!   process; `listen` and `tls` are the client listeners.
+//!   process; `listen` and `tls` are the client listeners. `lineage` is what
+//!   a follower's data directory follows, which a boot settles before it
+//!   replays its log.
 //! - Within the master: `sync` holds the single-threaded primitives (oneshot,
 //!   chan, the rwlock, select2, the wake queue) its tasks and its reactor share.
 //! - Inter-process protocol: the master→worker `sal` (shared append-only log),
@@ -29,6 +31,7 @@ mod bootstrap;
 mod data_format;
 mod executor;
 mod frame;
+mod lineage;
 mod listen;
 mod master;
 mod mesh;

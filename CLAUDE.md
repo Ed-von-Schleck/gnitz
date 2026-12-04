@@ -677,10 +677,20 @@ the tick forward, which is exactly what an ordinary advance looks like.
 ## Replication
 
 A follower (`--follow`) applies its primary's committed zones in log order,
-each as one zone of its own, and maintains every view itself. **Only a durable
-zone leaves a primary.** A replication position means something only under the
-history it came from, and a history is minted per data directory's retention,
-which no backup copies.
+each as one zone of its own that carries the zone's position, and maintains
+every view itself. **Only a durable zone leaves a primary.** A replication
+position means something only under the history it came from, and a history is
+minted per data directory's retention, which no backup copies.
+
+**A follower knows exactly which zone of the history it follows it holds
+last**, so a server of that history — another follower, or the old primary —
+joins one promoted from it at the point of the promoted one's log where both
+hold the same. Zones past that point are dropped only by a boot, and only
+where no store may hold one — every fold of the log into a store first flushes
+the system stores at a floor covering every zone laid out — a running server
+never rolls back, and a server whose log drops a zone it served mints a new
+history. **A data directory never drops writes it took as a primary
+unasked**: where it cannot roll them back, `--follow` is refused.
 
 ## SAL durability contract
 

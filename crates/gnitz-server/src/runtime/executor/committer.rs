@@ -62,6 +62,9 @@ struct PendingWrite {
     /// was dispatched; the connection runs that request once the write is laid
     /// out.
     followed: bool,
+    /// The position of the zone the write replicates in the history this
+    /// server follows, `0` for a client's write.
+    origin: u64,
     done: oneshot::Sender<Result<u64, WireFault>>,
 }
 
@@ -85,16 +88,28 @@ impl Committer {
 
     /// Lay out `families` as one write, dropping `held` once it is; resolves
     /// then to the write's commit LSN, which is not yet durable. `followed`
-    /// says the writer's connection has a request queued behind it.
+    /// says the writer's connection has a request queued behind it. A
+    /// follower's write of a zone it replicates names the zone's position in
+    /// `origin`, which its own zone carries; a client's names `0`.
     pub(super) async fn write(
         &self,
         families: Vec<TxnFamily>,
         held: HeldTables,
         followed: bool,
+        origin: u64,
     ) -> Result<u64, WireFault> {
         let rows = families.iter().map(|f| f.rows.view().len()).sum();
-        self.admit(|done| CommitRequest::Write(PendingWrite { families, rows, held, followed, done }))?
-            .await
+        self.admit(|done| {
+            CommitRequest::Write(PendingWrite {
+                families,
+                rows,
+                held,
+                followed,
+                origin,
+                done,
+            })
+        })?
+        .await
     }
 
     /// Checkpoint, then copy every published store into `dir`.
@@ -257,7 +272,9 @@ async fn run_checkpoint_sequence(shared: &Shared) {
     // before the base round takes the SAL writer: a checkpoint a refusal
     // called for frees no room until then.
     let alone = shared.dispatcher.apply_lock().await;
-    shared.dispatcher.checkpoint_base(&alone).await;
+    (shared.dispatcher)
+        .checkpoint_base(&alone, async || super::follow::before_fold(shared).await)
+        .await;
 
     // One tick takes everything pending: the committer is the task running
     // this, so no write is committed meanwhile and the pending-tick counts
@@ -432,6 +449,10 @@ async fn commit_writes(shared: &Shared, s: &mut CommitScratch, merge: bool) {
         // Allocates only on the refusal path; `s.units` keeps the units that
         // committed or failed.
         let again = refused_at.map(|at| s.units.split_off(at));
+        // A follower commits one replicated write at a time, so the zone
+        // replicates at most one: the origin of the one laid out.
+        let laid = s.units.iter().filter(|u| u.outcome.is_ok());
+        scope.set_origin(laid.flat_map(|u| &u.writes).map(|w| w.origin).max().unwrap_or(0));
 
         // Started now rather than at the first writer's wait for it.
         let zone_lsn = scope.commit();

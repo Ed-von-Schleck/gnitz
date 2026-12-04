@@ -25,7 +25,8 @@ gnitz-server --follow=/run/gnitz/gnitz.sock --repl-retain=4GB \
 ```
 
 Give the follower `--repl-retain` too: once promoted, it can then be followed
-in turn.
+in turn, and the primary's other followers go on under it without reading the
+database again.
 
 A follower on another host follows a TLS target, such as
 `--follow=tls://db1.example.com:7543`, with an access token of the primary's in
@@ -67,7 +68,8 @@ and still refuses writes. Restart it once the cause is fixed, or promote it.
 
 The primary keeps in `<data_dir>/repl` what its followers may still need: at
 each checkpoint, the log the checkpoint drops is copied there, and the oldest
-copies are deleted once they hold more than the `--repl-retain` size. A
+copies are deleted once they hold more than the `--repl-retain` size; the
+newest copy holding a write is always kept. A
 follower that falls further behind than that, while it is stopped included,
 reads the whole database again by itself. Size `--repl-retain` for the writes
 the primary takes during the longest outage of a follower you want it to
@@ -87,28 +89,51 @@ different database.
 
 To move the primary role without losing a write, while both servers run:
 
-1. Stop the clients writing to the primary.
+1. Stop the clients writing to the primary. A write the primary takes after
+   the follower has caught up is one the old primary cannot drop, and it then
+   refuses to follow the new one.
 2. Read the primary's position with `\replication`, and wait for the
    follower's to reach it.
 3. Stop the primary.
 4. Promote the follower with `\promote`, and point the clients at it.
+5. Start the old primary with `--follow` naming the new one. It goes on from
+   where it stopped, and reads nothing again.
 
 ```sh
 gnitz /run/gnitz/follower.sock -c '\promote'
+gnitz-server --follow=/run/gnitz/follower.sock --repl-retain=4GB \
+    /var/lib/gnitz /run/gnitz/gnitz.sock
 ```
 
 ## Failing over
 
-When the primary is lost, make sure it stays stopped, then promote the
-follower and point the clients at it. Two servers taking writes hold two
-diverging databases, and nothing merges them. Writes the old primary
-acknowledged after the follower's last position are lost.
+When the primary is lost, make sure it stays stopped. Promote the follower
+whose position is highest, and point the clients at it. Two servers taking
+writes hold two diverging databases, and nothing merges them. Writes the old
+primary acknowledged after the promoted follower's position are lost.
 
-A promoted data directory refuses `--follow`, since it holds writes its
-primary never made. To have a follower again, start one on an empty data
-directory following the new primary; the old primary's data directory can be
-emptied and reused that way. A follower's data directory started without
-`--follow` is promoted when it starts.
+The primary's other followers follow the promoted one from where they stand,
+reading nothing again: start each with `--follow` naming it, or move the
+address they follow to it. One that applied writes the promoted follower
+never got drops them first when started with `--follow` naming it, as the old
+primary does; one that finds the moved address while running reads the whole
+database again instead.
+
+The old primary rejoins the same way: start it with `--follow` naming the new
+primary, without starting it as a primary first. Before it replays its log, it
+asks the new primary where it stands, drops the writes the new primary never
+had, and goes on from there; its log says how many it dropped. A server
+started with `--follow` naming a server it did not follow before serves
+nothing until that server answers.
+
+It can drop only writes it has not yet checkpointed: a crash leaves them in its
+log, while a shutdown, or a run as primary, checkpoints them. A data directory
+that cannot drop writes it took as a primary refuses to start with `--follow`,
+and keeps them; to have it follow anyway, empty it, and it reads the whole
+database. A follower's own copy is read again by itself.
+
+A follower's data directory started without `--follow` is promoted when it
+starts, and from then on holds writes of its own the same way.
 
 ## What a follower does not copy
 

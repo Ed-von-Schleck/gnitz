@@ -25,8 +25,10 @@ const MAX_SNAPSHOTS_PER_CONNECTION: usize = 4;
 pub(super) type HeldSnapshots = Vec<(u64, Snapshot)>;
 
 /// SNAPSHOT_OPEN: pin, and hold the snapshot for this connection. Answers its
-/// id and the replication position of its cut: the log position its pin was
-/// laid out at, which every zone it holds precedes.
+/// id and the replication position of its cut: the last zone it holds, which a
+/// follower's last zone compares against, where the log still holds that
+/// position; else the position its pin was laid out at, which every zone it
+/// holds precedes.
 pub(super) async fn open(shared: &Shared, held: &mut HeldSnapshots) -> Result<(u64, u64), WireFault> {
     if held.len() >= MAX_SNAPSHOTS_PER_CONNECTION {
         return Err(format!("this connection holds {MAX_SNAPSHOTS_PER_CONNECTION} snapshots; close one first").into());
@@ -40,7 +42,9 @@ pub(super) async fn open(shared: &Shared, held: &mut HeldSnapshots) -> Result<(u
     let cut = shared
         .dispatcher
         .scan_cut(|cut| {
-            position = shared.dispatcher.sal().position();
+            let sal = shared.dispatcher.sal();
+            let last = sal.zones().get();
+            position = if sal.holds(last) { last } else { sal.position() };
             cut.read(Read::Pin { snapshot: id })?;
             pinned = Some(shared.cat().registry.pin());
             Ok(())

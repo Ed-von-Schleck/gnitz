@@ -29,7 +29,6 @@ impl CatalogEngine {
             caches: CatalogCacheSet::default(),
             id_floor: gnitz_wire::FIRST_USER_TABLE_ID,
             used_ids: FxHashSet::default(),
-            applied_zone: 0,
             boot: super::BootVerdict::default(),
         };
 
@@ -52,7 +51,6 @@ impl CatalogEngine {
                 family.id(),
                 RelationEntry::new(family.def().pk_cols, &family.column_defs(), Vec::new()),
             );
-            engine.mark_zone_applied(engine.replay_floor(family));
             // Seeded straight into the store, per family: a crashed first boot may
             // have published any subset of them. The replay below fires the hooks
             // over these rows.
@@ -80,7 +78,6 @@ impl CatalogEngine {
                     family.id()
                 )
             })?;
-            engine.mark_zone_applied(lsn);
             staged += 1;
         }
         if staged > 0 {
@@ -119,5 +116,15 @@ impl CatalogEngine {
     /// group of the log at or below it.
     pub(in crate::catalog) fn replay_floor(&self, family: SysFamily) -> u64 {
         self.sys_relation(family).loaded_mark().unwrap_or(0)
+    }
+
+    /// The highest floor a system family's store was flushed at, as this open
+    /// loaded them.
+    pub(crate) fn stored_floor(&self) -> u64 {
+        SysFamily::ALL
+            .into_iter()
+            .map(|family| self.replay_floor(family))
+            .max()
+            .unwrap_or(0)
     }
 }

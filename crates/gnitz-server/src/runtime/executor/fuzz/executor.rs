@@ -165,7 +165,8 @@ impl Session {
             | ClientVerb::SyncPushed
             | ClientVerb::Backup
             | ClientVerb::ReplPoll
-            | ClientVerb::ReplStatus => {}
+            | ClientVerb::ReplStatus
+            | ClientVerb::ReplJoin => {}
             // A server that follows no primary refuses it.
             ClientVerb::Promote => {}
         }

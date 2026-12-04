@@ -59,31 +59,33 @@ pub(super) async fn handle_ddl_txn(shared: &Shared, frame: &[u8], body: Range<us
         steps: ServerTable::scanned(families.circuit_sources()),
         creates_views: families.get(SysFamily::Circuit).is_some(),
         unique_creates: families.unique_index_creates(),
+        origin: 0,
     };
     zone.run(shared, |cat, sink| cat.apply_bundle(families, sink)).await
 }
 
-/// [`CatalogEngine::apply_replicated`] as one zone of this server's, under
-/// the protocol a DDL's zone runs under; each group is checked against its
-/// family's schema first.
+/// [`CatalogEngine::apply_replicated`] as one zone of this server's stamped
+/// with the origin `origin`, the position of the zone it replicates, `0` for a
+/// bootstrap's, under the protocol a DDL's zone runs under; each group is
+/// checked against its family's schema first.
 pub(super) async fn apply_replicated(
     shared: &Shared,
     groups: Vec<(SysFamily, Batch)>,
-    followed: Option<(u64, u64)>,
+    origin: u64,
 ) -> Result<(), WireFault> {
     for (family, batch) in &groups {
         if *batch.schema() != *family.schema() {
             return Err(format!("replicated rows of {} under another layout", family.name()).into());
         }
     }
-    // `sequences` rows alone — an id allocation, a SERIAL reservation, or no
-    // rows, which records the position only — change no relation: laid out as
-    // an allocation is, under the SAL lock alone.
+    // `sequences` rows alone — an id allocation or a SERIAL reservation —
+    // change no relation: laid out as an allocation is, under the SAL lock
+    // alone.
     if groups.iter().all(|(family, _)| *family == SysFamily::Sequence) {
         let mut excl = shared.dispatcher.sal().lock().await;
         shared
             .dispatcher
-            .emit_zone(&mut excl, |cat, sink| cat.apply_replicated(groups, followed, sink))?;
+            .emit_zone(&mut excl, origin, |cat, sink| cat.apply_replicated(groups, sink))?;
         return Ok(());
     }
     let circuits = || (groups.iter()).filter(|(family, _)| *family == SysFamily::Circuit);
@@ -91,8 +93,9 @@ pub(super) async fn apply_replicated(
         steps: ServerTable::scanned(circuits().flat_map(|(_, rows)| circuit_sources(rows))),
         creates_views: circuits().next().is_some(),
         unique_creates: Vec::new(),
+        origin,
     };
-    zone.run(shared, |cat, sink| cat.apply_replicated(groups, followed, sink))
+    zone.run(shared, |cat, sink| cat.apply_replicated(groups, sink))
         .await
         .map(drop)
 }
@@ -106,6 +109,8 @@ struct CatalogZone {
     creates_views: bool,
     /// Every unique index it creates, pre-flighted before the apply.
     unique_creates: Vec<(u64, PkColList)>,
+    /// The origin the zone is stamped with, `0` for a zone of this server's own.
+    origin: u64,
 }
 
 impl CatalogZone {
@@ -159,7 +164,7 @@ impl CatalogZone {
                 shared.dispatcher.tick(&applies).await?;
             }
             let mut excl = shared.dispatcher.sal().lock().await;
-            let (applied, zone_lsn) = shared.dispatcher.emit_zone(&mut excl, apply)?;
+            let (applied, zone_lsn) = shared.dispatcher.emit_zone(&mut excl, self.origin, apply)?;
             // The families whose groups landed above the cut are owed the tick
             // that follows the backfill, even when the zone dropped every view
             // that scanned them; `applies` keeps every other emit from taking
@@ -243,7 +248,7 @@ pub(super) async fn allocate_ids(shared: &Shared, count: u64) -> Result<u64, Wir
     let mut excl = shared.dispatcher.sal().lock().await;
     let (base, _) = shared
         .dispatcher
-        .emit_zone(&mut excl, |cat, sink| cat.reserve_catalog_ids(count, sink))?;
+        .emit_zone(&mut excl, 0, |cat, sink| cat.reserve_catalog_ids(count, sink))?;
     Ok(base)
 }
 
@@ -264,8 +269,8 @@ pub(super) async fn reserve_serial_range(shared: &Shared, seq: Target, count: u6
     shared.cat().check_token(seq)?;
 
     let mut excl = shared.dispatcher.sal().lock().await;
-    let (base, _) = shared
-        .dispatcher
-        .emit_zone(&mut excl, |cat, sink| cat.reserve_user_sequence(seq.tid, count, sink))?;
+    let (base, _) = shared.dispatcher.emit_zone(&mut excl, 0, |cat, sink| {
+        cat.reserve_user_sequence(seq.tid, count, sink)
+    })?;
     Ok(base)
 }

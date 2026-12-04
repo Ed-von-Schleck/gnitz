@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gnitz_wire::ClientVerb;
-use gnitz_wire::repl::{Piece, ReplCut, ReplPoll};
+use gnitz_wire::repl::{Piece, ReplCut, ReplJoined, ReplPoll};
 
 use gnitz_wire::FrameBytes;
 
@@ -161,6 +161,15 @@ impl GnitzClient {
         let sent = self.session.submit_header(ClientVerb::ReplStatus, at, wait, &[]);
         let hdr = self.wait(sent).await?;
         Ok((hdr.target_id, hdr.arg0))
+    }
+
+    /// Where a server whose last zone is `last` of `history` stands in this
+    /// server's log. Refused [`gnitz_wire::WireStatus::ReplExpired`] where the
+    /// log holds no such point, and [`gnitz_wire::WireStatus::ReplBehind`]
+    /// while the server has not yet applied as far.
+    pub async fn repl_join(&mut self, history: u64, last: u64) -> Result<ReplJoined, ClientError> {
+        let sent = self.session.submit_header(ClientVerb::ReplJoin, history, last, &[]);
+        Ok(ReplJoined::read(&self.wait(sent).await?))
     }
 
     /// Stop following: from here on, the server takes writes.

@@ -43,11 +43,13 @@ mod tail;
 mod writer;
 
 pub(crate) use format::SAL_FORMAT;
+#[cfg(test)]
+pub(crate) use format::epoch_word;
 pub(crate) use format::word_epoch;
 pub(crate) use group::Routed;
 pub(crate) use reader::{Inbound, ReplyRoute, SalReader};
 pub(crate) use request::{Apply, Ingest, KeptRead, Read};
-pub(crate) use retain::{Retention, expired};
+pub(crate) use retain::{DIR as REPL_DIR, Retention, behind, expired};
 pub(crate) use tail::CommittedTail;
 pub(crate) use writer::{SalExcl, SalWriter};
 #[cfg(test)]

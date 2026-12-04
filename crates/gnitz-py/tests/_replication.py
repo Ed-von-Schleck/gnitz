@@ -25,6 +25,44 @@ def replicated_sequence(seq_id):
 CATALOG = ("schemas", "tables", "views", "columns", "indices", "circuits")
 
 
+SCHEMA = """
+CREATE TABLE orders (id BIGINT PRIMARY KEY, customer BIGINT, amount BIGINT);
+CREATE TABLE customers (id BIGINT PRIMARY KEY, name TEXT);
+CREATE TABLE seq (id SERIAL PRIMARY KEY, note TEXT);
+CREATE VIEW totals AS SELECT customer, SUM(amount) AS total, COUNT(*) AS n FROM orders GROUP BY customer;
+CREATE VIEW named AS SELECT o.id, c.name, o.amount FROM orders o JOIN customers c ON o.customer = c.id;
+CREATE INDEX ON orders (customer);
+"""
+
+
+def load(conn, lo, hi):
+    conn.execute_sql(
+        "INSERT INTO orders VALUES " + ", ".join(f"({i}, {i % 7}, {i * 3})" for i in range(lo, hi))
+    )
+    conn.execute_sql(
+        "INSERT INTO customers VALUES " + ", ".join(f"({c}, 'c{c}')" for c in range(7))
+        + " ON CONFLICT (id) DO UPDATE SET name = excluded.name"
+    )
+    conn.execute_sql("INSERT INTO seq (note) VALUES ('a'), ('b')")
+
+
+def churn(conn):
+    conn.execute_sql("UPDATE orders SET amount = amount + 1 WHERE id % 5 = 0")
+    conn.execute_sql("DELETE FROM orders WHERE id % 11 = 0")
+    conn.execute_sql("INSERT INTO orders VALUES (100000, 3, 1)")
+
+
+def bootstraps(follower):
+    """How many bootstraps the follower's log records, every boot's."""
+    with open(follower.log_path) as f:
+        return f.read().count("replication: bootstrapped at")
+
+
+def rolled_back(proc):
+    """Whether the server's log records a boot that dropped zones of its log."""
+    return "replication: rolled back" in proc.log_text()
+
+
 def primary(proc, *, retain=RETAIN):
     """`proc`, a `ServerProc` not yet started, configured to keep its log for followers."""
     proc.extra_args.append(f"--repl-retain={retain}")

@@ -247,3 +247,94 @@ fn a_payload_past_one_frame_is_cut_into_frames() {
     assert_eq!(seen, 70);
     assert!(pieces(&out).last().unwrap().0.zone_end);
 }
+
+/// A position a follower stands at in the history it replicates is found in
+/// its own log by the origins its zones carry, across a kept epoch into the
+/// live one; a zone of its own past them ends the search.
+#[test]
+fn a_replicated_zone_is_found_by_its_origin() {
+    let (_dir, w) = retaining(u64::MAX);
+    let base = w.position();
+    let first = w.replicated_zone(&[16], 100);
+    w.command();
+    let second = w.replicated_zone(&[17], 200);
+    checkpoint(&w);
+    let third = w.replicated_zone(&[16], 300);
+    w.zone(&[18]);
+    for (origin, at) in [
+        (50, base),
+        (100, first),
+        (150, first),
+        (250, second),
+        (300, third),
+        (u64::MAX, third),
+    ] {
+        assert_eq!(w.locate(base, origin, u64::MAX).unwrap(), at, "origin {origin}");
+    }
+    // Nothing past the end asked for, the durable one a server answers under.
+    assert_eq!(w.locate(base, u64::MAX, second).unwrap(), second);
+    assert_eq!(w.locate(base, u64::MAX, third - 8).unwrap(), second);
+}
+
+/// Once the epoch the origins start in is dropped, a position is found from
+/// the zones kept, and one before the first of them is expired.
+#[test]
+fn past_a_dropped_base_a_position_is_found_from_the_zones_kept() {
+    let (_dir, w) = retaining(1);
+    let base = w.position();
+    w.replicated_zone(&[16], 100);
+    checkpoint(&w);
+    let second = w.replicated_zone(&[17], 200);
+    checkpoint(&w);
+    let third = w.replicated_zone(&[18], 300);
+    assert!(!w.holds(base));
+    assert_eq!(w.locate(base, 250, u64::MAX).unwrap(), second);
+    assert_eq!(w.locate(base, 300, u64::MAX).unwrap(), third);
+    assert!(matches!(
+        w.locate(base, 150, u64::MAX),
+        Err(f) if f.status == WireStatus::ReplExpired
+    ));
+}
+
+#[test]
+fn a_position_is_held_while_a_walk_from_it_can_read_on() {
+    let (_dir, w) = retaining(u64::MAX);
+    let start = w.position();
+    w.push_zone(&[16]);
+    checkpoint(&w);
+    assert!(w.holds(start));
+    assert!(w.holds(w.position()));
+    assert!(!w.holds(w.position() + 64));
+    assert!(!w.holds(epoch_word(0, 0)));
+}
+
+/// Empty epochs cost no bytes, so none of them evicts the newest epoch
+/// holding a zone, which a follower resumes from the last zone of.
+#[test]
+fn the_newest_epoch_holding_a_zone_outlives_empty_ones() {
+    let (_dir, w) = retaining(1);
+    let (zone, _) = w.push_zone(&[16]);
+    w.make_durable();
+    for _ in 0..3 {
+        checkpoint(&w);
+    }
+    let mut out = Vec::new();
+    assert_eq!(w.cork_after(zone, usize::MAX, &mut out).unwrap().1, 0);
+    let (later, _) = w.push_zone(&[17]);
+    w.make_durable();
+    assert_eq!(w.cork_after(zone, usize::MAX, &mut out).unwrap(), (later, 1));
+}
+
+#[test]
+fn a_forgotten_history_is_minted_anew_without_its_epochs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    let w = test_log(SIZE, NW, 1).retaining(Retention::open(path, u64::MAX).unwrap());
+    let history = w.retention().unwrap().history();
+    w.push_zone(&[16]);
+    checkpoint(&w);
+    Retention::forget(path).unwrap();
+    let again = Retention::open(path, u64::MAX).unwrap();
+    assert_ne!(again.history(), history);
+    assert!(again.mapped_from(1).is_err());
+}

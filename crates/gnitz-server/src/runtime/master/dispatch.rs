@@ -93,11 +93,17 @@ impl MasterDispatcher {
     /// under the hold the `Flush` was written under, then removes every
     /// directory no live entity owns.
     ///
+    /// `before_fold` runs first, under the hold: no zone is laid out between
+    /// it and the fold.
+    ///
     /// Every failure ends the process; a failed system flush ends it before any
     /// worker leaves the epoch.
-    pub(crate) async fn checkpoint_base(&self, _alone: &WriteGuard<ApplyLock>) {
+    pub(crate) async fn checkpoint_base(&self, _alone: &WriteGuard<ApplyLock>, before_fold: impl AsyncFnOnce()) {
         let mut excl = self.sal.lock().await;
-        if let Err(e) = self.cat_mut().flush_ahead_of_base_round(self.sal.holds_pushes()) {
+        before_fold().await;
+        // The floor covers every zone the round folds into a store.
+        let floor = self.sal.zones().get();
+        if let Err(e) = self.cat_mut().flush_ahead_of_base_round(self.sal.holds_pushes(), floor) {
             gnitz_fatal_abort!("checkpoint system flush failed: {e}");
         }
         let at = excl
@@ -140,7 +146,8 @@ impl MasterDispatcher {
             excl.apply(Apply::FlushEph { generation })?
         };
         self.reactor.applied_through(at).await;
-        self.cat_mut().flush_all_system_tables()?;
+        // Every zone published since the rewind, as it reaches the floor.
+        self.cat_mut().flush_all_system_tables(self.sal.zones().get())?;
         Ok(())
     }
 
@@ -166,19 +173,23 @@ impl MasterDispatcher {
     // DDL zone
     // -----------------------------------------------------------------------
 
-    /// Run catalog write `write` with its groups laid out as one SAL zone, and mark
-    /// the zone applied: the write's value and the zone LSN, `0` when the write
-    /// published nothing and so opened no zone. A write the catalog or
-    /// the log refuses leaves the catalog as it was and its scope unpublished. A
-    /// diverged catalog is one no log describes, so the process ends on it.
+    /// Run catalog write `write` with its groups laid out as one SAL zone: the
+    /// write's value and the zone LSN, `0` when the write published nothing and
+    /// so opened no zone. The zone carries `origin`, the position of the zone it
+    /// replicates in the history followed, `0` for one that replicates none.
+    /// A write the catalog or the log refuses leaves the catalog as it was and
+    /// its scope unpublished. A diverged catalog is one no log describes, so
+    /// the process ends on it.
     /// Submits no fdatasync. The divergence abort names the caller's location.
     #[track_caller]
     pub(crate) fn emit_zone<T>(
         &self,
         excl: &mut SalExcl<'_>,
+        origin: u64,
         write: impl FnOnce(&mut CatalogEngine, &mut ZoneSink<'_>) -> Result<T, ZoneError>,
     ) -> Result<(T, u64), WireFault> {
         let mut scope = excl.begin();
+        scope.set_origin(origin);
         // Each DDL batch is logged inside the zone, so recovery groups a DDL's
         // groups atomically.
         let written = write(&mut self.cat_mut(), &mut |family, batch| {
@@ -191,12 +202,7 @@ impl MasterDispatcher {
             Err(ZoneError::Refused(e)) => return Err(e),
             Err(ZoneError::Diverged(e)) => gnitz_fatal_abort!("{}: {e}", std::panic::Location::caller()),
         };
-        // Only a zone has an LSN, so only a closed zone raises the replay floor.
-        let Some(zone_lsn) = scope.commit() else {
-            return Ok((value, 0));
-        };
-        self.cat_mut().mark_zone_applied(zone_lsn);
-        Ok((value, zone_lsn))
+        Ok((value, scope.commit().unwrap_or(0)))
     }
 
     // -----------------------------------------------------------------------

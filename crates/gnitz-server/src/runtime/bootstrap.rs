@@ -17,12 +17,13 @@ use crate::runtime::ServerExit;
 use crate::runtime::affinity;
 use crate::runtime::data_format::{self, DATA_FORMAT};
 use crate::runtime::executor;
+use crate::runtime::lineage::{self, Settled};
 use crate::runtime::listen;
 use crate::runtime::master::{MasterDispatcher, Workers};
 use crate::runtime::mesh::{self, Mesh};
 use crate::runtime::park::WorkerParks;
 use crate::runtime::reactor::{Limits, Reactor, check_host};
-use crate::runtime::sal::{CommittedTail, Ingest, Retention, SalWriter};
+use crate::runtime::sal::{CommittedTail, Ingest, SalWriter};
 use crate::runtime::signals;
 use crate::runtime::sync::{Either, select2};
 use crate::runtime::tls::{ResolvedTls, TlsListener};
@@ -54,26 +55,30 @@ fn inject_recovery_panic(stage: &str) {
 /// The master's half of recovery before any worker exists: the catalog opened
 /// over the tail's system groups, the system families made durable, and the
 /// boot's epoch raised above what they hold — every worker's drain starts at
-/// the epoch the writer does.
+/// the epoch the writer does. Answers the catalog and the log's last zone: the
+/// tail's or, past a checkpoint, the one the stores were last folded through.
 fn master_pre_fork_recovery(
     data_dir: &str,
     num_workers: u32,
     config: StoreConfig,
     tail: &mut CommittedTail,
-) -> Result<CatalogEngine, String> {
+) -> Result<(CatalogEngine, u64), String> {
     let mut catalog = CatalogEngine::open_master(data_dir, num_workers, config, tail.catalog_rows())
         .map_err(|e| format!("failed to open catalog: {e}"))?;
+    // The flush below and the workers' replay fold the whole tail into the
+    // stores; the floor says so before either does.
+    let last_zone = catalog.stored_floor().max(tail.last_zone().unwrap_or(0));
     // With a replayed push, G → G+1, the resume point left at G: the workers'
     // boot flush moves the base stores past what the views at G integrate, so
     // until the boot's ephemeral round restamps at G+1 a crash rebuilds every
     // view instead of resuming it. With none, every base store stays what the
     // views at G integrate, and a view this boot keeps is still valid at G.
     catalog
-        .flush_ahead_of_base_round(tail.holds_pushes())
+        .flush_ahead_of_base_round(tail.holds_pushes(), last_zone)
         .map_err(|e| format!("boot system flush failed: {e}"))?;
     inject_recovery_panic("genbump");
-    tail.write_above(catalog.applied_zone());
-    Ok(catalog)
+    tail.write_above(last_zone);
+    Ok((catalog, last_zone))
 }
 
 /// Worker-boot catalog recovery: open this worker's stores, then apply `slot`'s
@@ -300,9 +305,9 @@ pub(crate) fn server_main(args: ServerArgs, tls: Option<ResolvedTls>) -> Result<
     // The committed tail every recovery replays, and the epoch this boot writes
     // at. Read once, before the fork.
     let mut tail = CommittedTail::open(data_dir)?;
-    let retention = (args.repl_retain)
-        .map(|budget| Retention::open(data_dir, budget))
-        .transpose()?;
+    // Before the replay: a rejoin may drop the tail's last zones.
+    let Settled { lineage, retention } =
+        lineage::settle(data_dir, args.follow.as_deref(), &mut tail, args.repl_retain)?;
     // The workers' parks, one W2M ring per worker, and the exchange mesh. None of
     // it is reclaimed on error: a failed boot exits the process, which returns
     // all of it to the kernel.
@@ -313,7 +318,8 @@ pub(crate) fn server_main(args: ServerArgs, tls: Option<ResolvedTls>) -> Result<
     let frame_budget = worker::frame_budget();
     let records_ticks = worker::records_ticks();
 
-    let mut catalog = master_pre_fork_recovery(data_dir, num_workers, StoreConfig::from_env("GNITZ_"), &mut tail)?;
+    let (mut catalog, last_zone) =
+        master_pre_fork_recovery(data_dir, num_workers, StoreConfig::from_env("GNITZ_"), &mut tail)?;
 
     // One child per worker, each of which never returns and takes its own ends
     // with it. On a failed fork, `workers` drops at the return, which kills and
@@ -355,7 +361,7 @@ pub(crate) fn server_main(args: ServerArgs, tls: Option<ResolvedTls>) -> Result<
     let recovered = async {
         // The base tables the tail pushed to.
         let pushed = tail.pushed();
-        let sal = SalWriter::boot(tail, parks, reactor, retention).await;
+        let sal = SalWriter::boot(tail, parks, reactor, retention, last_zone).await;
         inject_recovery_panic("reset");
         let disp = MasterDispatcher::new(catalog, sal, reactor);
         // Boot is the lock's only holder: no task of the executor exists yet.
@@ -408,16 +414,10 @@ pub(crate) fn server_main(args: ServerArgs, tls: Option<ResolvedTls>) -> Result<
             ));
         }
     };
-    if args.follow.is_some() && dispatcher.cat().promoted() {
-        return Err(format!(
-            "{data_dir} was a follower that was promoted, and took writes its primary never made: it cannot \
-             follow again. Start it without --follow, or follow on an empty data directory"
-        ));
-    }
     // Outside the loop: the bind may sleep on an address still in use.
     let listeners = listen::bind_listeners(data_dir, &args.socket_path, args.socket_mode, tls)?;
     match reactor.block_on(select2(
-        executor::serve(dispatcher, args.backup_dir, args.follow, listeners),
+        executor::serve(dispatcher, args.backup_dir, lineage, listeners),
         death,
     )) {
         Either::A(()) => Ok(ServerExit::Clean),

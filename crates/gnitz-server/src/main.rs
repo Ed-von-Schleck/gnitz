@@ -108,15 +108,22 @@ Options:
   --repl-retain=SIZE   Keep the log for followers: each epoch the log drops at a
                        checkpoint is kept in <data_dir>/repl, the oldest
                        deleted once they hold more than SIZE (B, KB, MB or GB;
-                       the newest is always kept). A follower that falls
-                       further behind reads the whole database again. Without
-                       it, a follower is refused.
+                       the newest holding a write is always kept). A follower
+                       that falls further behind reads the whole database
+                       again. Without it, a follower is refused, and a
+                       follower promoted is followed by none.
   --follow=TARGET      Run as a follower of the server at TARGET (a socket path
                        or tls://HOST:PORT; GNITZ_TOKEN carries its access token):
                        read the primary's database, then apply every zone it
                        commits, maintaining every view here. Writes are refused
-                       until a client sends PROMOTE. A data directory that was
-                       promoted refuses --follow.
+                       until a client sends PROMOTE. A data directory that
+                       followed another server, or took writes of its own,
+                       first asks TARGET where it stands, serving nothing
+                       until it answers: it goes on from there, dropping the
+                       writes TARGET never had while no checkpoint holds them.
+                       A follower reads the whole database again otherwise;
+                       a data directory holding writes it took as a primary
+                       refuses to start.
   --new-token          Start no server: mint an access token named <name>,
                        append its SHA-256 to <token_file> (written anew, owner-
                        only) and print the token, which is kept nowhere else.

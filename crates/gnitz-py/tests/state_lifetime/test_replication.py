@@ -1,44 +1,21 @@
 """A follower across the process boundaries of either server: its bootstrap,
 the zones it applies, a crash of the primary or of itself, a position its
-primary no longer keeps, another history, and promotion.
+primary no longer keeps, another history, promotion, and failover: the other
+followers and the old primary going on under the promoted one.
 
 Every test ends on `assert_replica`: the follower holding, weight for weight,
 what the primary holds.
 """
+
+import shutil
 
 import pytest
 
 import gnitz
 
 from _read import bag, rows
-from _replication import caught_up, check, follower_of, primary
+from _replication import SCHEMA, bootstraps, caught_up, check, churn, follower_of, load, primary
 from _serverproc import ServerProc
-
-SCHEMA = """
-CREATE TABLE orders (id BIGINT PRIMARY KEY, customer BIGINT, amount BIGINT);
-CREATE TABLE customers (id BIGINT PRIMARY KEY, name TEXT);
-CREATE TABLE seq (id SERIAL PRIMARY KEY, note TEXT);
-CREATE VIEW totals AS SELECT customer, SUM(amount) AS total, COUNT(*) AS n FROM orders GROUP BY customer;
-CREATE VIEW named AS SELECT o.id, c.name, o.amount FROM orders o JOIN customers c ON o.customer = c.id;
-CREATE INDEX ON orders (customer);
-"""
-
-
-def load(conn, lo, hi):
-    conn.execute_sql(
-        "INSERT INTO orders VALUES " + ", ".join(f"({i}, {i % 7}, {i * 3})" for i in range(lo, hi))
-    )
-    conn.execute_sql(
-        "INSERT INTO customers VALUES " + ", ".join(f"({c}, 'c{c}')" for c in range(7))
-        + " ON CONFLICT (id) DO UPDATE SET name = excluded.name"
-    )
-    conn.execute_sql("INSERT INTO seq (note) VALUES ('a'), ('b')")
-
-
-def churn(conn):
-    conn.execute_sql("UPDATE orders SET amount = amount + 1 WHERE id % 5 = 0")
-    conn.execute_sql("DELETE FROM orders WHERE id % 11 = 0")
-    conn.execute_sql("INSERT INTO orders VALUES (100000, 3, 1)")
 
 
 @pytest.fixture
@@ -50,12 +27,6 @@ def pair(tmp_path, _sock_path):
     finally:
         follower.stop()
         leader.stop()
-
-
-def bootstraps(follower):
-    """How many bootstraps the follower's log records, every boot's."""
-    with open(follower.log_path) as f:
-        return f.read().count("replication: bootstrapped at")
 
 
 def test_a_follower_bootstraps_then_applies_every_commit(pair):
@@ -139,7 +110,7 @@ def test_a_restarted_primary_is_followed_on(pair, graceful):
     assert bootstraps(follower) == 1
 
 
-@pytest.mark.parametrize("stage", ["push", "catalog", "record"])
+@pytest.mark.parametrize("stage", ["push", "catalog", "joined"])
 def test_a_crashed_follower_resumes_without_applying_twice(pair, stage):
     leader, follower = pair
     leader.start()
@@ -212,7 +183,7 @@ def test_another_history_bootstraps_again(tmp_path, _sock_path):
             proc.stop()
 
 
-def test_a_promoted_follower_takes_writes_and_never_follows_again(pair):
+def test_a_promoted_follower_takes_writes_and_keeps_them(pair):
     leader, follower = pair
     leader.start()
     with gnitz.connect(leader.target) as p:
@@ -238,14 +209,21 @@ def test_a_promoted_follower_takes_writes_and_never_follows_again(pair):
         (fresh,) = [r.table_id for r in rows(f, "SELECT table_id FROM _system.tables WHERE name = 'fresh'")]
         assert fresh > max(relations)
         assert bag(rows(f, "SELECT total FROM totals WHERE customer = 1"))
-    follower.stop()
-    code = follower.start_expecting_exit("was a follower that was promoted")
-    assert code != 0
     # Without --follow it serves, and keeps what it took.
+    following = list(follower.extra_args)
     follower.extra_args = []
-    follower.start()
+    follower.restart()
     with gnitz.connect(follower.target) as f:
         assert rows(f, "SELECT k FROM fresh") == []
+    # Following its old primary again would drop writes that primary never
+    # made: refused, until its data directory is emptied.
+    leader.start()
+    follower.stop()
+    follower.extra_args = following
+    assert follower.start_expecting_exit("holds writes it took as a primary") != 0
+    shutil.rmtree(follower.data_dir)
+    follower.start()
+    check(leader, follower)
 
 
 def test_a_follower_served_without_follow_is_promoted(pair):
@@ -264,7 +242,7 @@ def test_a_follower_served_without_follow_is_promoted(pair):
         f.execute_sql("INSERT INTO orders VALUES (9000, 1, 1)")
     follower.stop()
     follower.extra_args = following
-    assert follower.start_expecting_exit("was a follower that was promoted") != 0
+    assert follower.start_expecting_exit("holds writes it took as a primary") != 0
 
 
 def test_a_follower_of_a_server_keeping_no_log_fails_and_refuses_writes(tmp_path, _sock_path):

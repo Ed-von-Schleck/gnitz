@@ -29,7 +29,7 @@ mod stamp;
 mod unique_pk;
 
 pub use circuit_state::{CircuitState, StateIdx, StateLayout};
-pub use dirs::{ChildAddr, ChildKind, DirLock, lock_data_dir, relation_dir, reset_data_dir};
+pub use dirs::{ChildAddr, ChildKind, DirLock, lock_data_dir, relation_dir, reset_data_dir, stored_mark};
 pub use disk_usage::{DiskUsage, disk_usage};
 use feed::Feed;
 pub use ingest::Landing;

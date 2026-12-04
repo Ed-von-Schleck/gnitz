@@ -345,7 +345,7 @@ pub(super) async fn commit_write(
         families.iter().all(|f| tids.binary_search(&f.tid).is_ok()),
         "a commit bumps only tables whose lock it holds"
     );
-    shared.committer.write(families, held, followed).await
+    shared.committer.write(families, held, followed, 0).await
 }
 
 /// The families of a `verb` write of `frames`, in frame order, a `PUSH_TXN`

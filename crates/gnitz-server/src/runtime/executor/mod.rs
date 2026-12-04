@@ -32,7 +32,7 @@ mod validate;
 mod write;
 
 use gnitz_foundation::{gnitz_debug, gnitz_error, gnitz_info, gnitz_note, gnitz_warn};
-use std::cell::{Cell, Ref};
+use std::cell::{Cell, Ref, RefCell};
 use std::os::fd::{AsFd, OwnedFd};
 use std::rc::Rc;
 use std::time::Duration;
@@ -45,6 +45,7 @@ use self::snapshot::HeldSnapshots;
 use self::write::{OpenWrite, Writes};
 use crate::catalog::CatalogEngine;
 use crate::runtime::frame::WireMsg;
+use crate::runtime::lineage::Lineage;
 use crate::runtime::listen::ClientListener;
 use crate::runtime::master::MasterDispatcher;
 use crate::runtime::reactor::{Peer, RecvBuf, SendBody, Train};
@@ -98,16 +99,19 @@ struct Shared {
     server_tables: server_table::ServerTables,
     /// What this server follows, when it was started as a follower.
     follower: Option<follow::Follower>,
+    /// What this data directory follows, or followed until it was promoted.
+    lineage: RefCell<Option<Lineage>>,
 }
 
 impl Shared {
     /// The state of an executor over `dispatcher`, and the request queues of
-    /// its committer and its delta pump.
+    /// its committer and its delta pump: a follower's where `lineage` is not
+    /// promoted.
     fn new(
         dispatcher: MasterDispatcher,
         hello_timeout: Duration,
         backup_dir: Option<String>,
-        follower: Option<follow::Follower>,
+        lineage: Option<Lineage>,
     ) -> (&'static Shared, CommitRequests, chan::Receiver<oneshot::Sender<()>>) {
         let boot_seed = dispatcher.sal().watermark();
         let (committer, committer_rx) = Committer::new();
@@ -122,7 +126,8 @@ impl Shared {
             last_snapshot: Cell::new(0),
             backup_dir,
             server_tables: server_table::ServerTables::default(),
-            follower,
+            follower: lineage.as_ref().filter(|l| !l.promoted).map(follow::Follower::new),
+            lineage: RefCell::new(lineage),
         }));
         (shared, committer_rx, asks)
     }
@@ -144,11 +149,11 @@ impl Shared {
 // ---------------------------------------------------------------------------
 
 /// Serve `listeners` until a shutdown signal, having run the final checkpoint;
-/// as a follower of `follow`, when it names a primary.
+/// under `lineage`, as the boot settled it: a follower's while not promoted.
 pub(super) async fn serve(
     dispatcher: MasterDispatcher,
     backup_dir: Option<String>,
-    follow: Option<String>,
+    lineage: Option<Lineage>,
     listeners: Vec<ClientListener>,
 ) {
     let reactor = dispatcher.reactor();
@@ -158,21 +163,11 @@ pub(super) async fn serve(
     ));
     let patient_gap = Duration::from_millis(gnitz_foundation::env::env_num("GNITZ_PATIENT_TICK_GAP_MS", 10));
     let step_intervals = ServerTable::ALL.map(ServerTable::interval);
-    let followed = dispatcher.cat().followed();
-    let follower = follow.map(|target| follow::Follower::new(target, followed));
-    let (shared, committer_rx, asks) = Shared::new(dispatcher, hello_timeout, backup_dir, follower);
+    let (shared, committer_rx, asks) = Shared::new(dispatcher, hello_timeout, backup_dir, lineage);
 
     let mut signals = signals::Signals::open();
     reactor.spawn(shared.dispatcher.sal().run_syncs(reactor));
     reactor.spawn(committer::run(committer_rx, shared));
-    // A follower's data directory served without --follow takes writes from
-    // here on.
-    if shared.follower.is_none() && followed.is_some() {
-        match repl::record_promotion(shared).await {
-            Ok(_) => gnitz_info!("replication: a follower's data directory, served without --follow: promoted"),
-            Err(e) => gnitz_error!("replication: recording the promotion failed: {}", e.text),
-        }
-    }
     if let Some(follower) = &shared.follower {
         reactor.spawn(follow::run(shared, follower));
     }
@@ -399,7 +394,8 @@ async fn handle_message(
         Ok(ClientVerb::ReplOpen) => repl::open(shared, peer, snapshots).await.map(|()| None),
         Ok(ClientVerb::ReplStatus) => repl::status(shared, peer, &hdr).await.map(|()| None),
         Ok(ClientVerb::ReplPoll) => repl::poll(shared, peer, blob).await.map(Some),
-        Ok(ClientVerb::Promote) => repl::promote(shared).await.map(Some),
+        Ok(ClientVerb::ReplJoin) => repl::join(shared, peer, &hdr).await.map(|()| None),
+        Ok(ClientVerb::Promote) => repl::promote(shared).await.map(|()| Some(0)),
         Err(e) => Err(e.into()),
     };
     match answered {

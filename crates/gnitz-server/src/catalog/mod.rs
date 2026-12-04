@@ -81,9 +81,6 @@ pub(crate) struct CatalogEngine {
     /// make a catalog object id single-use: the precheck admits a create under
     /// neither.
     pub(in crate::catalog) used_ids: FxHashSet<u64>,
-    /// The newest SAL zone applied to the system families; every system flush
-    /// records it as its replay floor.
-    pub(in crate::catalog) applied_zone: u64,
     /// What this boot resumes: decided once, before any store opens.
     pub(crate) boot: BootVerdict,
 }

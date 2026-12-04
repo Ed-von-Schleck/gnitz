@@ -4,12 +4,13 @@
 use gnitz_store::relation::{Foreign, STORE_FORMAT};
 use gnitz_wire::{RELEASE, format_digest};
 
+use super::lineage::LINEAGE_FORMAT;
 use super::sal::SAL_FORMAT;
 
 /// The format of everything a server keeps under its data directory: the
-/// stores and the SAL. `data_format_is_pinned` fails until a change to it is
+/// stores, the SAL and a follower's lineage. `data_format_is_pinned` fails until a change to it is
 /// pinned, so a release that moves it is known to need a dump and restore.
-pub(crate) const DATA_FORMAT: u64 = format_digest(&[STORE_FORMAT, SAL_FORMAT]);
+pub(crate) const DATA_FORMAT: u64 = format_digest(&[STORE_FORMAT, SAL_FORMAT, LINEAGE_FORMAT]);
 
 /// Why the data directory at `dir` is refused, and how its data is carried
 /// over to this build.

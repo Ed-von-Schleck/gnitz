@@ -155,21 +155,15 @@ impl CatalogEngine {
 
     /// Apply catalog groups another server committed, each as it logged them —
     /// its drop cascade already expanded, so neither prechecked nor expanded
-    /// again — in order, then record that this server applied through
-    /// `followed` (`None`: no position, as a bootstrap begins), each group laid
-    /// out through `sink` before it is applied. The `sequences` rows that are
-    /// each server's own are passed over. Undone as a refused
-    /// [`Self::apply_bundle`] is.
+    /// again — in order, each group laid out through `sink` before it is
+    /// applied. The `sequences` rows that are each server's own are passed
+    /// over. Undone as a refused [`Self::apply_bundle`] is.
     pub(crate) fn apply_replicated(
         &mut self,
         groups: Vec<(SysFamily, Batch)>,
-        followed: Option<(u64, u64)>,
         sink: &mut ZoneSink<'_>,
     ) -> Result<AppliedDdl, ZoneError> {
-        let mut groups: Vec<_> = (groups.into_iter())
-            .map(|(family, rows)| (family, Self::strip_local(family, rows)))
-            .collect();
-        groups.push((SysFamily::Sequence, self.followed_delta(followed)));
+        let groups = (groups.into_iter()).map(|(family, rows)| (family, Self::strip_local(family, rows)));
         let mut zone = Vec::new();
         match self.apply_groups(groups, &mut zone, sink) {
             Ok(()) => Ok(AppliedDdl::of(&zone)),
@@ -182,7 +176,7 @@ impl CatalogEngine {
     /// must negate; on `Err`, `zone` holds what was applied.
     fn apply_groups(
         &mut self,
-        groups: Vec<(SysFamily, Batch)>,
+        groups: impl IntoIterator<Item = (SysFamily, Batch)>,
         zone: &mut Vec<ZoneGroup>,
         sink: &mut ZoneSink<'_>,
     ) -> Result<(), WireFault> {
@@ -269,19 +263,5 @@ impl CatalogEngine {
             true => Landing::Pending,
             false => Landing::CUT,
         }
-    }
-
-    // -- Applied zone -------------------------------------------------------------
-
-    /// Record that the system families hold every row of zone `zone_lsn`: every
-    /// system flush after it records this floor.
-    pub(crate) fn mark_zone_applied(&mut self, zone_lsn: u64) {
-        self.applied_zone = self.applied_zone.max(zone_lsn);
-    }
-
-    /// The newest zone the system families hold: their replay floor at the next
-    /// system flush.
-    pub(crate) fn applied_zone(&self) -> u64 {
-        self.applied_zone
     }
 }

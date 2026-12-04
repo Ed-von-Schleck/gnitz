@@ -18,7 +18,7 @@ pub(super) const PREFIX_BYTES: usize = std::mem::size_of::<AtomicU64>();
 
 /// `(epoch << 32) | low`.
 #[inline]
-pub(super) const fn epoch_word(epoch: u32, low: u64) -> u64 {
+pub(crate) const fn epoch_word(epoch: u32, low: u64) -> u64 {
     (epoch as u64) << 32 | low
 }
 
@@ -258,6 +258,13 @@ impl GroupHead {
         self.flags & FLAG_ZONE_END != 0
     }
 
+    /// On a zone's last member, the zone's origin: the replication position, in
+    /// the history its server follows, of the zone it replicates. `0` on every
+    /// other group, and on a zone that replicates none.
+    pub(super) fn origin(&self) -> u64 {
+        if self.zone_end() { self.request.arg1 } else { 0 }
+    }
+
     /// Whether the group holds one payload for every addressed worker.
     pub(super) fn shared(&self) -> bool {
         self.flags & FLAG_SHARED != 0
@@ -320,6 +327,18 @@ impl Header {
     pub(super) fn set_zone_end(hdr: &mut [u8]) {
         debug_assert!(hdr[OFF_FLAGS] & FLAG_ZONE != 0, "only a zone member closes a zone");
         hdr[OFF_FLAGS] |= FLAG_ZONE_END;
+    }
+
+    /// Stamp the encoded, unsealed header `hdr` of a zone's last member with the
+    /// zone's origin ([`GroupHead::origin`]), in the request argument no ingest
+    /// carries anything in.
+    pub(super) fn set_origin(hdr: &mut [u8], origin: u64) {
+        debug_assert!(
+            hdr[OFF_FLAGS] & FLAG_ZONE_END != 0,
+            "only a zone's last member carries its origin"
+        );
+        debug_assert_eq!(read_u64_le(hdr, OFF_ARG1), 0, "an ingest's second argument is free");
+        write_u64_le(hdr, OFF_ARG1, origin);
     }
 
     /// Stamp the digest of the encoded header `hdr`: it verifies from here on.

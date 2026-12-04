@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use super::format::{SalMessageKind, epoch_word, next_epoch, word_epoch};
+use super::format::{SalMessageKind, epoch_word, next_epoch, word_epoch, word_offset};
 use super::log::{SalLog, SalMessage};
 use super::reader::SalReader;
 use super::request::Ingest;
@@ -64,6 +64,57 @@ impl CommittedTail {
     /// written at or below a floor is one a later boot takes for flushed.
     pub(crate) fn write_above(&mut self, floor: u64) {
         self.live_epoch = self.live_epoch.max(next_epoch(word_epoch(floor)));
+    }
+
+    /// Each zone the tail closes, in log order: its LSN, which is its
+    /// replication position, and its origin, `0` for none.
+    pub(crate) fn zones(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.groups()
+            .filter(|m| m.head.zone_end())
+            .map(|m| (self.lsn(&m), m.head.origin()))
+    }
+
+    /// The position the tail starts at: every zone of an earlier epoch is in
+    /// the stores already.
+    pub(crate) fn start(&self) -> u64 {
+        epoch_word(self.epoch, 0)
+    }
+
+    /// The position of the last zone the tail closes, `None` for a tail that
+    /// closes none.
+    pub(crate) fn last_zone(&self) -> Option<u64> {
+        (self.end > 0).then(|| epoch_word(self.epoch, self.end))
+    }
+
+    /// The position of the last zone the tail closes at or below `limit`,
+    /// `None` where it closes none.
+    pub(crate) fn last_zone_at(&self, limit: u64) -> Option<u64> {
+        (self.zones())
+            .map(|(lsn, _)| lsn)
+            .take_while(|&lsn| lsn <= limit)
+            .last()
+    }
+
+    /// Replay only the zones at or below `limit`, a position of the tail's
+    /// epoch: the zones past it are dropped from this log, as if they had never
+    /// closed.
+    pub(crate) fn limit_to(&mut self, limit: u64) {
+        assert_eq!(
+            word_epoch(limit),
+            self.epoch,
+            "a replay limit is a position of the tail"
+        );
+        self.end = self.last_zone_at(limit).map_or(0, word_offset);
+    }
+
+    /// The origin of the last zone past `base`, a position of this log, that
+    /// carries one; `0` for none. The zones up to `base` replicate another
+    /// history than the one its lineage follows.
+    pub(crate) fn origin_after(&self, base: u64) -> u64 {
+        (self.zones())
+            .filter(|&(lsn, origin)| lsn > base && origin != 0)
+            .last()
+            .map_or(0, |(_, origin)| origin)
     }
 
     /// Whether a push committed since the last base round: this boot's replay

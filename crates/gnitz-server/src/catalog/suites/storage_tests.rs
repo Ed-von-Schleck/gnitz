@@ -76,7 +76,7 @@ fn a_view_reaching_the_storage_table_awaits_rebuild_at_reopen() {
     let (direct, downstream) = views_reading_storage(&mut engine);
     let over_table = register_identity_view(&mut engine, tid, "v_table", &cols);
 
-    let g = engine.advance_durable_generation().unwrap();
+    let g = engine.advance_durable_generation(0).unwrap();
     engine.registry.checkpoint_ephemeral([], g, |_| true).unwrap();
     engine.close();
 

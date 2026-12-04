@@ -299,7 +299,7 @@ fn refused_then_applied(
     let watermark = disp.sal().watermark();
 
     let e = disp
-        .emit_zone(&mut excl, |cat, sink| cat.apply_bundle(make(), sink).map(drop))
+        .emit_zone(&mut excl, 0, |cat, sink| cat.apply_bundle(make(), sink).map(drop))
         .expect_err("no room for the zone");
     assert_eq!(e.status, WireStatus::SalFull, "{e}");
     assert_eq!(
@@ -311,8 +311,9 @@ fn refused_then_applied(
 
     // At worker count 0 the round owes no ACK.
     drop(excl);
-    disp.reactor().block_on(disp.checkpoint_base(&disp.alone()));
-    disp.emit_zone(&mut disp.sal().excl(), |cat, sink| cat.apply_bundle(make(), sink))
+    disp.reactor()
+        .block_on(disp.checkpoint_base(&disp.alone(), async || {}));
+    disp.emit_zone(&mut disp.sal().excl(), 0, |cat, sink| cat.apply_bundle(make(), sink))
         .expect("the rewound log takes the zone");
     applied(&disp);
 
@@ -481,7 +482,7 @@ fn a_checkpoint_bumps_the_generation_once_iff_a_push_was_written() {
         disp.reactor()
             .block_on(async {
                 let alone = disp.apply_lock().await;
-                disp.checkpoint_base(&alone).await;
+                disp.checkpoint_base(&alone, async || {}).await;
                 assert_eq!(disp.sal().epoch(), epoch + 1, "the base round's rewind");
                 assert_eq!(disp.sal().cursor(), 0);
                 disp.checkpoint_ephemeral(&alone).await?;

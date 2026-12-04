@@ -238,10 +238,10 @@ fn sequence_advances_leave_no_negative_ghost() {
     let cols = vec![col_def("id", TypeCode::U64), col_def("val", TypeCode::I64)];
     engine.create_table("s.t", &cols, &[0]).unwrap();
     engine.create_index("s.t", &["val"], false).unwrap();
-    engine.advance_durable_generation().unwrap();
+    engine.advance_durable_generation(0).unwrap();
     // …and a second round, where each retraction now has a live row to cancel.
     engine.create_table("s.t2", &cols, &[0]).unwrap();
-    engine.advance_durable_generation().unwrap();
+    engine.advance_durable_generation(0).unwrap();
 
     assert_eq!(
         count_negative_records(engine.sys_relation(SysFamily::Sequence).cursor()),

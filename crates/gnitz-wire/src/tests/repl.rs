@@ -39,3 +39,15 @@ fn piece_refuses_unknown_bits() {
     hdr.arg1 |= 1 << 9;
     assert!(Piece::read(&hdr).is_err());
 }
+
+#[test]
+fn a_join_answer_reads_back_from_its_header() {
+    for fork in [None, Some(0x2_0000_0040)] {
+        let joined = ReplJoined {
+            history: 0xdead_beef_0000_0001,
+            position: 0x3_0000_0108,
+            fork,
+        };
+        assert_eq!(ReplJoined::read(&joined.header()), joined);
+    }
+}
