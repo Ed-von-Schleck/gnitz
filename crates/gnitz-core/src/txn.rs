@@ -169,16 +169,12 @@ impl GnitzClient {
                 "the transaction was aborted by a failed statement; it is rolled back",
             ));
         }
-        let written: Vec<u64> = buf.tables.iter().map(TableWrites::tid).collect();
         let families = buf.into_families();
         if families.is_empty() {
             return Ok(0);
         }
         self.ack(Request::PushTxn(&families)).await.map_err(|e| match e {
-            ClientError::Refused(WireFault { status: WireStatus::StaleCatalog, text }) => {
-                self.kept.retain(|_, rel| !written.contains(&rel.tid));
-                conflict(text)
-            }
+            ClientError::Refused(WireFault { status: WireStatus::StaleCatalog, text }) => conflict(text),
             e => e,
         })
     }
@@ -534,20 +530,19 @@ impl GnitzClient {
                     continue;
                 }
                 // The table its foreign key names: the descriptor this client
-                // keeps under that name, or a fresh RESOLVE. A name that
-                // resolves to another table is refused `StaleCatalog`, so the
+                // keeps under that name, else a fresh RESOLVE. A name that no
+                // longer resolves to it is refused `StaleCatalog`, so the
                 // statement is planned again.
                 let desc = match self.kept_desc(name) {
-                    Some(desc) => desc,
-                    None => self.resolve_relation(name).await?,
+                    Some(desc) if desc.tid == child => Some(desc),
+                    _ => self.resolve(name).await?,
                 };
-                if desc.tid != child {
-                    self.kept.remove(name);
-                    return Err(ClientError::Refused(WireFault {
+                let desc = desc.filter(|d| d.tid == child).ok_or_else(|| {
+                    ClientError::Refused(WireFault {
                         status: WireStatus::StaleCatalog,
                         text: format!("table '{name}' changed during this transaction"),
-                    }));
-                }
+                    })
+                })?;
                 let take = std::iter::from_fn(|| values.pop_first()).take(MAX_RANGE_SPANS);
                 round.push((desc, col, take.collect()));
             }
@@ -563,15 +558,7 @@ impl GnitzClient {
                     whole_table: false,
                 });
             }
-            let done = (self.read_modify_write_all(reads, |t, held| retract(t, held, &mut pending))).await;
-            // A child is no name a plan resolves again: forgotten, the
-            // statement run again resolves it afresh.
-            if let Err(e) = &done
-                && e.status() == Some(WireStatus::StaleCatalog)
-            {
-                self.kept.retain(|_, rel| !round.iter().any(|(d, ..)| d.tid == rel.tid));
-            }
-            done?;
+            (self.read_modify_write_all(reads, |t, held| retract(t, held, &mut pending))).await?;
         }
     }
 }

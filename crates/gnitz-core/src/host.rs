@@ -17,6 +17,7 @@ use crate::client::GnitzClient;
 use crate::error::ClientError;
 use crate::pushed::Delivery;
 use crate::transport::{Interest, poll_fd_or_cancel};
+use gnitz_wire::WireStatus;
 
 /// What [`BlockingHost::with_hook`] runs.
 type ParkHook = Box<dyn FnMut() -> Result<(), Box<dyn std::error::Error + Send + Sync>> + Send>;
@@ -164,10 +165,15 @@ impl<T> Future for Pending<'_, T> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         let sent = &mut this.sent;
-        this.client
-            .session
+        let done = (this.client.session)
             .poll_until(&mut *this.client.host, cx, |_| sent.try_take())
-            .map(Result::flatten)
+            .map(Result::flatten);
+        if let Poll::Ready(Err(e)) = &done
+            && e.status() == Some(WireStatus::StaleCatalog)
+        {
+            this.client.kept.clear();
+        }
+        done
     }
 }
 

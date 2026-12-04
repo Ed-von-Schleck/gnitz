@@ -281,6 +281,21 @@ fn a_second_client_sees_a_rename_then_recreate() {
     assert_eq!(a.scan("u", &["id", "v"]), [[1, 100, 1]]);
 }
 
+/// A schema dropped under a kept descriptor: the second client's statement is
+/// refused, and so is the RESOLVE it plans again with, the schema being gone;
+/// that refusal forgets the descriptor, so the next statement sends its RESOLVE
+/// alone rather than the stale read again.
+#[test]
+fn a_dropped_schema_forgets_the_kept_descriptor() {
+    let mut a = Db::boot(1);
+    let mut b = a.peer();
+    a.exec(T_ID_V);
+    assert_eq!(cost(&mut b, "SELECT * FROM t"), 2, "resolve, read");
+    block_on(a.client.drop_schema(&[a.sn.as_str()], true, false)).unwrap();
+    assert_eq!(cost(&mut b, "SELECT * FROM t"), 2, "refused read, refused resolve");
+    assert_eq!(cost(&mut b, "SELECT * FROM t"), 1, "refused resolve");
+}
+
 /// A blocking host whose next wait, once armed, is interrupted.
 struct Interruptible {
     host: BlockingHost,

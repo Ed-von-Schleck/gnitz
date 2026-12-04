@@ -222,11 +222,10 @@ fn a_snapshot_holds_the_serial_positions_of_its_cut() {
         ..TableDef::new(rel(&sn, "t"), schema.clone())
     }))
     .unwrap();
-    let desc = block_on(client.resolve_relation(&rel(&sn, "t"))).unwrap();
-    let base = block_on(client.reserve_serial_ids(&desc, 40_000)).unwrap();
+    let base = block_on(client.reserve_serial_exact(tid, 40_000)).unwrap();
     let id = block_on(client.snapshot_open()).unwrap();
     let serials = block_on(client.snapshot_serials(id)).unwrap();
-    assert_eq!(serials.get(&tid).copied(), Some(base as u64 + 39_999));
+    assert_eq!(serials.get(&tid).copied(), Some(base + 39_999));
 }
 
 #[test]

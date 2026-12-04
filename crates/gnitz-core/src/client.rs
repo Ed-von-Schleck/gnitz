@@ -1,6 +1,5 @@
-//! The client: one session and the host it waits through, with the verbs
-//! every other `impl GnitzClient` file builds on — waiting, ids, requests and
-//! relation resolution.
+//! The client: one session and the host it waits through, with its base
+//! verbs — waiting, SERIAL ids, requests and relation resolution.
 
 use std::collections::HashMap;
 use std::future::poll_fn;
@@ -10,7 +9,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use gnitz_wire::Target;
-use gnitz_wire::multi_frame::{DeltaCursor, SubId};
+use gnitz_wire::multi_frame::SubId;
 use gnitz_wire::{ReadSpec, WireConflictMode};
 
 use crate::connection::{RelDescriptor, Request, ScanReply, Session};
@@ -27,7 +26,7 @@ pub struct GnitzClient {
     pub(crate) host: Box<dyn Host>,
     pub(crate) session: Session,
     /// Per table, the SERIAL ids a reservation drew and no INSERT has taken. A
-    /// disconnect discards them (an intentional, PostgreSQL-style gap): a server
+    /// reconnect discards them (an intentional, PostgreSQL-style gap): a server
     /// that crashed may hand the ids no committed row took to another client.
     serial_cache: HashMap<u64, std::ops::Range<u64>>,
     /// Open transaction, if any; `None` is autocommit. Every user-table write
@@ -42,7 +41,8 @@ pub struct GnitzClient {
     /// they feed.
     pub(crate) received: Arc<Mutex<crate::pushed::Received>>,
     /// Qualified name → the descriptor its last RESOLVE answered, for
-    /// [`Self::kept_desc`]. This client's own DDL drops the relations it wrote.
+    /// [`Self::kept_desc`]. This client's own DDL drops the relations it wrote,
+    /// and an awaited request refused `StaleCatalog` drops every one.
     pub(crate) kept: HashMap<RelName, Arc<RelDescriptor>>,
     /// The next subscription id this client asks for. One id names one
     /// subscription for the client's whole life: a reader still holding an id
@@ -188,7 +188,7 @@ impl GnitzClient {
         .await
     }
 
-    // ── Catalog and SERIAL ids ─────────────────────────────────────────────
+    // ── SERIAL ids ─────────────────────────────────────────────────────────
 
     /// Reserve `count` contiguous SERIAL ids for `table` and return the first,
     /// so an INSERT that knows its row count pays one round trip rather than
@@ -266,56 +266,21 @@ impl GnitzClient {
         self.wait(sent)
     }
 
-    /// Read a view's delta feed under `spec`, with the cursor to poll from
-    /// next. The reply comes back in `reply_schema`, weights and all.
-    ///
-    /// With no `from` it bootstraps: the view's whole current value at its true
-    /// net weights, which replaces a copy's state rather than adding to it.
-    /// After `from` it is every delta the view emitted since: apply it and store
-    /// the new cursor; there is nothing to reconcile.
-    ///
-    /// `spec` is an encoded `ReadSpec` forwarding rows with no cut: the reply is
-    /// that spec applied to the view, in `reply_schema`, which is the view's own
-    /// under `ReadSpec::all_rows` of no bound. Every later poll of the copy
-    /// carries the same `spec`.
-    ///
-    /// A cursor the feed does not continue — its rounds dropped, or handed out
-    /// by another boot, relation or `spec` — is refused as `DeltaExpired`:
-    /// discard the copy and bootstrap again.
-    ///
-    /// It carries every push acknowledged before it, and is answered at once:
-    /// only a sync waits for a view to change.
-    pub fn delta_read(
-        &mut self,
-        view: impl Into<Target>,
-        from: Option<DeltaCursor>,
-        reply_schema: &Arc<Schema>,
-        spec: &[u8],
-    ) -> Pending<'_, (ScanReply, DeltaCursor)> {
-        let sent = self
-            .session
-            .submit_delta_read(view.into(), from, reply_schema, spec, None);
-        self.wait(sent)
-    }
-
-    // ── Reads, by the freshness asked for ──────────────────────────────────
+    // ── Relation descriptors ───────────────────────────────────────────────
     //
-    // `resolve` and `scan_many` ask the server; `mirrored_desc` and
-    // `scan_spec`, with the mirror's other verbs, consult the copy
-    // first, and `kept_desc` the last RESOLVE's answer. **The gate is what the
-    // copy holds, never whether a store is attached**, so a client with one
-    // reads exactly like a client without for every relation the copy does
-    // not hold.
+    // `resolve` asks the server, `kept_desc` gives what it last answered, and
+    // `mirrored_desc` reads the copy.
 
     /// The descriptor for `name` as the server answers it now, or `None` when
     /// no such relation exists; `Err` is a missing schema or a decode error.
     pub async fn resolve(&mut self, name: &RelName) -> Result<Option<Arc<RelDescriptor>>, ClientError> {
+        // Forgotten first, so a refused RESOLVE leaves no stale answer kept.
+        self.kept.remove(name);
         let sent = self.session.submit_resolve(name.key());
         let found = self.wait(sent).await?;
-        match &found {
-            Some(desc) => self.kept.insert(name.clone(), Arc::clone(desc)),
-            None => self.kept.remove(name),
-        };
+        if let Some(desc) = &found {
+            self.kept.insert(name.clone(), Arc::clone(desc));
+        }
         Ok(found)
     }
 

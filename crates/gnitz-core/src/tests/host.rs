@@ -190,6 +190,24 @@ fn detached_requests_are_answered_by_one_wait() {
     peer.join().unwrap();
 }
 
+/// A verb that sends two requests before it waits makes room for the second:
+/// started one short of the in-flight cap, a DDL that reads the catalog
+/// alongside its id allocation sends that read rather than refusing it.
+#[test]
+fn a_verb_of_two_requests_makes_room_for_the_second() {
+    let (mut c, peer) = client_pair();
+    let peer = numbering_peer(peer);
+    let owed: Vec<_> = (1..crate::MAX_IN_FLIGHT)
+        .map(|_| c.ack(Request::AllocIds(1)).detach())
+        .collect();
+    // The peer answers the catalog read as an id allocation, so the call
+    // itself fails to decode; only what it sent is asserted.
+    let _ = block_on(c.create_schema("s", true));
+    assert_eq!(c.requests_sent(), crate::MAX_IN_FLIGHT as u64 + 1);
+    drop((owed, c));
+    peer.join().unwrap();
+}
+
 /// A reply still owed when its session goes resolves `Closed`, on a replaced
 /// connection's too: nothing waits on a session that is gone.
 #[test]

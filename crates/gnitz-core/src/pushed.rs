@@ -1,6 +1,6 @@
 //! A connection's sync, and the verbs of a reader that keeps its own copy:
-//! subscribe, then sync, which answers with the view's deltas since and
-//! advances every mirrored view.
+//! a delta read, or a subscription, then sync, which answers with the view's
+//! deltas since and advances every mirrored view.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -11,7 +11,7 @@ use crate::batch::decode_wal_blocks;
 use crate::client::GnitzClient;
 use crate::connection::{Held, ScanReply, draw_subs, park, untaken};
 use crate::error::ClientError;
-use crate::host::Sent;
+use crate::host::{Pending, Sent};
 use crate::mirror::PollOutcome;
 use gnitz_foundation::sync::lock;
 use gnitz_wire::Target;
@@ -117,6 +117,38 @@ pub struct Synced {
 }
 
 impl GnitzClient {
+    /// Read a view's delta feed under `spec`, with the cursor to poll from
+    /// next. The reply comes back in `reply_schema`, weights and all.
+    ///
+    /// With no `from` it bootstraps: the view's whole current value at its true
+    /// net weights, which replaces a copy's state rather than adding to it.
+    /// After `from` it is every delta the view emitted since: apply it and store
+    /// the new cursor; there is nothing to reconcile.
+    ///
+    /// `spec` is an encoded `ReadSpec` forwarding rows with no cut: the reply is
+    /// that spec applied to the view, in `reply_schema`, which is the view's own
+    /// under `ReadSpec::all_rows` of no bound. Every later poll of the copy
+    /// carries the same `spec`.
+    ///
+    /// A cursor the feed does not continue — its rounds dropped, or handed out
+    /// by another boot, relation or `spec` — is refused as `DeltaExpired`:
+    /// discard the copy and bootstrap again.
+    ///
+    /// It carries every push acknowledged before it, and is answered at once:
+    /// only a sync waits for a view to change.
+    pub fn delta_read(
+        &mut self,
+        view: impl Into<Target>,
+        from: Option<DeltaCursor>,
+        reply_schema: &Arc<Schema>,
+        spec: &[u8],
+    ) -> Pending<'_, (ScanReply, DeltaCursor)> {
+        let sent = self
+            .session
+            .submit_delta_read(view.into(), from, reply_schema, spec, None);
+        self.wait(sent)
+    }
+
     /// A delta read of `view` after `from` — whole with none — that stays
     /// subscribed from the cursor it answers with: the subscription's id, the
     /// rows and that cursor. A reply that does not decode ends the connection,

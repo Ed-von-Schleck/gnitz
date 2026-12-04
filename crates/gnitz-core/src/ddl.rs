@@ -777,6 +777,8 @@ impl GnitzClient {
         n: u64,
     ) -> Result<([ZSetBatch; N], u64), ClientError> {
         let ids = self.session.submit(Request::AllocIds(n));
+        // The ids took the room the caller made, so the read waits for its own.
+        self.make_room().await?;
         let cut = self.sys_cut(families, ReadBound::None).await?;
         Ok((cut, self.wait(ids).await?))
     }
