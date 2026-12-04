@@ -2,7 +2,7 @@
 # installs beside the client: what `gnitz.local_server` and the `gnitz` shell
 # run for development and tests. A wheel carries the binary alone.
 [build-system]
-requires      = ["maturin>=1.0,<2.0"]
+requires      = ["maturin>=1.16,<2.0"]
 build-backend = "maturin"
 
 [project]

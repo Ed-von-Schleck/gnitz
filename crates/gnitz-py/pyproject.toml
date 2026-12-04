@@ -1,5 +1,5 @@
 [build-system]
-requires      = ["maturin>=1.0,<2.0"]
+requires      = ["maturin>=1.16,<2.0"]
 build-backend = "maturin"
 
 [project]
@@ -35,7 +35,7 @@ dev = [
     "pytest-asyncio>=1.5",
     "ty>=1.1",
     "ruff>=0.17.6,<0.18",
-    "maturin>=1.0,<2.0",
+    "maturin>=1.16,<2.0",
     "jupyterlab>=4.0",
     # The differential test (difftest/) and its reference engines.
     "hypothesis>=6.140",
