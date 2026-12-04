@@ -52,7 +52,7 @@ with gnitz.local_server() as server, gnitz.connect(server.target) as conn:
     conn.execute_sql("INSERT INTO orders VALUES (1, 'ann', 30), (2, 'bob', 12)")
 ```
 
-The client needs Python 3.14 on Linux. `gnitz` is the client alone; the
+The client needs Python 3.14 or 3.15 on Linux. `gnitz` is the client alone; the
 `server` extra adds `gnitz-server`, which `gnitz.local_server()` runs for
 development and tests. Elsewhere, `gnitz.connect()` with no argument connects
 to `GNITZ_TARGET`.

@@ -5,7 +5,7 @@ uv add gnitz                  # the client
 uv add "gnitz[server]"        # the client and gnitz-server, for development and tests
 ```
 
-The client needs Python 3.14 on Linux, and a server of the same release.
+The client needs Python 3.14 or 3.15 on Linux, and a server of the same release.
 
 ## Connecting
 

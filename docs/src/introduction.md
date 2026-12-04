@@ -39,8 +39,10 @@ It fits poorly when:
   enough for a view that may lag, and
   [pg_ivm](https://github.com/sraoss/pg_ivm) maintains some views
   incrementally.
-- **You need more than one host, replication or failover.** A server is the
-  only copy of its data apart from its [backups](ops/backup.md).
+- **You need synchronous replication or automatic failover.** A primary
+  acknowledges a write without waiting for its [followers](ops/replication.md),
+  so a write it had not yet sent is lost with it, and nothing promotes a
+  follower by itself.
 - **You need roles or permissions.** Any client that connects may run any
   statement ([Security](ops/security.md)).
 - **You depend on the PostgreSQL ecosystem.** gnitz has its own wire protocol

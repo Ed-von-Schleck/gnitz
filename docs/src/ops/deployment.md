@@ -51,6 +51,12 @@ expect — two minutes is a reasonable start. A `SIGKILL` or a crash loses no
 acknowledged write to a table; the next boot replays the log since the last
 checkpoint.
 
+The log takes its whole size on disk at the first boot, so appending to it
+needs no more. The stored tables and views take more as they grow, and a server
+whose disk fills stops: with [exit code](configuration.md#exit-codes) 2 where
+a worker's write fails first, 134 where the master's does. Once the volume has
+room again it boots, and loses no acknowledged write.
+
 ## Logs
 
 The master process logs to stderr, and each worker to `worker_<N>.log` in the

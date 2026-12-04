@@ -28,16 +28,18 @@ jobs:
           - arch: aarch64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    env:
+      PYTHONS: python3.14 python3.15
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Build the client's wheel
+      - name: Build the client's wheels
         uses: PyO3/maturin-action@v1
         with:
           working-directory: crates/gnitz-py
           manylinux: "2_28"
-          args: --release --locked --interpreter python3.14 --out ../../wheels
+          args: --release --locked --interpreter ${{ env.PYTHONS }} --out ../../wheels
       - name: Build the server's wheel
         uses: PyO3/maturin-action@v1
         with:
@@ -46,17 +48,21 @@ jobs:
           args: --release --locked --out ../../wheels
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.14"
-      - name: Install both wheels and run a query on the server they bring
+          python-version: |
+            3.14
+            3.15
+      - name: Under each Python, install its wheels and run a query on the server they bring
         run: |
-          python -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install wheels/*.whl
-          "$RUNNER_TEMP/venv/bin/python" - <<'EOF'
+          for python in $PYTHONS; do
+            "$python" -m venv "$RUNNER_TEMP/$python"
+            "$RUNNER_TEMP/$python/bin/pip" install --no-index --find-links wheels gnitz gnitz-server
+            "$RUNNER_TEMP/$python/bin/python" - <<'EOF'
           import gnitz
           with gnitz.local_server() as server, gnitz.connect(server.target) as conn:
               [result] = conn.execute_sql("SELECT 1 AS one")
               assert [tuple(r) for r in result["rows"]] == [(1,)], result
           EOF
+          done
       - uses: actions/upload-artifact@v7
         with:
           name: artifacts-wheels-${{ matrix.arch }}

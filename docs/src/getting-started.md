@@ -78,7 +78,7 @@ The delete did not recompute the sum over `orders`; it subtracted 30 from
 uv add "gnitz[server]"        # or: pip install "gnitz[server]"
 ```
 
-The package needs Python 3.14 on Linux.
+The package needs Python 3.14 or 3.15 on Linux.
 
 ```python
 import gnitz
