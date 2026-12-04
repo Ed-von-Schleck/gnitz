@@ -29,6 +29,9 @@ ExecReload=/bin/kill -HUP $MAINPID
 KillMode=mixed
 TimeoutStopSec=120
 Restart=on-failure
+# Spaced so that a server that keeps failing, as one whose disk is full can,
+# never hits the start limit and gives up: it comes back once it has room.
+RestartSec=5s
 # A refused command line or GNITZ_* variable (64), or a data directory of
 # another release's storage format (65): every restart is refused the same way.
 RestartPreventExitStatus=64 65

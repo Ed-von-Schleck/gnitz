@@ -55,7 +55,8 @@ The log takes its whole size on disk at the first boot, so appending to it
 needs no more. The stored tables and views take more as they grow, and a server
 whose disk fills stops: with [exit code](configuration.md#exit-codes) 2 where
 a worker's write fails first, 134 where the master's does. Once the volume has
-room again it boots, and loses no acknowledged write.
+room again it boots, and loses no acknowledged write; the systemd unit retries
+every five seconds until it does.
 
 ## Logs
 
