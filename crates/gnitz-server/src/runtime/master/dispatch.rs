@@ -151,21 +151,29 @@ impl MasterDispatcher {
         Ok(())
     }
 
-    /// Backfill `view_ids` as one group, in id order: a view's id exceeds that of
-    /// every relation it scans.
-    pub(crate) async fn backfill_views_in_dep_order(
+    /// Write the backfill of `view_ids` as one group, in id order — a view's id
+    /// exceeds that of every relation it scans — and answer the wait for its
+    /// ACKs, `None` where `view_ids` is empty and nothing was written.
+    pub(crate) async fn emit_backfill(
         &self,
         _alone: &WriteGuard<ApplyLock>,
         view_ids: &[u64],
-    ) -> Result<(), WireFault> {
+    ) -> Result<Option<AckWait>, WireFault> {
         let mut ordered = view_ids.to_vec();
         ordered.sort_unstable();
         ordered.dedup();
         if ordered.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let at = self.sal.lock().await.apply(Apply::Backfill { views: ordered.into() })?;
-        self.reactor.applied_through(at).await;
+        Ok(Some(self.reactor.applied_through(at)))
+    }
+
+    /// [`Self::emit_backfill`], then its workers' ACKs.
+    pub(crate) async fn backfill(&self, alone: &WriteGuard<ApplyLock>, view_ids: &[u64]) -> Result<(), WireFault> {
+        if let Some(wait) = self.emit_backfill(alone, view_ids).await? {
+            wait.await;
+        }
         Ok(())
     }
 

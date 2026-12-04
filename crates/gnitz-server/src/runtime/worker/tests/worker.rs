@@ -158,6 +158,28 @@ fn in_wait_dispositions() {
     assert!(fault.text.contains("pk_probe"), "{fault}");
 }
 
+/// Inside a fill's exchange wait, a read of a view the fill writes parks, and so
+/// does a read of every store's size; a read of any other view answers: a fill
+/// writes only the views it fills.
+#[test]
+fn a_fill_parks_only_reads_of_what_it_fills() {
+    let (_dir, mut engine, tid) = table_engine(1, &u64_i64_cols());
+    let filled = register_identity_view(&mut engine, tid, "filled", &u64_i64_cols());
+    let other = register_identity_view(&mut engine, tid, "other", &u64_i64_cols());
+    let (schema, spec) = (make_schema_u64_i64(), all_rows());
+    let (mut wp, sal, rx) = test_worker(&mut engine);
+    wp.filling = Some([filled].into());
+
+    for (view, request_id) in [(filled, 1), (other, 2)] {
+        ask(&mut sal.excl(), scan(view, &schema, &spec), request_id).expect("group fits");
+    }
+    ask(&mut sal.excl(), Read::Storage, 3).expect("group fits");
+    drain_in_wait(&mut wp);
+
+    assert_eq!(owed(&wp.replies), [("parked", 1), ("parked", 3)]);
+    assert_eq!(reqs(&frames(&rx)), [2], "the other view's read answers in the wait");
+}
+
 /// One Tick group carrying two tids ticks both — each drains its buffered
 /// delta — and is ACKed at the position its write answered.
 #[test]

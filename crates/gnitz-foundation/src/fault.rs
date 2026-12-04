@@ -15,7 +15,7 @@
 //! override's does: a misspelt setting never leaves a seam silently inert.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::env::{BOOLEAN, POSITIVE, flag, parse, positive, raw};
 
@@ -83,11 +83,17 @@ impl Switch {
 
 /// A seam carrying a positive count (milliseconds, rows, bytes — whatever the
 /// caller's unit is).
-pub struct Count(Var<u64>);
+pub struct Count {
+    var: Var<u64>,
+    seen: AtomicU64,
+}
 
 impl Count {
     pub const fn new(var: &'static str) -> Self {
-        Count(Var::new(var))
+        Count {
+            var: Var::new(var),
+            seen: AtomicU64::new(0),
+        }
     }
 
     fn read(name: &str, raw: Option<&str>) -> Option<u64> {
@@ -96,7 +102,14 @@ impl Count {
 
     /// The count; `None` while the seam is disarmed.
     pub fn count(&self) -> Option<u64> {
-        self.0.get(Self::read)
+        self.var.get(Self::read)
+    }
+
+    /// Count one occurrence of the seam's event: true on the occurrence the
+    /// count names, false on every other and while disarmed.
+    pub fn take_nth(&self) -> bool {
+        self.count()
+            .is_some_and(|n| self.seen.fetch_add(1, Ordering::Relaxed) + 1 == n)
     }
 }
 

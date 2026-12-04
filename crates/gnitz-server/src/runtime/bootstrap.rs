@@ -374,7 +374,7 @@ pub(crate) fn server_main(args: ServerArgs, tls: Option<ResolvedTls>) -> Result<
         // Resume-vs-rebuild marker (asserted by the "no backfill on clean
         // restart" E2E): 0 ⇒ every view resumed from its checkpoint.
         gnitz_note!("recovery: rebuilding {} invalid view(s)", invalid.len());
-        disp.backfill_views_in_dep_order(&alone, &invalid)
+        disp.backfill(&alone, &invalid)
             .await
             .map_err(|e| format!("invalid-view rebuild failed: {e}"))?;
 

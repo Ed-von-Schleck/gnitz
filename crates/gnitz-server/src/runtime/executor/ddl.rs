@@ -5,7 +5,8 @@
 //! All take the SAL lock and emit the zone while the catalog applies it; only
 //! a [`CatalogZone`] awaits the zone's fsync.
 //!
-//! A [`CatalogZone`] additionally runs under the catalog write and the apply lock.
+//! A [`CatalogZone`] additionally applies its zone under the catalog write and
+//! the apply lock, and fills the views it creates under the apply lock alone.
 //! A sequence advance needs none of that: it has no DAG evaluation, and the
 //! row it logs is one no worker reads.
 
@@ -15,16 +16,14 @@ use super::{Shared, decode_fault, park_until};
 use crate::catalog::{
     AppliedDdl, CatalogEngine, DdlBundle, SysFamily, SysFamilyExt, ZoneError, ZoneSink, circuit_sources,
 };
-use crate::runtime::master::ApplyLock;
 use crate::runtime::sal::Read;
-use crate::runtime::sync::WriteGuard;
 use gnitz_foundation::fault::Switch;
 use gnitz_wire::{ClientVerb, PkColList, Target, WireFault};
 use gnitz_zset::repr::Batch;
 use std::ops::Range;
 
 /// `GNITZ_INJECT_DDL_HOLD_FOR_CHECKPOINT`: hold the first DDL, its zone written
-/// and its locks still held, until a task parks on the apply lock it holds.
+/// and its apply lock still held, until a task parks on that lock.
 /// Below a checkpoint threshold of one zone, and with no tick request
 /// outstanding, that task is the committer, inside the checkpoint the zone's
 /// crossing of the threshold woke it for. One-shot.
@@ -116,10 +115,16 @@ struct CatalogZone {
 impl CatalogZone {
     /// Apply the zone through `apply` and make it durable; returns its LSN.
     ///
-    /// The body runs under the catalog write, and the apply lock, so no tick
-    /// is in flight, every broadcast DdlSync lands between epochs, and no
-    /// checkpoint, which holds the lock from its base round through its
-    /// ephemeral round, runs inside it.
+    /// The whole body runs under the apply lock, so no tick is in flight, every
+    /// broadcast DdlSync lands between epochs, and no checkpoint, which holds
+    /// the lock from its base round through its ephemeral round, runs inside
+    /// it. The zone and the fill of the views it creates are laid out under the
+    /// catalog write too; the fill and the tick then run under the apply lock
+    /// alone, so the reads and writes queued on the catalog run beside them.
+    /// Each such read is behind the fill in the log.
+    ///
+    /// Once the zone is laid out a failure is no refusal: the process aborts,
+    /// and the boot rebuild refills what it left.
     ///
     /// The zone is applied and laid out under one hold of the SAL lock, with
     /// no await between: a zone the catalog or the log refuses is negated in
@@ -189,49 +194,41 @@ impl CatalogZone {
             gnitz_fatal_abort!("releasing the unique-index pre-flight's claims failed: {}", e.text);
         }
         let (applied, zone_lsn) = committed?;
-        after_zone(shared, &applies, &applied).await;
+
+        // Every per-relation state a durable DROP reclaims. Every table lock is
+        // taken under a catalog read guard, so the catalog write guard held here
+        // proves no task holds or awaits a lock being removed.
+        for &id in &applied.dropped_relations {
+            shared.writes.forget(id);
+            shared.dispatcher.forget_relation(id);
+        }
+        for &(owner_id, cols) in &applied.dropped_indexes {
+            shared.writes.checks.unique_filter_remove(owner_id, cols);
+        }
+        let filled = (shared.dispatcher.emit_backfill(&applies, &applied.created_views).await).unwrap_or_else(|e| {
+            gnitz_fatal_abort!("the backfill of a view created by a laid-out catalog zone failed: {e}")
+        });
+        drop(catalog);
+        if let Some(wait) = filled {
+            wait.await;
+        }
+        // After the backfill: a new view has read the sealed families, and their
+        // rows reach the views that already scanned them. The tick takes whatever
+        // user commit is pending too, laid out before this zone or since the
+        // catalog write was released: each lands above the cut the fill read.
+        if let Err(e) = shared.dispatcher.tick(&applies).await {
+            gnitz_fatal_abort!("catalog tick failed after a catalog zone was laid out: {e}");
+        }
+        // Any DDL may change what a parked sync reads: a view dropped, a source's
+        // token reset, catalog rows a view scans.
+        shared.dispatcher.wake_watches();
 
         if DDL_HOLD_FOR_CHECKPOINT.take_once() {
             park_until(shared, "ddl hold", || applies.contended()).await;
         }
-        drop((catalog, applies));
+        drop(applies);
         Ok(zone_lsn)
     }
-}
-
-/// What follows an applied catalog zone, whoever wrote it: the per-relation
-/// state its drops reclaim, the fill of every view it created, and the tick
-/// that brings its rows, and every commit laid out before it, to the views.
-/// The zone is laid out, so a failure here is no refusal: the process aborts,
-/// and the boot rebuild refills what it left.
-async fn after_zone(shared: &Shared, applies: &WriteGuard<ApplyLock>, applied: &AppliedDdl) {
-    // Every per-relation state a durable DROP reclaims. Every table lock is
-    // taken under a catalog read guard, so the catalog write guard the caller
-    // holds proves no task holds or awaits a lock being removed.
-    for &id in &applied.dropped_relations {
-        shared.writes.forget(id);
-        shared.dispatcher.forget_relation(id);
-    }
-    for &(owner_id, cols) in &applied.dropped_indexes {
-        shared.writes.checks.unique_filter_remove(owner_id, cols);
-    }
-    if let Err(e) = shared
-        .dispatcher
-        .backfill_views_in_dep_order(applies, &applied.created_views)
-        .await
-    {
-        gnitz_fatal_abort!("the backfill of a view created by a laid-out catalog zone failed: {e}");
-    }
-    // After the backfill: a new view has read the sealed families, and their
-    // rows reach the views that already scanned them. The tick takes whatever
-    // user commit is pending too: every writer holds a catalog read until its
-    // fdatasync, so each of those was laid out before this zone.
-    if let Err(e) = shared.dispatcher.tick(applies).await {
-        gnitz_fatal_abort!("catalog tick failed after a catalog zone was laid out: {e}");
-    }
-    // Any DDL may change what a parked sync reads: a view dropped, a source's
-    // token reset, catalog rows a view scans.
-    shared.dispatcher.wake_watches();
 }
 
 /// Allocate `count` contiguous catalog object ids and return the first. The

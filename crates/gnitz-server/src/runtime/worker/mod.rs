@@ -19,7 +19,7 @@ use crate::query::{DagEngine, DriveHost, Lane};
 use crate::runtime::mesh::Mesh;
 use crate::runtime::sal::{Apply, Inbound, Ingest, Read, SalReader};
 use crate::runtime::w2m::W2mWriter;
-use gnitz_foundation::fault::Switch;
+use gnitz_foundation::fault::{Count, Switch};
 use gnitz_foundation::perf::Counter;
 use gnitz_foundation::posix_io::monotonic_ns;
 use gnitz_foundation::{gnitz_debug, gnitz_note};
@@ -46,6 +46,12 @@ pub(super) struct WorkerProcess<'c> {
     /// seals its source as it starts, and a seal takes every row pending: a push
     /// written behind the group must not be applied ahead of one.
     seals_ahead: bool,
+    /// The views the `Backfill` group being run fills, sorted; `None` outside
+    /// one. A fill writes no other view.
+    filling: Option<Box<[u64]>>,
+    /// A fill [`FILL_HOLD`] holds: `Some(released)`, where `released` says a
+    /// push was applied, which ends the hold with the turn that applied it.
+    fill_hold: Option<bool>,
     /// How many polls an exchange wait spends on its part before it parks: zero
     /// unless this worker has a core of its own, where a spin holds off no peer.
     spins: u32,
@@ -71,6 +77,11 @@ pub(crate) fn records_ticks() -> bool {
     gnitz_foundation::env::env_flag("GNITZ_TICK_RECORD", false)
 }
 
+/// `GNITZ_INJECT_FILL_HOLD=N`: hold the `N`th `Backfill` group this worker runs
+/// before its fill starts, serving the SAL as its exchange waits would, until
+/// a push is applied.
+static FILL_HOLD: Count = Count::new("GNITZ_INJECT_FILL_HOLD");
+
 /// `GNITZ_INJECT_KEY_SPANS_ERROR`: fail every `KeySpans` request, after its claim.
 static KEY_SPANS_ERROR: Switch = Switch::new("GNITZ_INJECT_KEY_SPANS_ERROR");
 
@@ -94,6 +105,8 @@ impl<'c> WorkerProcess<'c> {
             replies: Replies::new(w2m_writer, frame_budget),
             snapshots: FxHashMap::default(),
             seals_ahead: false,
+            filling: None,
+            fill_hold: None,
             spins: if pinned { SPINS_BEFORE_PARK } else { 0 },
             tick_record: records_ticks.then(|| TickRecord {
                 instructions: Counter::instructions_running(),
@@ -185,12 +198,12 @@ impl<'c> WorkerProcess<'c> {
     /// the drain decodes a group, and the one place a request's outcome
     /// is chosen — a read's failure is a fault frame to its asker; a state
     /// change every worker makes that fails has diverged this worker from the
-    /// log, and fail-stops it for a restart. With a round open, the group
-    /// arrives inside an exchange wait of a `Tick` or `Backfill`.
+    /// log, and fail-stops it for a restart. Inside a drive — a round open, or
+    /// a fill held — the group arrives in a wait of a `Tick` or `Backfill`.
     ///
     /// `false` when the SAL holds no group for this worker.
     fn serve_next(&mut self) -> bool {
-        let in_drive = self.mesh.in_round();
+        let in_drive = self.mesh.in_round() || self.filling.is_some();
         let cat = &mut *self.catalog;
         let Some(inbound) = self
             .sal_reader
@@ -200,17 +213,24 @@ impl<'c> WorkerProcess<'c> {
         };
         match inbound {
             Inbound::Read { route, read } => {
-                // A drive writes views, so a read of one would see the tick
-                // half-run: it parks, kept, since the drive reads further
-                // groups before it is answered. A drive writes no other
-                // store, so every other read is answered here, at its place in
-                // the SAL — a push behind it must not reach it.
-                if in_drive
-                    && cat
-                        .registry
-                        .relation(route.target_id)
-                        .is_some_and(|r| r.kind().is_view())
-                {
+                // A drive writes views, so a read of one it writes would see
+                // it half-run: it parks, kept, since the drive reads further
+                // groups before it is answered. A tick may write any view, a
+                // fill only those it fills, and `Storage` reads every store.
+                // A drive writes no other store, so every other read is
+                // answered here, at its place in the SAL — a push behind it
+                // must not reach it.
+                let target = route.target_id;
+                let parks = in_drive
+                    && match (&read, &self.filling) {
+                        (Read::Storage, _) => true,
+                        (_, Some(views)) => views.binary_search(&target).is_ok(),
+                        (_, None) => cat.registry.relation(target).is_some_and(|r| r.kind().is_view()),
+                    };
+                if parks {
+                    if self.fill_hold.is_some() {
+                        gnitz_note!("fill hold: a read parked");
+                    }
                     self.replies.park(route, &read);
                 } else {
                     let answer = answer(cat, &mut self.snapshots, &read);
@@ -224,7 +244,10 @@ impl<'c> WorkerProcess<'c> {
             // and pushes alone.
             Inbound::Ingest { ingest, rows } => {
                 if in_drive && matches!(ingest, Ingest::DdlSync { .. }) {
-                    gnitz_fatal_abort!("{ingest:?} inside an exchange wait — diverged from the master");
+                    gnitz_fatal_abort!("{ingest:?} inside a drive — diverged from the master");
+                }
+                if let (Ingest::Push { .. }, Some(released)) = (&ingest, &mut self.fill_hold) {
+                    *released = true;
                 }
                 // A group without a data block carries an empty delta.
                 let Some(rows) = rows else { return true };
@@ -240,13 +263,27 @@ impl<'c> WorkerProcess<'c> {
             }
             Inbound::Apply { apply } => {
                 if in_drive {
-                    gnitz_fatal_abort!("{apply:?} inside an exchange wait — diverged from the master");
+                    gnitz_fatal_abort!("{apply:?} inside a drive — diverged from the master");
                 }
                 let ran = match apply {
                     Apply::Flush => self.catalog.registry.checkpoint_base(),
                     Apply::FlushEph { generation } => self.catalog.flush_ephemeral_round(generation),
                     Apply::Tick { first_round, ref tids } => self.tick_group(first_round, tids),
-                    Apply::Backfill { ref views } => crate::query::backfill(self, views),
+                    Apply::Backfill { ref views } => {
+                        self.filling = Some(views.as_ref().into());
+                        if FILL_HOLD.take_nth() {
+                            gnitz_note!("fill hold: parked");
+                            self.fill_hold = Some(false);
+                            while self.fill_hold == Some(false) {
+                                self.turn();
+                            }
+                            self.fill_hold = None;
+                            gnitz_note!("fill hold: released by a push");
+                        }
+                        let filled = crate::query::backfill(self, views);
+                        self.filling = None;
+                        filled
+                    }
                 };
                 if let Err(e) = ran {
                     gnitz_fatal_abort!("worker: {apply:?} failed: {e} — aborting for restart");

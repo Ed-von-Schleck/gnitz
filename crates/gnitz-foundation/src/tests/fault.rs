@@ -48,10 +48,24 @@ fn a_stage_refuses_a_point_it_does_not_list() {
     stages().read("GNITZ_X", Some("stroe"));
 }
 
+fn count(value: Option<u64>) -> Count {
+    Count { var: var(value), seen: AtomicU64::new(0) }
+}
+
 #[test]
 fn a_count_is_none_while_disarmed() {
-    assert_eq!(Count(var(Some(50))).count(), Some(50));
-    assert_eq!(Count(var(None)).count(), None);
+    assert_eq!(count(Some(50)).count(), Some(50));
+    assert_eq!(count(None).count(), None);
+}
+
+#[test]
+fn take_nth_fires_on_the_nth_occurrence_alone() {
+    let c = count(Some(2));
+    assert_eq!([c.take_nth(), c.take_nth(), c.take_nth()], [false, true, false]);
+
+    let c = count(None);
+    assert!(!c.take_nth());
+    assert_eq!(c.seen.load(Ordering::Relaxed), 0, "a disarmed seam counts nothing");
 }
 
 #[test]
