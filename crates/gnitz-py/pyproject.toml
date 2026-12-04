@@ -53,6 +53,11 @@ asyncio_mode = "auto"
 # peak; a failing test keeps its dir, which is what makes a red run debuggable.
 tmp_path_retention_count  = 1
 tmp_path_retention_policy = "failed"
+# A run that raises any warning fails.
+max_warnings = 0
+# anyio's plugin arrives with jupyterlab and serves no test here; loaded, its
+# warnings would count against `max_warnings`.
+addopts = ["-p", "no:anyio"]
 
 # The package with its stub, and a consumer's module of it, whose
 # `assert_type`s and `ty: ignore`s hold only with every warning an error.
