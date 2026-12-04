@@ -544,7 +544,7 @@ impl<'s> Step<'s, '_> {
              its `Operands` entry names no failure"
         );
         let mut failed = [0u64; NULL_WORDS_PER_REG];
-        pack_bytes(bad, &mut failed);
+        simd::byte_bits(self.mo.level, bad, &mut failed);
         let words = self.words();
         // A row a NULL operand already made NULL raises nothing: its lane held
         // no value of its own.
@@ -594,18 +594,6 @@ impl<'s> Step<'s, '_> {
         }
         let words = self.words();
         simd::bit_lanes(self.mo.level, &self.rd.bools[..words], &mut self.rd.lanes[..words * 64]);
-    }
-}
-
-/// One bit per byte of `src`, each byte 0 or 1: eight bytes fold to eight bits
-/// in one multiply.
-fn pack_bytes(src: &[u8; MORSEL], out: &mut [u64; NULL_WORDS_PER_REG]) {
-    for (w, blk) in out.iter_mut().zip(src.as_chunks::<64>().0) {
-        let mut bits = 0u64;
-        for (k, g) in blk.as_chunks::<8>().0.iter().enumerate() {
-            bits |= (u64::from_le_bytes(*g).wrapping_mul(0x0102_0408_1020_4080) >> 56) << (k * 8);
-        }
-        *w = bits;
     }
 }
 
@@ -1289,12 +1277,12 @@ impl Regs<'_, '_> {
 /// ordering's, each complemented for its negation. Whole words; a verdict's
 /// reader masks past the last row.
 #[inline(always)]
-fn cmp_verdicts<'a>(op: CmpOp, a: Column<'a>, b: impl Cells<'a>) -> [u64; NULL_WORDS_PER_REG] {
+fn cmp_verdicts<'a>(level: Level, op: CmpOp, a: Column<'a>, b: impl Cells<'a>) -> [u64; NULL_WORDS_PER_REG] {
     let (ord, negated) = op.as_ordering();
     let bits = match ord {
-        Ordering::Equal => eq_verdicts(a, b),
-        Ordering::Less => order_verdicts(a, b, |o| o == Ordering::Less),
-        Ordering::Greater => order_verdicts(a, b, |o| o == Ordering::Greater),
+        Ordering::Equal => eq_verdicts(level, a, b),
+        Ordering::Less => order_verdicts(level, a, b, |o| o == Ordering::Less),
+        Ordering::Greater => order_verdicts(level, a, b, |o| o == Ordering::Greater),
     };
     bits.map(|w| if negated { !w } else { w })
 }
@@ -1304,7 +1292,12 @@ fn cmp_verdicts<'a>(op: CmpOp, a: Column<'a>, b: impl Cells<'a>) -> [u64; NULL_W
 /// unconditionally, including on rows where either operand's column is null,
 /// keeping the loop branch-free. `str_const_filter_bench` measures the inlining.
 #[inline(always)]
-fn order_verdicts<'a>(a: Column<'a>, b: impl Cells<'a>, pred: impl Fn(Ordering) -> bool) -> [u64; NULL_WORDS_PER_REG] {
+fn order_verdicts<'a>(
+    level: Level,
+    a: Column<'a>,
+    b: impl Cells<'a>,
+    pred: impl Fn(Ordering) -> bool,
+) -> [u64; NULL_WORDS_PER_REG] {
     let mut hit = [0u8; MORSEL];
     // Indexed: zipping a constant's repeated cell instead costs the
     // `*/lt/fused` shapes of `str_const_filter_bench` more instructions.
@@ -1317,7 +1310,7 @@ fn order_verdicts<'a>(a: Column<'a>, b: impl Cells<'a>, pred: impl Fn(Ordering) 
         )) as u8;
     }
     let mut bits = [0u64; NULL_WORDS_PER_REG];
-    pack_bytes(&hit, &mut bits);
+    simd::byte_bits(level, &hit, &mut bits);
     bits
 }
 
@@ -1325,7 +1318,7 @@ fn order_verdicts<'a>(a: Column<'a>, b: impl Cells<'a>, pred: impl Fn(Ordering) 
 /// cells settles every short row, and only a long row whose length and prefix
 /// agree reads the heap.
 #[inline(always)]
-fn eq_verdicts<'a>(a: Column<'a>, b: impl Cells<'a>) -> [u64; NULL_WORDS_PER_REG] {
+fn eq_verdicts<'a>(level: Level, a: Column<'a>, b: impl Cells<'a>) -> [u64; NULL_WORDS_PER_REG] {
     let (mut eq, mut long_match) = ([0u8; MORSEL], [0u8; MORSEL]);
     let cells = a.iter().zip(b.iter());
     for ((eq, long_match), (ca, cb)) in eq.iter_mut().zip(&mut long_match).zip(cells) {
@@ -1334,7 +1327,7 @@ fn eq_verdicts<'a>(a: Column<'a>, b: impl Cells<'a>) -> [u64; NULL_WORDS_PER_REG
         *eq = ((a0 == b0) & (a1 == b1) & !long) as u8;
         *long_match = ((a0 == b0) & long) as u8;
     }
-    settle_long(&eq, &long_match, |i| a.content(i) == b.content(i))
+    settle_long(level, &eq, &long_match, |i| a.content(i) == b.content(i))
 }
 
 /// `LIKE 'lit%'`'s verdicts: one branch-free pass over the cells
@@ -1342,7 +1335,7 @@ fn eq_verdicts<'a>(a: Column<'a>, b: impl Cells<'a>) -> [u64; NULL_WORDS_PER_REG
 /// prefix; only a long row whose length and prefix admit the literal reads the
 /// heap.
 #[inline(always)]
-fn prefix_verdicts(a: Column<'_>, lit: &[u8]) -> [u64; NULL_WORDS_PER_REG] {
+fn prefix_verdicts(level: Level, a: Column<'_>, lit: &[u8]) -> [u64; NULL_WORDS_PER_REG] {
     let l = lit.len();
     let in_cell = l.min(gnitz_wire::SHORT_STRING_THRESHOLD);
     let mut want = [0u8; 16];
@@ -1364,7 +1357,7 @@ fn prefix_verdicts(a: Column<'_>, lit: &[u8]) -> [u64; NULL_WORDS_PER_REG] {
         *hit = (head & ((c1 & m1) == l1) & (!long | short_lit)) as u8;
         *long_match = (head & long & !short_lit) as u8;
     }
-    settle_long(&hit, &long_match, |i| {
+    settle_long(level, &hit, &long_match, |i| {
         a.content(i).get(..l).is_some_and(|h| lit_eq(h, lit))
     })
 }
@@ -1374,13 +1367,18 @@ fn prefix_verdicts(a: Column<'_>, lit: &[u8]) -> [u64; NULL_WORDS_PER_REG] {
 /// runs only for a morsel with such a row. Whole words; a verdict's reader
 /// masks past the last row.
 #[inline(always)]
-fn settle_long(hit: &[u8; MORSEL], long: &[u8; MORSEL], resolve: impl Fn(usize) -> bool) -> [u64; NULL_WORDS_PER_REG] {
+fn settle_long(
+    level: Level,
+    hit: &[u8; MORSEL],
+    long: &[u8; MORSEL],
+    resolve: impl Fn(usize) -> bool,
+) -> [u64; NULL_WORDS_PER_REG] {
     let mut bits = [0u64; NULL_WORDS_PER_REG];
-    pack_bytes(hit, &mut bits);
+    simd::byte_bits(level, hit, &mut bits);
     // A fold rather than `any`: with no early exit it vectorizes.
     if long.iter().fold(0u8, |acc, &c| acc | c) != 0 {
         let mut pending = [0u64; NULL_WORDS_PER_REG];
-        pack_bytes(long, &mut pending);
+        simd::byte_bits(level, long, &mut pending);
         for (w, &word) in pending.iter().enumerate() {
             for j in gnitz_wire::BitIter(word) {
                 bits[w] |= (resolve(w * 64 + j) as u64) << j;
@@ -1830,13 +1828,17 @@ fn eval_morsel(morsel: &Morsel<'_>, scratch: &mut EvalScratch) {
                 | L::StrLike { .. },
             ) => unreachable!("resolution lowers {instr:?}"),
             Instr::StrColConst { op, pi, const_idx } => k.str_verdicts(dst, 1 << pi, || {
-                cmp_verdicts(op, Column::new(pi, mo), Const::new(prog, const_idx))
+                cmp_verdicts(mo.level, op, Column::new(pi, mo), Const::new(prog, const_idx))
             }),
             Instr::StrColCol { op, pi_a, pi_b } => k.str_verdicts(dst, 1 << pi_a | 1 << pi_b, || {
-                cmp_verdicts(op, Column::new(pi_a, mo), Column::new(pi_b, mo))
+                cmp_verdicts(mo.level, op, Column::new(pi_a, mo), Column::new(pi_b, mo))
             }),
             Instr::StrColPrefix { pi, off, len } => k.str_verdicts(dst, 1 << pi, || {
-                prefix_verdicts(Column::new(pi, mo), &prog.const_arena[off as usize..][..len as usize])
+                prefix_verdicts(
+                    mo.level,
+                    Column::new(pi, mo),
+                    &prog.const_arena[off as usize..][..len as usize],
+                )
             }),
 
             // ----------------------------------------------------------------

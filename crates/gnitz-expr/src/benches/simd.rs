@@ -22,6 +22,7 @@ fn mask_kernel_bench() {
         .flat_map(|i| (i.is_multiple_of(5) as u64 * 2).to_le_bytes())
         .collect();
     let take = [0x5a5a_1234_dead_beef, 7, u64::MAX, 0x0f0f_0f0f_0f0f_0f0f];
+    let bytes: Vec<u8> = (0..MORSEL).map(|i| (i % 3 == 0) as u8).collect();
     let set: Vec<i64> = (0..32).map(|i| i * 31 + 1).collect();
     let mut bits = [0u64; MORSEL / 64];
     let mut lanes = vec![0i64; MORSEL];
@@ -65,6 +66,7 @@ fn mask_kernel_bench() {
         }
         drive!("nulls", simd::null_bits(level, black_box(&nulls), 2, &mut bits));
         drive!("blend", simd::blend(level, black_box(&take), a, b, &mut lanes));
+        drive!("byte_bits", simd::byte_bits(level, black_box(&bytes), &mut bits));
         drive!("bit_lanes", simd::bit_lanes(level, black_box(&take), &mut lanes));
     }
 }

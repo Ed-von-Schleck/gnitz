@@ -25,11 +25,11 @@ pub(crate) trait LanePred {
     /// clear, and zero when it holds where the mask is set.
     const FLIP: u64 = 0;
     fn scalar(x: i64, y: i64) -> bool;
-    fn vector<S: Simd>(simd: S, a: i64x8<S>, b: i64x8<S>) -> mask64x8<S>;
+    fn vector<S: Simd>(a: i64x8<S>, b: i64x8<S>) -> mask64x8<S>;
 }
 
 macro_rules! lane_pred {
-    ($(#[$doc:meta])* $name:ident, |$x:ident, $y:ident| $scalar:expr, |$simd:ident, $a:ident, $b:ident| $vector:expr) => {
+    ($(#[$doc:meta])* $name:ident, |$x:ident, $y:ident| $scalar:expr, |$a:ident, $b:ident| $vector:expr) => {
         $(#[$doc])*
         pub(crate) struct $name;
         impl LanePred for $name {
@@ -38,17 +38,11 @@ macro_rules! lane_pred {
                 $scalar
             }
             #[inline(always)]
-            fn vector<S: Simd>($simd: S, $a: i64x8<S>, $b: i64x8<S>) -> mask64x8<S> {
+            fn vector<S: Simd>($a: i64x8<S>, $b: i64x8<S>) -> mask64x8<S> {
                 $vector
             }
         }
     };
-}
-
-/// The lanes as the `u64` they hold.
-#[inline(always)]
-fn unsigned<S: Simd>(v: i64x8<S>) -> u64x8<S> {
-    v.bitcast()
 }
 
 /// A register lane's raw i64 bits as the `f64` they encode, and back: the
@@ -69,57 +63,48 @@ fn float<S: Simd>(v: i64x8<S>) -> f64x8<S> {
     v.bitcast()
 }
 
-#[inline(always)]
-fn non_negative<S: Simd>(simd: S, v: i64x8<S>) -> mask64x8<S> {
-    v.simd_ge(i64x8::splat(simd, 0))
-}
-
-lane_pred!(Eq, |x, y| x == y, |_simd, a, b| a.simd_eq(b));
-lane_pred!(GtSigned, |x, y| x > y, |_simd, a, b| a.simd_gt(b));
-lane_pred!(GtUnsigned, |x, y| (x as u64) > (y as u64), |_simd, a, b| unsigned(a)
-    .simd_gt(unsigned(b)));
+lane_pred!(Eq, |x, y| x == y, |a, b| a.simd_eq(b));
+lane_pred!(GtSigned, |x, y| x > y, |a, b| a.simd_gt(b));
+lane_pred!(GtUnsigned, |x, y| (x as u64) > (y as u64), |a, b| a
+    .cast_unsigned()
+    .simd_gt(b.cast_unsigned()));
 lane_pred!(
     /// An unsigned `x` against a signed `y`, as the three below: a negative `y`
     /// is below every `x`.
     EqUnsignedSigned,
     |x, y| y >= 0 && x == y,
-    |simd, a, b| non_negative(simd, b) & a.simd_eq(b)
+    |a, b| b.simd_ge(0) & a.simd_eq(b)
 );
-lane_pred!(
-    LtUnsignedSigned,
-    |x, y| y >= 0 && (x as u64) < (y as u64),
-    |simd, a, b| non_negative(simd, b) & unsigned(a).simd_lt(unsigned(b))
-);
-lane_pred!(
-    LeUnsignedSigned,
-    |x, y| y >= 0 && (x as u64) <= (y as u64),
-    |simd, a, b| non_negative(simd, b) & unsigned(a).simd_le(unsigned(b))
-);
+lane_pred!(LtUnsignedSigned, |x, y| y >= 0 && (x as u64) < (y as u64), |a, b| b
+    .simd_ge(0)
+    & a.cast_unsigned().simd_lt(b.cast_unsigned()));
+lane_pred!(LeUnsignedSigned, |x, y| y >= 0 && (x as u64) <= (y as u64), |a, b| b
+    .simd_ge(0)
+    & a.cast_unsigned().simd_le(b.cast_unsigned()));
 lane_pred!(
     /// IEEE comparison, as the two below: a NaN on either side is unordered,
     /// and `-0.0 == 0.0`.
     EqFloat,
     |x, y| decode_f64(x) == decode_f64(y),
-    |_simd, a, b| float(a).simd_eq(float(b))
+    |a, b| float(a).simd_eq(float(b))
 );
-lane_pred!(GtFloat, |x, y| decode_f64(x) > decode_f64(y), |_simd, a, b| float(a)
+lane_pred!(GtFloat, |x, y| decode_f64(x) > decode_f64(y), |a, b| float(a)
     .simd_gt(float(b)));
-lane_pred!(GeFloat, |x, y| decode_f64(x) >= decode_f64(y), |_simd, a, b| float(a)
+lane_pred!(GeFloat, |x, y| decode_f64(x) >= decode_f64(y), |a, b| float(a)
     .simd_ge(float(b)));
 
 /// The lanes as keys whose signed order is `f64::total_cmp`'s over the `f64`
 /// images: a negative image's magnitude bits flipped.
 #[inline(always)]
 fn total_key<S: Simd>(v: i64x8<S>) -> i64x8<S> {
-    let sign: u64x8<S> = (v >> 63).bitcast();
-    v ^ (sign >> 1).bitcast::<i64x8<S>>()
+    v ^ ((v >> 63) & i64::MAX)
 }
 
 lane_pred!(
     /// `f64::total_cmp` order, which tells `-0.0` from `0.0` and places a NaN.
     GtTotal,
     |x, y| decode_f64(x).total_cmp(&decode_f64(y)).is_gt(),
-    |_simd, a, b| total_key(a).simd_gt(total_key(b))
+    |a, b| total_key(a).simd_gt(total_key(b))
 );
 
 /// The complement of `P`: one flip of each packed word, the vectors' masks
@@ -134,8 +119,8 @@ impl<P: LanePred> LanePred for Not<P> {
         !P::scalar(x, y)
     }
     #[inline(always)]
-    fn vector<S: Simd>(simd: S, a: i64x8<S>, b: i64x8<S>) -> mask64x8<S> {
-        P::vector(simd, a, b)
+    fn vector<S: Simd>(a: i64x8<S>, b: i64x8<S>) -> mask64x8<S> {
+        P::vector(a, b)
     }
 }
 
@@ -175,7 +160,17 @@ pub(crate) fn pred_bits<P: LanePred>(level: Level, a: &[i64], b: &[i64], out: &m
     debug_assert_words(&[a, b], out.len());
     dispatch!(level, simd => {
         for ((w, a), b) in out.iter_mut().zip(a.as_chunks::<64>().0).zip(b.as_chunks::<64>().0) {
-            *w = P::FLIP ^ mask_word(|at| P::vector(simd, lanes(simd, a, at), lanes(simd, b, at)));
+            *w = P::FLIP ^ mask_word(|at| P::vector(lanes(simd, a, at), lanes(simd, b, at)));
+        }
+    });
+}
+
+/// Bit `i` of `out` set iff byte `i` of `src` is non-zero.
+pub(crate) fn byte_bits(level: Level, src: &[u8], out: &mut [u64]) {
+    debug_assert_eq!(src.len(), out.len() * 64, "a byte window is 64 bytes a word");
+    dispatch!(level, simd => {
+        for (w, src) in out.iter_mut().zip(src.as_chunks::<64>().0) {
+            *w = !u8x64::from_slice(simd, src).simd_eq(0).to_bitmask();
         }
     });
 }
@@ -184,9 +179,8 @@ pub(crate) fn pred_bits<P: LanePred>(level: Level, a: &[i64], b: &[i64], out: &m
 pub(crate) fn truthy_bits(level: Level, src: &[i64], out: &mut [u64]) {
     debug_assert_words(&[src], out.len());
     dispatch!(level, simd => {
-        let zero = i64x8::splat(simd, 0);
         for (w, src) in out.iter_mut().zip(src.as_chunks::<64>().0) {
-            *w = !mask_word(|at| lanes(simd, src, at).simd_eq(zero));
+            *w = !mask_word(|at| lanes(simd, src, at).simd_eq(0));
         }
     });
 }
@@ -233,13 +227,13 @@ pub fn null_bits(level: Level, rows: &[u8], cols: u64, out: &mut [u64]) {
     debug_assert_eq!(out.len(), (rows.len() / 8).div_ceil(64), "one bit per row");
     let (blocks, tail) = rows.as_chunks::<{ 64 * 8 }>();
     dispatch!(level, simd => {
-        let (cols, zero) = (u64x8::splat(simd, cols), u64x8::splat(simd, 0));
+        let cols = u64x8::splat(simd, cols);
         for (w, block) in out.iter_mut().zip(blocks) {
             *w = !mask_word(|at| {
                 // `gnitz-wire` builds for little-endian hosts alone, so a row's
                 // eight bytes are its word.
                 let rows: u64x8<_> = u8x64::from_slice(simd, &block[at * 8..at * 8 + 64]).bitcast();
-                (rows & cols).simd_eq(zero)
+                (rows & cols).simd_eq(0)
             });
         }
     });
@@ -271,13 +265,13 @@ pub(crate) fn blend(level: Level, take_a: &[u64], a: &[i64], b: &[i64], d: &mut 
 pub(crate) fn bit_lanes(level: Level, bits: &[u64], d: &mut [i64]) {
     debug_assert_words(&[d], bits.len());
     dispatch!(level, simd => {
-        let one = u64x8::splat(simd, 1);
         let lane = u64x8::from_fn(simd, |i| i as u64);
         for (&word, d) in bits.iter().zip(d.as_chunks_mut::<64>().0) {
             let word = u64x8::splat(simd, word);
             for at in (0..64).step_by(8) {
-                let v: i64x8<_> = ((word >> (lane + u64x8::splat(simd, at as u64))) & one).bitcast();
-                v.store_slice(&mut d[at..at + 8]);
+                ((word >> (lane + at as u64)) & 1)
+                    .cast_signed()
+                    .store_slice(&mut d[at..at + 8]);
             }
         }
     });

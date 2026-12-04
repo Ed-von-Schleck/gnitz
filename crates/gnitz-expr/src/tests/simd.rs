@@ -102,6 +102,14 @@ fn truthy_bits_marks_the_non_zero_lanes() {
 }
 
 #[test]
+fn byte_bits_marks_the_non_zero_bytes() {
+    let (a, _) = operand_lanes();
+    let bytes: Vec<u8> = a.iter().map(|&x| if x % 3 == 0 { 0 } else { x as u8 | 1 }).collect();
+    let want = packed(bytes.len(), |i| bytes[i] != 0);
+    at_every_level("byte_bits", &want, 0, |level, got| byte_bits(level, &bytes, got));
+}
+
+#[test]
 fn in_set_bits_marks_the_members() {
     let (a, b) = operand_lanes();
     for len in [0, 1, 2, 3, 4, 5, 8, 11, 33] {
