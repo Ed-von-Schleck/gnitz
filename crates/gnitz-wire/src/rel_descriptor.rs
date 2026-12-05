@@ -10,7 +10,7 @@ wire_enum! {
     /// What a relation is, as the client sees it.
     pub enum RelClass: u8 {
         Table = 0,
-        /// A storeless, append-only ingestion point: it holds no rows to read.
+        /// A storeless ingestion point: it holds no rows to read.
         Stream = 1,
         View = 2,
         /// A view created `WITH (capacity = …)`.

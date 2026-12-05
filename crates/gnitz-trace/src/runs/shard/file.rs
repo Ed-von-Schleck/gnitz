@@ -264,10 +264,9 @@ pub(crate) fn write_shard_over(
     batch.debug_verify_consolidated(rows);
     let regions = batch.regions();
     let npc = schema.num_payload_cols();
-    // A skeleton weight sums a per-key time prefix of a positive integral.
     debug_assert!(
-        !skeleton || (npc == 0 && (0..n).all(|row| batch.get_weight(row) > 0)),
-        "a skeleton shard is the PK-only projection of its relation's schema at positive coarse weights",
+        !skeleton || npc == 0,
+        "a skeleton shard is the PK-only projection of its relation's schema",
     );
     // A store nothing point-probes writes no filter.
     let filter = (!opts.skip_pk_filter)

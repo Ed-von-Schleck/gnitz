@@ -12,6 +12,7 @@ fn probe_header() -> ControlHeader {
             scan_last: true,
             lane: WireLane::SyncAnswer,
             whole_read: true,
+            keyed_retractions: true,
         },
         arg0: 0xDDDD_EEEE_FFFF_0011,
         arg1: 0xAA_BB_CC_DD_EE_FF_00_11,
@@ -126,7 +127,7 @@ fn client_verb_refuses_sections_the_verb_does_not_carry() {
 /// write's frame, and sets a conflict mode only where its verb's shape reads
 /// one, never on a multi-item prologue; a multi-item prologue sets no argument
 /// but a `DELTA_POLL`'s `arg0`. No frame sets `whole_read`, which only a
-/// `PUSH_TXN` item carries.
+/// `PUSH_TXN` item carries, and only a push sets `keyed_retractions`.
 #[test]
 fn client_verb_refuses_a_header_word_the_verb_does_not_carry() {
     let verdict = |hdr: ControlHeader| {
@@ -176,6 +177,12 @@ fn client_verb_refuses_a_header_word_the_verb_does_not_carry() {
         );
         let flags = WireFlags { whole_read: true, ..hdr.flags };
         assert!(verdict(ControlHeader { flags, ..hdr }).is_err(), "{verb:?} whole_read");
+        let flags = WireFlags { keyed_retractions: true, ..hdr.flags };
+        assert_eq!(
+            verdict(ControlHeader { flags, ..hdr }).is_ok(),
+            verb == ClientVerb::Push,
+            "{verb:?} keyed_retractions"
+        );
         assert_eq!(
             verdict(ControlHeader { arg1: 1, ..hdr }).is_ok(),
             !multi,
@@ -216,7 +223,7 @@ fn peek_rejects_an_unreadable_header_word() {
 fn wire_flags_roundtrip_every_combination() {
     for verb in ClientVerb::ALL.iter().copied().map(Some).chain([None]) {
         for &conflict_mode in WireConflictMode::ALL {
-            for (bits, &lane) in (0..8u8).flat_map(|bits| WireLane::ALL.iter().map(move |l| (bits, l))) {
+            for (bits, &lane) in (0..16u8).flat_map(|bits| WireLane::ALL.iter().map(move |l| (bits, l))) {
                 let flags = WireFlags {
                     verb,
                     conflict_mode,
@@ -224,6 +231,7 @@ fn wire_flags_roundtrip_every_combination() {
                     scan_last: bits & 2 != 0,
                     lane,
                     whole_read: bits & 4 != 0,
+                    keyed_retractions: bits & 8 != 0,
                 };
                 let hdr = ControlHeader { flags, ..Default::default() };
                 for data in [false, true] {
@@ -249,7 +257,7 @@ fn wire_flags_reject_unknown() {
         buf[..8].copy_from_slice(&word.to_le_bytes());
         peek_control_block(&buf).map(|c| c.hdr.flags)
     };
-    for bit in 22..64 {
+    for bit in 23..64 {
         assert_eq!(
             peek(verb | 1 << bit),
             Err("flags: reserved bits set".into()),
@@ -366,6 +374,7 @@ fn a_malformed_server_lane_is_refused() {
                 ..hdr.flags
             },
             WireFlags { whole_read: true, ..hdr.flags },
+            WireFlags { keyed_retractions: true, ..hdr.flags },
         ] {
             let got = lane(ControlHeader { flags, ..hdr }, &[], false);
             assert_eq!(got, Err("a server frame sets a request's flag"), "{flags:?}");

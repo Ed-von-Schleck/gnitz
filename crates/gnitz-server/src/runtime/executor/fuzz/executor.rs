@@ -206,11 +206,13 @@ impl Session {
     /// Ingest every one of `families`, which the master admitted, and tick each.
     fn ingest(&mut self, families: Vec<TxnFamily>) {
         for f in families {
-            if self
-                .cat
-                .ingest_unticked(f.tid, f.rows.view().to_batch(), f.pk_rule)
-                .is_ok()
-            {
+            // A worker is sent a push's nonzero-weight rows alone.
+            let view = f.rows.view();
+            let mut rows = Batch::with_capacity(view.schema(), view.len());
+            for i in (0..view.len()).filter(|&i| view.get_weight(i) != 0) {
+                rows.append_row_from_source(view.get_weight(i), &view, i);
+            }
+            if self.cat.ingest_unticked(f.tid, rows, f.pk_rule).is_ok() {
                 self.filled.insert(f.tid);
                 self.tick(f.tid);
             }

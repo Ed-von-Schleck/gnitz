@@ -183,7 +183,8 @@ INTERSECT      distinct(A) − positive_part(distinct(A) − B)
 When only the sign of an operand's weight matters, as for the operands of a
 `UNION` (Prop 4.5) and the right operand of an `EXCEPT`, the planner drops that
 operand's own `DISTINCT`. This holds only for inputs without negative weights,
-which tables guarantee ([Weights](zsets.md#weights)).
+which tables guarantee, and streams do while each retraction matches a row its
+view received ([Weights](zsets.md#weights)).
 
 gnitz has no anti-join operator. `EXCEPT` is a clamped difference, and the
 unmatched rows of an outer join or a `NOT EXISTS` are computed as in

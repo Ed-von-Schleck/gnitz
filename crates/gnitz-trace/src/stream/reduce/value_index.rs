@@ -40,6 +40,9 @@ pub(super) struct IndexedAgg {
     /// The aggregate this ordinal serves.
     pub(super) agg_idx: u8,
     image: ImageCol,
+    /// The aggregate's output column is NOT NULL: a group with rows holds a
+    /// value of it.
+    pub(super) not_null: bool,
 }
 
 /// The value index a reduce's plan carries, baked once at compile time.
@@ -53,13 +56,15 @@ pub(super) struct ValueIndex {
 impl ValueIndex {
     /// The index over `aggs`' MIN/MAX aggregates of a reduce grouped by `key`;
     /// `None` when there are none.
-    pub(super) fn new(key: &GroupOutKey, aggs: &[Agg]) -> Result<Option<Self>, String> {
+    pub(super) fn new(key: &GroupOutKey, aggs: &[Agg], output: &SchemaDescriptor) -> Result<Option<Self>, String> {
+        let nullable = output.nullable_payload_slots();
         let aggs: Vec<IndexedAgg> = aggs
             .iter()
             .enumerate()
             .filter_map(|(k, agg)| {
                 let image = agg.index_image()?;
-                Some(IndexedAgg { agg_idx: k as u8, image })
+                let not_null = !agg.out().is_null_word(nullable);
+                Some(IndexedAgg { agg_idx: k as u8, image, not_null })
             })
             .collect();
         if aggs.is_empty() {

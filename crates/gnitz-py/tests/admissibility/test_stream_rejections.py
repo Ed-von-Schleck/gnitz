@@ -2,8 +2,9 @@
 
 A stream holds no rows and nothing it ingests is recovered, so no binary read
 verb serves one — zero rows would make it indistinguishable from an empty table
-— no transaction may write one, and no push may assert a unique key it does not
-have. The SQL statements a stream refuses are pinned in the planner's own tests.
+— no transaction may write one, no push may assert a unique key it does not
+have, and no retraction may name a row by its key alone. The SQL statements a
+stream refuses are pinned in the planner's own tests.
 """
 
 import gnitz
@@ -53,23 +54,16 @@ def test_a_transaction_writing_a_stream_is_refused_whole(conn):
     assert bag(conn.scan(t_tid, t_schema)) == {}, "the table's write must be refused with it"
 
 
-def test_a_retraction_into_a_stream_is_refused_whole(conn):
-    """A stream is append-only: a delete is refused, and so is a batch carrying
-    one retraction, its insert included — a view over it sees neither, and
-    sees the push that follows."""
+def test_a_delete_by_key_into_a_stream_is_refused(conn):
+    """A stream holds no row a key could name, so `delete`, which retracts rows by
+    key alone, is refused, and a view over the stream sees nothing of it."""
     tid, schema = conn.resolve_table("s")
-    with pytest.raises(gnitz.GnitzRefusedError, match="append-only, but row 0 of this push carries weight -1"):
+    conn.push(tid, gnitz.ZSetBatch(schema).extend([{"id": 1, "kind": 1, "amount": 1}]))
+    with pytest.raises(gnitz.GnitzRefusedError, match="a delete by key names no row of a stream"):
         conn.delete(tid, schema, [1])
-    mixed = gnitz.ZSetBatch(schema).extend(
-        [
-            {"id": 3, "kind": 3, "amount": 3, "_weight": 1},
-            {"id": 1, "kind": 4, "amount": 100, "_weight": -1},
-        ]
-    )
-    with pytest.raises(gnitz.GnitzRefusedError, match="append-only, but row 1 of this push carries weight -1"):
-        conn.push(tid, mixed)
-    conn.push(tid, gnitz.ZSetBatch(schema).extend([{"id": 3, "kind": 3, "amount": 3}]))
-    assert bag(scanned(conn, "pass")) == {(3, 3, 3): 1}
+    assert bag(scanned(conn, "pass")) == {(1, 1, 1): 1}
+    conn.push(tid, gnitz.ZSetBatch(schema).extend([{"id": 1, "kind": 1, "amount": 1, "_weight": -1}]))
+    assert bag(scanned(conn, "pass")) == {}
 
 
 def test_an_error_mode_push_to_a_stream_is_refused(conn):

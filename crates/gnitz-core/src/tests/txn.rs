@@ -5,7 +5,7 @@ use gnitz_wire::{ColumnDef, TypeCode, payload_u64};
 
 fn del(pk: u64) -> ZSetBatch {
     let s = kv_schema(TypeCode::I64);
-    ZSetBatch::key_rows(&s, s.pk_keys([[pk as u128]]).as_bytes(), -1)
+    ZSetBatch::key_rows(&s, s.pk_keys([[pk as u128]]).as_bytes())
 }
 
 /// `(pk, v, weight)` of a `kv_schema(I64)` batch, sorted.

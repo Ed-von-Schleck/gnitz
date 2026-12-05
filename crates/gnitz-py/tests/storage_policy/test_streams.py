@@ -157,15 +157,16 @@ def test_a_view_a_stream_reaches_comes_back_as_if_the_stream_never_received_a_ro
 
 
 # ---------------------------------------------------------------------------
-# Append-only bag arithmetic
+# Bag arithmetic
 # ---------------------------------------------------------------------------
 
 
-def test_a_stream_is_an_append_only_bag(client):
+def test_a_stream_is_a_bag(client):
     """The PK is a routing and sort key, not a uniqueness constraint: the same
     row twice is one element at weight 2, two rows sharing a PK but differing in
-    payload are two elements, and a push may carry any weight >= 1, replied to
-    with LSN 0: an ACK reports an LSN only for a write a restart must recover.
+    payload are two elements, and a push may carry a weight above 1, replied to
+    with LSN 0: an ACK reports an LSN only for a write a restart must recover. A
+    row at weight 0 is no row, as in a table's push.
 
     RETURNING projects the batch the client built, so it answers on a stream too.
     """
@@ -184,4 +185,65 @@ def test_a_stream_is_an_append_only_bag(client):
 
     # A weight above 1 is bag multiplicity, and lands as that weight.
     assert client.push(tid, gnitz.ZSetBatch(schema).extend([{"id": 2, "kind": 2, "amount": 3, "_weight": 5}])) == 0
-    assert _read(client, "pass") == {**want, (2, 2, 3): 5}
+    want[2, 2, 3] = 5
+    assert _read(client, "pass") == want
+
+    ghost = [{"id": 3, "kind": 3, "amount": 3, "_weight": 0}, {"id": 4, "kind": 4, "amount": 4}]
+    client.push(tid, gnitz.ZSetBatch(schema).extend(ghost))
+    assert _read(client, "pass") == {**want, (4, 4, 4): 1}
+
+
+def test_a_retraction_removes_copies_of_its_whole_row(client):
+    """A row at a negative weight retracts that many copies of the row equal to
+    it in every column: a second payload under the same PK stays, and every view
+    over the stream moves as it would over a table losing those rows, a group
+    whose last row goes included."""
+    _stream(client)
+    client.execute_sql(
+        "CREATE TABLE kinds (id BIGINT NOT NULL PRIMARY KEY, name TEXT NOT NULL); "
+        "CREATE VIEW pass AS SELECT id, kind, amount FROM s; "
+        f"CREATE VIEW hot AS {_HOT}; "
+        "CREATE VIEW lo AS SELECT kind, MIN(amount) AS lo, COUNT(*) AS n FROM s GROUP BY kind; "
+        "CREATE VIEW named AS SELECT s.id, k.name FROM s JOIN kinds k ON s.kind = k.id"
+    )
+    insert(client, "kinds", [(1, "one"), (2, "two")])
+    tid, schema = client.resolve_table("s")
+
+    def push(*rs):
+        batch = [{"id": i, "kind": k, "amount": a, "_weight": w} for i, k, a, w in rs]
+        client.push(tid, gnitz.ZSetBatch(schema).extend(batch))
+
+    push((1, 1, 10, 2), (1, 1, 99, 1), (2, 1, 5, 1), (3, 2, 7, 1))
+    push((1, 1, 10, -1), (2, 1, 5, -1), (3, 2, 7, -1))
+    assert _read(client, "pass") == {(1, 1, 10): 1, (1, 1, 99): 1}
+    assert _read(client, "hot") == {(1, 109): 1}
+    assert _read(client, "lo") == {(1, 10, 2): 1}
+    assert _read(client, "named") == {(1, "one"): 2}
+    # A retraction and an insert of one row in one push cancel.
+    push((4, 2, 1, 1), (4, 2, 1, -1))
+    assert _read(client, "hot") == {(1, 109): 1}
+
+
+def test_a_retraction_a_view_never_received_leaves_every_view_readable(client):
+    """A view built after a row was pushed never received it, so a retraction of
+    that row is one the view cannot match: what the view then holds is
+    undefined, but it reads, and a view that received the row moves exactly."""
+    _stream(client)
+    client.execute_sql(f"CREATE VIEW hot AS {_HOT}")
+    insert(client, "s", [(1, 1, 10), (2, 1, 5)])
+    client.execute_sql(
+        f"CREATE VIEW late AS {_HOT}; "
+        "CREATE VIEW late_lo AS SELECT kind, MIN(amount) AS lo FROM s GROUP BY kind; "
+        "CREATE VIEW late_pass AS SELECT id, kind, amount FROM s"
+    )
+    tid, schema = client.resolve_table("s")
+    client.push(tid, gnitz.ZSetBatch(schema).extend([{"id": 1, "kind": 1, "amount": 10, "_weight": -1}]))
+    for view in ("late", "late_lo", "late_pass"):
+        _read(client, view)
+    for query in (
+        "SELECT COUNT(*), MIN(amount) FROM late_pass",
+        "SELECT kind, SUM(amount) FROM late_pass GROUP BY kind",
+        "SELECT * FROM late_pass ORDER BY id LIMIT 1",
+    ):
+        rows(client, query)
+    assert _read(client, "hot") == {(1, 5): 1}

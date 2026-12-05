@@ -94,6 +94,31 @@ fn a_push_is_cut_into_whole_push_frames_at_row_boundaries() {
     }
 }
 
+/// A batch holding a row of [`ZSetBatch::key_rows`] is keyed, and so is every
+/// batch its rows reach, an appended-to or gathered one included: each frame
+/// of its push says its retractions name rows by key alone, and a batch with
+/// no such row says nothing.
+#[test]
+fn a_push_holding_key_rows_says_so_in_every_frame() {
+    let rows = kv_rows(&(0..1000).map(|pk| (pk, pk as i64, 1)).collect::<Vec<_>>());
+    let schema = Arc::clone(rows.schema());
+    let keys = ZSetBatch::key_rows(&schema, schema.pk_keys([[5], [6]]).as_bytes());
+    let mut appended = rows.clone();
+    appended.extend_from(&keys);
+    let mut copied = rows.clone();
+    copied.copy_row_at(&keys, 0, -1);
+    assert!(keys.keyed() && appended.keyed() && copied.keyed() && keys.gathered(&[1]).keyed());
+    assert!(!rows.keyed() && !rows.gathered(&[1, 2]).keyed());
+    for (batch, keyed) in [(&rows, false), (&appended, true)] {
+        let fams = [family(7, WireConflictMode::Update, 0, batch)];
+        let frames = encoded(&cut(ClientVerb::Push, &fams, 4096).unwrap());
+        assert!(frames.len() > 2, "{} frames", frames.len());
+        for f in &frames {
+            assert_eq!(peek_control_block(f).unwrap().hdr.flags.keyed_retractions, keyed);
+        }
+    }
+}
+
 /// A PUSH_TXN cut into frames: each a whole PUSH_TXN frame within the ceiling,
 /// its prologue setting `continuation` but on the last, its items naming their
 /// family's relation, mode and basis; a family's chunks follow one another, and

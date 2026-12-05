@@ -56,10 +56,9 @@ impl ResultCut {
             return batch;
         }
         let view = batch.view();
-        debug_assert!(
-            view.weights().all(|w| w > 0),
-            "client cut: non-positive weight violates the bag invariant"
-        );
+        // A negative weight is reachable: a view a stream's unmatched retraction
+        // left undefined holds one.
+        debug_assert!(view.weights().all(|w| w != 0), "client cut: a reply row at weight 0");
         let rows = self.ranked(&view);
         if !self.cuts() {
             return batch.gather(&rows);

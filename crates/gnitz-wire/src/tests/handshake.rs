@@ -79,6 +79,7 @@ fn wire_layout_samples() -> Vec<u8> {
             scan_last: true,
             lane: WireLane::SyncAnswer,
             whole_read: true,
+            keyed_retractions: true,
         },
         arg0: 0x5555_6666_7777_8888,
         arg1: 0x9999_AAAA_BBBB_CCCC,
@@ -273,7 +274,7 @@ fn wire_layout_samples() -> Vec<u8> {
 fn the_wire_layouts_are_pinned_to_the_epoch() {
     assert_eq!(
         (WIRE_EPOCH, crate::checksum(&wire_layout_samples())),
-        (46, 0xf4cd_9b44_22b6_4ba1),
+        (47, 0x1d02_0977_f363_7b2b),
         "a client↔engine layout moved: bump WIRE_EPOCH and this digest together"
     );
 }

@@ -35,12 +35,17 @@ decides. A positive weight replaces whatever the key held with that row, and a
 negative weight removes the row the key held. The change a write makes, which
 is what the table's views receive, is therefore `+1` for an insert, `-1` for a
 delete, and one of each for an update. A
-[stream](../concepts/relations.md#streams) holds no rows and refuses a pushed
-weight below 1.
+[stream](../concepts/relations.md#streams) holds no rows and passes each
+pushed weight on as it is. In both, a row at weight 0 is no row.
 
 Weights inside a view's computation can be negative; the change a delete makes
 is one example. No table ever holds a negative weight, and some of the
 planner's rules depend on that ([Set operations](incremental.md#set-operations)).
+A view over a stream holds none either while each of the stream's
+retractions matches a row the view received. One that does not leaves the
+view's rows undefined, and may leave a negative weight in its store: every read
+of the view still answers, and a grouping reads a group whose count is at or
+below zero as having no rows.
 
 ## Identity
 

@@ -135,25 +135,19 @@ impl Writes {
 /// Judge the push `ctrl` heads in `frame` against the catalog, as `access`: its
 /// token must name a target that serves it, and the shape record in its blob
 /// must lay out the target's columns. Its data block is certified where it
-/// lies, and the family reads its rows there; `None` for an empty delta.
-///
-/// `stream_rows_from` is `None` for a `PUSH_TXN` item, which may not name a
-/// stream: refusing one keeps every family inside the zone, so a transaction
-/// always opens one. Otherwise a push to a stream must pass the stream rule
-/// ([`check_stream_push`]), an empty one included, which names a row by its
-/// index in the write: `stream_rows_from` and up.
-fn admit_push(
-    cat: &CatalogEngine,
-    frame: &Rc<RecvBuf>,
-    ctrl: DecodedControl,
-    stream_rows_from: Option<usize>,
-) -> Result<Option<TxnFamily>, WireFault> {
+/// lies, and the family reads its rows there; `None` for an empty delta. A
+/// push to a stream, an empty one included, must pass the stream rule
+/// ([`check_stream_push`]).
+fn admit_push(cat: &CatalogEngine, frame: &Rc<RecvBuf>, ctrl: DecodedControl) -> Result<Option<TxnFamily>, WireFault> {
     let target = ctrl.hdr.target();
     let (tid, mode) = (target.tid, ctrl.hdr.flags.conflict_mode);
     let kind = target_kind(cat, target, Access::Write)?;
     let (rel, record) = cat.shape_target(tid).expect("target_kind found the target");
     let data = frame.as_slice();
     gnitz_wire::schema_record::check_shape(&data[ctrl.blob.clone()], record).map_err(decode_fault)?;
+    if kind == RelationKind::Stream {
+        check_stream_push(ctrl.hdr.flags).map_err(|why| format!("'{}' is a stream: {why}", cat.qualified_name(tid)))?;
+    }
     let schema = rel.schema();
     let family = match ctrl.data {
         None => None,
@@ -166,13 +160,6 @@ fn admit_push(
             ))
         }
     };
-    if kind == RelationKind::Stream {
-        match stream_rows_from {
-            None => Err("a stream cannot be written inside a transaction".to_owned()),
-            Some(first_row) => check_stream_push(family.as_ref().map(|f| f.rows.view()), mode, first_row),
-        }
-        .map_err(|why| format!("'{}' is a stream: {why}", cat.qualified_name(tid)))?;
-    }
     Ok(family)
 }
 
@@ -350,15 +337,13 @@ pub(super) async fn commit_write(
 
 /// The families of a `verb` write of `frames`, in frame order, a `PUSH_TXN`
 /// item's carrying the read it was built from. Each `PUSH_TXN` item is judged
-/// as a transactional write. A `PUSH`'s stream rule names a row by its index
-/// in the whole write.
+/// as a transactional write.
 pub(super) fn admit_write(
     cat: &CatalogEngine,
     verb: ClientVerb,
     frames: WriteFrames,
 ) -> Result<Vec<TxnFamily>, WireFault> {
     let mut families = Vec::new();
-    let mut rows = 0;
     for (buf, ctrl) in frames {
         // The families hold the frame, so it is freed once they are laid out.
         let frame = Rc::new(buf);
@@ -368,7 +353,7 @@ pub(super) fn admit_write(
             for item in items {
                 let item = item.map_err(decode_fault)?;
                 let (read, tid) = (ReadBasis::of_item(&item.hdr), item.hdr.target_id);
-                let mut family = admit_push(cat, &frame, item, None)
+                let mut family = admit_push(cat, &frame, item)
                     .map_err(|e| e.in_context(format_args!("a transaction's write to relation {tid}")))?
                     .expect("a PUSH_TXN item carries a data block");
                 family.read = read;
@@ -376,37 +361,32 @@ pub(super) fn admit_write(
             }
             continue;
         }
-        if let Some(family) = admit_push(cat, &frame, ctrl, Some(rows))? {
-            rows += family.rows.view().len();
-            families.push(family);
-        }
+        families.extend(admit_push(cat, &frame, ctrl)?);
     }
     Ok(families)
 }
 
-/// Refuse a push a stream cannot accept; `batch` is `None` for an empty delta,
-/// and its rows are rows `first_row` and up of the write.
-/// Both rules restate what a stream lacks — a unique primary key, and any
-/// retraction at all — and rejecting `Error` mode is what keeps
+/// Refuse a push a stream cannot accept, by what its header `flags` say. A
+/// stream takes any weight a table does, passing it on as it is: a negative
+/// one retracts copies of that whole row, which the stream, holding no rows,
+/// cannot check were pushed. The rules restate what a stream lacks: a store a
+/// transaction could open, a unique primary key, and rows a key could name.
+/// Refusing a `PUSH_TXN` item keeps every family inside the zone, so a
+/// transaction always opens one. Rejecting `Error` mode is what keeps
 /// `push_reads_committed_state` false for a stream: its push takes the shared
 /// table lock and skips the validator, which would probe a stream's absent
 /// store.
-fn check_stream_push(batch: Option<MemBatch<'_>>, mode: WireConflictMode, first_row: usize) -> Result<(), String> {
-    if mode == WireConflictMode::Error {
-        return Err("conflict mode 'error' asserts a primary-key uniqueness a stream does not have".to_owned());
+fn check_stream_push(flags: WireFlags) -> Result<(), &'static str> {
+    if flags.verb == Some(ClientVerb::PushTxn) {
+        return Err("a stream cannot be written inside a transaction");
     }
-    let Some(batch) = batch.filter(|b| !b.all_weights_positive()) else {
-        return Ok(());
-    };
-    // Located again only to name it in the message.
-    let i = (0..batch.len())
-        .find(|&i| batch.get_weight(i) <= 0)
-        .expect("just found one");
-    Err(format!(
-        "a stream is append-only, but row {} of this push carries weight {}",
-        first_row + i,
-        batch.get_weight(i)
-    ))
+    if flags.conflict_mode == WireConflictMode::Error {
+        return Err("conflict mode 'error' asserts a primary-key uniqueness a stream does not have");
+    }
+    if flags.keyed_retractions {
+        return Err("a delete by key names no row of a stream: retract the whole row at a negative weight");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

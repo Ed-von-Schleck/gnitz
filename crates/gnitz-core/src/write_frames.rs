@@ -151,7 +151,7 @@ impl SpanningWrite {
             hdr.flags.conflict_mode = f.mode;
             match txn {
                 true => ReadBasis::stamp(f.basis, &mut hdr),
-                false => hdr.flags.continuation = more,
+                false => (hdr.flags.continuation, hdr.flags.keyed_retractions) = (more, f.batch.keyed()),
             }
             match chunk.rows {
                 Some(cut) => append_rows_frame(out, &hdr, blob, Some(view.wire_cut(cut))),

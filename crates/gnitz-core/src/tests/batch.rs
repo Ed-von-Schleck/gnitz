@@ -606,7 +606,7 @@ fn batches_round_trip_through_a_wal_block() {
     }
 
     let a = fixture_a_schema();
-    let a_retraction = ZSetBatch::key_rows(&a, a.pk_keys([[10, 0], [20, 0]]).as_bytes(), -1);
+    let a_retraction = ZSetBatch::key_rows(&a, a.pk_keys([[10, 0], [20, 0]]).as_bytes());
     for (schema, batch) in [
         (fixture_a_schema(), fixture_a_batch()),
         (fixture_b_schema(), fixture_b_batch()),

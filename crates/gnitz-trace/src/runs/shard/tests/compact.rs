@@ -139,21 +139,19 @@ proptest! {
             }
             m
         };
-        // A skeleton fold asserts its per-PK sums are never negative, which a
-        // positive integral guarantees; these rows carry no such guarantee.
-        let skeleton = dehydrate && (0..keys.len()).all(|g| per_pk(g).values().all(|&w| w >= 0));
-
-        let mut emitted = route(&shards, &keys, skeleton).into_iter().peekable();
+        // A skeleton guard's per-PK sum may be negative, as a stream's
+        // retraction of a row the view never received leaves one.
+        let mut emitted = route(&shards, &keys, dehydrate).into_iter().peekable();
         for (g, &key) in keys.iter().enumerate() {
-            let what = format!("guard {g} (skeleton {skeleton})");
+            let what = format!("guard {g} (skeleton {dehydrate})");
             let want_skeleton: Vec<(Vec<u8>, i64)> = per_pk(g).into_iter().filter(|&(_, w)| w != 0).collect();
             let hydrated_want = fold_batch(&s, &share(g));
-            let expect_any = if skeleton { !want_skeleton.is_empty() } else { !hydrated_want.clone().into_consolidated().is_empty() };
+            let expect_any = if dehydrate { !want_skeleton.is_empty() } else { !hydrated_want.clone().into_consolidated().is_empty() };
             let got = emitted.next_if(|(k, ..)| *k == key);
             prop_assert_eq!(got.is_some(), expect_any, "{}: emitted", what);
             let Some((_, got_skeleton, batch)) = got else { continue };
-            prop_assert_eq!(got_skeleton, skeleton);
-            if skeleton {
+            prop_assert_eq!(got_skeleton, dehydrate);
+            if dehydrate {
                 prop_assert_eq!(*batch.schema(), s.pk_only());
                 let rows: Vec<(Vec<u8>, i64)> =
                     (0..batch.len()).map(|r| (batch.get_pk_bytes(r).to_vec(), batch.get_weight(r))).collect();

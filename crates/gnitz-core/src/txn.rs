@@ -478,8 +478,7 @@ impl GnitzClient {
             whole_table: false,
         };
         if !cascading {
-            let retract =
-                |held: ZSetBatch| Ok::<_, ClientError>(ZSetBatch::key_rows(&target.schema, held.view().pk(), -1));
+            let retract = |held: ZSetBatch| Ok::<_, ClientError>(ZSetBatch::key_rows(&target.schema, held.view().pk()));
             return self.read_modify_write(read, retract).await;
         }
         // A statement that fails part-way leaves no write behind, and one run
@@ -505,7 +504,7 @@ impl GnitzClient {
             keys: true,
             whole_table: true,
         });
-        let retract = |t: &RelDescriptor, held: ZSetBatch| Ok(ZSetBatch::key_rows(&t.schema, held.view().pk(), -1));
+        let retract = |t: &RelDescriptor, held: ZSetBatch| Ok(ZSetBatch::key_rows(&t.schema, held.view().pk()));
         self.read_modify_write_all(reads, retract).await
     }
 
@@ -592,7 +591,7 @@ fn retract(target: &RelDescriptor, held: ZSetBatch, pending: &mut Cascades) -> R
         let held = (0..held.len()).filter(|&row| !referenced.is_null(&view, row));
         values.extend(held.map(|row| referenced.opk_image(&view, row)));
     }
-    Ok(ZSetBatch::key_rows(&target.schema, view.pk(), -1))
+    Ok(ZSetBatch::key_rows(&target.schema, view.pk()))
 }
 
 /// A read of `tid` under `spec`, replied in `reply`'s layout, split between

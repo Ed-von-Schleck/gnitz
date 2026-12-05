@@ -37,8 +37,8 @@ impl Default for TableDistribution {
 /// them.
 #[derive(Copy, Clone, Default, PartialEq, Eq, Debug)]
 pub struct TableProps {
-    /// A storeless, append-only ingestion point rather than a table: it holds no
-    /// rows and nothing it ingests survives a restart.
+    /// A storeless ingestion point rather than a table: it holds no rows, its
+    /// key is not unique, and nothing it ingests survives a restart.
     pub stream: bool,
     /// INSERT draws the table's single PK column from a sequence.
     pub serial: bool,

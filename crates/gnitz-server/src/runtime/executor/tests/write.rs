@@ -2,31 +2,27 @@ use super::*;
 use crate::runtime::reactor::Budget;
 use crate::test_support::{make_batch, make_schema_u64_i64};
 use gnitz_wire::WireConflictMode::{Error, Update};
-use gnitz_zset::repr::Batch;
 
-/// A stream is append-only and nothing clamps its weights, so every weight `>= 1`
-/// is admitted and the first `<= 0` one is named. `Error` mode is refused whatever
-/// the rows, an empty delta included.
+/// A stream refuses, by its header alone, a `PUSH_TXN` item, `Error` mode and
+/// a push whose retractions name rows by key alone, and admits any other push.
 #[test]
-fn a_stream_push_admits_only_positive_weights_outside_error_mode() {
-    let weighted = |weights: &[i64]| {
-        let rows: Vec<(u64, i64, i64)> = weights.iter().enumerate().map(|(i, &w)| (i as u64, w, 0)).collect();
-        make_batch(&make_schema_u64_i64(), &rows)
+fn a_stream_push_is_judged_by_its_header() {
+    let push = WireFlags {
+        verb: Some(ClientVerb::Push),
+        conflict_mode: Update,
+        ..WireFlags::default()
     };
-    assert_eq!(check_stream_push(None, Update, 0), Ok(()));
-    assert_eq!(
-        check_stream_push(Some(weighted(&[1, 5, 1]).as_mem_batch()), Update, 0),
-        Ok(())
-    );
-    for (weights, row) in [(&[0][..], 0), (&[-1], 0), (&[1, 1, -3], 2), (&[2, 0, -1], 1)] {
-        let e =
-            check_stream_push(Some(weighted(weights).as_mem_batch()), Update, 0).expect_err("a non-positive weight");
-        let w = weights[row];
-        assert!(e.contains(&format!("row {row} of this push carries weight {w}")), "{e}");
-    }
-    for batch in [None, Some(weighted(&[1]))] {
-        let e = check_stream_push(batch.as_ref().map(Batch::as_mem_batch), Error, 0).expect_err("Error mode");
-        assert!(e.contains("conflict mode 'error'"), "{e}");
+    assert_eq!(check_stream_push(push), Ok(()));
+    for (flags, why) in [
+        (
+            WireFlags { verb: Some(ClientVerb::PushTxn), ..push },
+            "inside a transaction",
+        ),
+        (WireFlags { conflict_mode: Error, ..push }, "conflict mode 'error'"),
+        (WireFlags { keyed_retractions: true, ..push }, "a delete by key"),
+    ] {
+        let e = check_stream_push(flags).expect_err(why);
+        assert!(e.contains(why), "{e}");
     }
 }
 

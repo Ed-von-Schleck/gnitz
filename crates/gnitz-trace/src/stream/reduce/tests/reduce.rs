@@ -493,6 +493,47 @@ fn a_retraction_reads_a_wide_extreme_off_the_index() {
     }
 }
 
+/// Group 7's row `n`, its NOT NULL wide `w` and `f` both `v`.
+fn wide_member(n: i64, v: u64) -> Row {
+    Row {
+        id: 7,
+        grp: n,
+        w: u128::from(v),
+        f: v,
+        ..Row::default()
+    }
+}
+
+/// A stream's retraction of a row the view never received drives a group's
+/// count below zero, and can leave a count of rows with no positive value in
+/// the extremes' index: neither emits a row, and once each retraction met its
+/// row the output is the aggregates of the integral again.
+#[test]
+fn a_retraction_ahead_of_its_row_emits_no_row_until_it_is_matched() {
+    let aggs = [AggDescriptor::COUNT_STAR, agg(AggFunc::Min, 6), agg(AggFunc::Max, 4)];
+    let mut h = Harness::new(ReducePlan::from_wire(&schema(), &[1], &aggs, false).unwrap());
+    let mut model: BTreeMap<Row, i64> = BTreeMap::new();
+    let ticks: [&[(Row, i64)]; 5] = [
+        &[(wide_member(0, 1), -1)],
+        &[(wide_member(0, 1), 1)],
+        &[(wide_member(3, 3), 1), (wide_member(4, 3), -1)],
+        &[(wide_member(5, 5), 1), (wide_member(6, 5), -1)],
+        &[(wide_member(4, 3), 1), (wide_member(6, 5), 1)],
+    ];
+    for (i, delta) in ticks.iter().enumerate() {
+        h.tick(batch(delta));
+        for &(row, w) in *delta {
+            *model.entry(row).or_insert(0) += w;
+        }
+        model.retain(|_, w| *w != 0);
+        if i == 0 {
+            assert!(h.state(&[1]).is_empty(), "a count below zero emits no row");
+        }
+    }
+    assert!(model.values().all(|&w| w > 0));
+    assert_eq!(h.state(&[1]), aggregates(&model, &[1], &aggs, false));
+}
+
 /// Past its cap the ad-hoc fold refuses a new group and still folds into the
 /// ones it holds.
 #[test]

@@ -83,6 +83,16 @@ key:
 conn.delete(table_id, schema, [4, 5, 6])
 ```
 
+A [stream](../concepts/relations.md#streams) holds no row a key could name,
+so it refuses `delete`. A row is retracted from a stream by pushing the whole
+row at a negative weight:
+
+```python
+batch = gnitz.ZSetBatch(stream_schema)
+batch.append(id=4, kind=1, amount=40, _weight=-1)
+conn.push(stream_id, batch)
+```
+
 `scan(table_id, schema)` reads a whole table or view, and `seek(table_id,
 schema, key)` one row by its key.
 

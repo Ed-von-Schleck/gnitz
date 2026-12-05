@@ -558,6 +558,12 @@ impl Agg {
             _ => None,
         }
     }
+
+    /// This aggregate's column in an output row.
+    #[inline(always)]
+    pub fn out(&self) -> ColumnLocator {
+        self.out
+    }
 }
 
 impl AggValues {

@@ -86,8 +86,15 @@ SELECT * FROM events;
 
 A stream differs from a table in three more ways:
 
-- **It is append-only.** It takes `INSERT` and pushes, but no `UPDATE`,
-  `DELETE`, index, foreign key or transactional write.
+- **It takes inserts and whole-row retractions.** It takes `INSERT` and
+  pushes, but no `UPDATE`, `DELETE`, index, foreign key or transactional
+  write. A [pushed](../clients/python.md#pushing-rows) row at a negative
+  weight retracts that many copies of the row equal to it in every column, as
+  gnitz compares rows, which tells `-0.0` from `0.0`. A retraction must name a
+  row the views received: a view receives only the rows pushed after it was
+  created and since the server last started, and one sent a retraction of a
+  row it never received holds undefined rows from then on. A retraction by key
+  alone, such as the Python client's `delete`, is refused.
 - **Its key is not unique.** Two rows may share a key, and inserting the same
   row twice counts it twice.
 - **It is not recovered.** A write to a stream is not made durable, and at

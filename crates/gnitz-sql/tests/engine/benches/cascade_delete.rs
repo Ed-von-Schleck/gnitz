@@ -75,7 +75,7 @@ fn measure(db: &mut Db, target: &RelDescriptor, per_txn: u64, next: &mut u64) ->
                                 keys: true,
                                 whole_table: false,
                             },
-                            |held| Ok::<_, ClientError>(ZSetBatch::key_rows(&target.schema, held.view().pk(), -1)),
+                            |held| Ok::<_, ClientError>(ZSetBatch::key_rows(&target.schema, held.view().pk())),
                         )),
                         _ => block_on(db.client.delete_where(target, bound, Vec::new())),
                     };

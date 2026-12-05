@@ -148,7 +148,7 @@ for i in 4..1000_i64 {
 client.push(orders.tid, batch, WireConflictMode::Update).await?;
 
 let gone = orders.schema.pk_keys([[4], [5], [6]]);
-let deletes = ZSetBatch::key_rows(&orders.schema, gone.as_bytes(), -1);
+let deletes = ZSetBatch::key_rows(&orders.schema, gone.as_bytes());
 client.push(orders.tid, deletes, WireConflictMode::Update).await?;
 # let [gnitz_sql::SqlResult::Rows(left)] = &gnitz_sql::execute(&mut client, "public", "SELECT * FROM orders").await?[..] else { unreachable!() };
 # assert_eq!(left.batch.len(), 993);
@@ -163,7 +163,9 @@ holds. `WireConflictMode` is in `gnitz-wire`.
 
 A push into a table upserts: a row whose key already exists replaces it.
 `WireConflictMode::Error` refuses the batch instead, as `INSERT` does. A batch
-of keys at weight `-1` deletes those rows.
+of `key_rows` deletes the rows those keys hold. A
+[stream](../concepts/relations.md#streams) refuses one; a row is retracted
+from a stream by pushing the whole row at a negative weight.
 
 ## Sharing a connection
 

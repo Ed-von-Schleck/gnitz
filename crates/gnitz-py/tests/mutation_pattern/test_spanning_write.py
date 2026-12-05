@@ -67,20 +67,6 @@ def test_a_write_refused_by_its_last_frame_commits_nothing(client, spanning):
     assert _state(client) == committed
 
 
-def test_a_stream_push_refused_by_its_last_frame_names_its_row(client, spanning):
-    """A stream's append-only rule over the whole write: a retraction in the
-    last frame refuses every frame, and is named by its row in the write."""
-    client.execute_sql("CREATE TABLE s (id BIGINT PRIMARY KEY, v BIGINT, w BIGINT, x BIGINT) WITH (stream = true)")
-    client.execute_sql("CREATE VIEW sv AS SELECT * FROM s")
-    tid, schema = spanning.resolve_table("s")
-    batch = gnitz.ZSetBatch(schema).extend([*_rows(0, _N), {"id": 1, "v": 1, "w": 1, "x": 1, "_weight": -1}])
-    with pytest.raises(gnitz.GnitzRefusedError, match=f"row {_N} of this push"):
-        spanning.push(tid, batch)
-    assert bag(rows(client, "SELECT * FROM sv")) == {}
-    spanning.push(tid, gnitz.ZSetBatch(schema).extend(_rows(0, _N)))
-    assert bag(rows(client, "SELECT * FROM sv")) == {(i, i, i, i): 1 for i in range(_N)}
-
-
 def test_a_reference_refused_in_the_last_frame_commits_nothing(client, spanning):
     """Foreign keys over the whole write: one dangling reference in the last
     frame refuses the INSERT whole."""

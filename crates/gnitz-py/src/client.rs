@@ -248,7 +248,7 @@ impl PyClient {
         schema: PySchema,
         pks: Vec<Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        let batch = ZSetBatch::key_rows(&schema.rust, py_pk_keys(&schema.rust, &pks)?.as_bytes(), -1);
+        let batch = ZSetBatch::key_rows(&schema.rust, py_pk_keys(&schema.rust, &pks)?.as_bytes());
         Self::run(
             slf,
             single!(|c| c.push(target_id, batch, WireConflictMode::Update)),

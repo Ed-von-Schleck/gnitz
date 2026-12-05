@@ -5,9 +5,9 @@
 //! The header carries a reply status ([`WireStatus`]; a refusal is a
 //! [`WireFault`]), the relation a request names ([`Target`]), two per-verb
 //! arguments, and the `flags` word ([`WireFlags`]): the request verb
-//! ([`ClientVerb`]), a push's conflict mode, the lane a server frame answers
-//! on, and the continuation bits of a reply train and of a write spanning
-//! several request frames.
+//! ([`ClientVerb`]), a push's conflict mode and whether a `PUSH`'s
+//! retractions name rows by key alone, the lane a server frame answers on, and the continuation
+//! bits of a reply train and of a write spanning several request frames.
 
 use std::ops::Range;
 
@@ -200,7 +200,10 @@ impl DecodedControl {
         } else {
             (rest.target_id, rest.arg0, rest.arg1) = (0, 0, 0);
             match verb {
-                ClientVerb::Push => (rest.flags.conflict_mode, rest.flags.continuation) = Default::default(),
+                ClientVerb::Push => {
+                    let f = &mut rest.flags;
+                    (f.conflict_mode, f.continuation, f.keyed_retractions) = Default::default();
+                }
                 ClientVerb::PushTxn => (rest.flags.conflict_mode, rest.flags.whole_read) = Default::default(),
                 _ => {}
             }
@@ -226,7 +229,12 @@ impl DecodedControl {
         let h = self.hdr;
         // Clear every word a reply of any lane may set: the rest is the default.
         let flags = WireFlags { lane: WireLane::Reply, ..h.flags };
-        if flags.verb.is_some() || flags.conflict_mode != WireConflictMode::default() || flags.whole_read {
+        if (WireFlags {
+            continuation: false,
+            scan_last: false,
+            ..flags
+        }) != WireFlags::default()
+        {
             return Err("a server frame sets a request's flag");
         }
         match h.flags.lane {
@@ -316,7 +324,8 @@ pub(crate) fn frame_head(hdr: &ControlHeader, blob_len: usize, has_data: bool) -
         | u64::from(f.continuation) << CONTINUATION_SHIFT
         | u64::from(f.scan_last) << SCAN_LAST_SHIFT
         | u64::from(f.lane.as_wire()) << LANE_SHIFT
-        | u64::from(f.whole_read) << WHOLE_READ_SHIFT;
+        | u64::from(f.whole_read) << WHOLE_READ_SHIFT
+        | u64::from(f.keyed_retractions) << KEYED_RETRACTIONS_SHIFT;
     let mut head = [0; CTRL_HEADER_SIZE];
     // The header's words in layout order.
     let words = [flags, hdr.target_id, hdr.arg0, hdr.arg1];
@@ -369,6 +378,7 @@ pub(crate) fn read_control(r: &mut Reader<'_>) -> Result<DecodedControl, String>
         scan_last: bit(SCAN_LAST_SHIFT),
         lane: WireLane::from_wire(((word >> LANE_SHIFT) & 3) as u8).ok_or("flags: unknown lane")?,
         whole_read: bit(WHOLE_READ_SHIFT),
+        keyed_retractions: bit(KEYED_RETRACTIONS_SHIFT),
     };
     let data_block = if bit(HAS_DATA_SHIFT) {
         let at = r.pos();
@@ -545,9 +555,9 @@ pub const SCAN_MULTI_MAX_RELATIONS: usize = 16;
 /// The control header's `flags` word, whose bit layout [`encode_frame_head`]
 /// and `read_control` alone know.
 ///
-/// A request sets `verb`, on a push `conflict_mode`, on a `PUSH_TXN` item
-/// `whole_read`, and on a write spanning several frames `continuation`; the
-/// other fields are a reply's, and
+/// A request sets `verb`, on a push `conflict_mode`, on a `PUSH`
+/// `keyed_retractions`, on a `PUSH_TXN` item `whole_read`, and on a write
+/// spanning several frames `continuation`; the other fields are a reply's, and
 /// [`DecodedControl::client_verb`] refuses a request setting one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WireFlags {
@@ -567,6 +577,11 @@ pub struct WireFlags {
     /// the whole relation, so a commit to any row of the relation after the
     /// basis refuses the item, not only one to a key the item writes.
     pub whole_read: bool,
+    /// Bit 22: on a `PUSH`, its rows at negative weight name a row by its key
+    /// alone, their other columns filler: a table reads such a retraction by
+    /// its key, and a stream, which has no row to look the key up in, refuses
+    /// it. A `PUSH_TXN` item, which never names a stream, does not carry it.
+    pub keyed_retractions: bool,
 }
 
 const CONFLICT_MODE_SHIFT: u32 = 8;
@@ -575,8 +590,9 @@ const CONTINUATION_SHIFT: u32 = 17;
 const SCAN_LAST_SHIFT: u32 = 18;
 const LANE_SHIFT: u32 = 19;
 const WHOLE_READ_SHIFT: u32 = 21;
+const KEYED_RETRACTIONS_SHIFT: u32 = 22;
 /// The bits the flags word defines; a word setting another is refused.
-const DEFINED_BITS: u64 = crate::low_bits_mask(WHOLE_READ_SHIFT as usize + 1);
+const DEFINED_BITS: u64 = crate::low_bits_mask(KEYED_RETRACTIONS_SHIFT as usize + 1);
 
 // ---------------------------------------------------------------------------
 // The modes the flags word carries

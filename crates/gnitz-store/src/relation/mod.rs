@@ -153,7 +153,7 @@ pub enum RelationKind {
     /// Not necessarily *rebuilt* from its sources: a mirror registers its fed
     /// copies under this kind too.
     View(ViewBudget),
-    /// Ingestion point: storeless, append-only. Pushed rows exist
+    /// Ingestion point: storeless. Pushed rows, retractions included, exist
     /// only as the deltas they produce; nothing is retained, so there is nothing
     /// to recover and no store to read.
     Stream,

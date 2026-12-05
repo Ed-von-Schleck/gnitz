@@ -23,6 +23,9 @@ use crate::{ProtocolError, Schema};
 pub struct ZSetBatch {
     rows: Rows,
     schema: Arc<Schema>,
+    /// Some row came from [`Self::key_rows`]: a retraction among them names its
+    /// row by key alone, which a push says in its flags.
+    keyed: bool,
 }
 
 #[derive(Clone)]
@@ -50,12 +53,16 @@ impl ZSetBatch {
         ZSetBatch {
             rows: Rows::Owned(Box::new(batch)),
             schema: Arc::clone(schema),
+            keyed: false,
         }
     }
 
-    /// The rows of `batch`, under this batch's schema.
+    /// The rows of `batch`, under this batch's schema, keyed as this batch is.
     fn again(&self, batch: Batch) -> Self {
-        Self::of(&self.schema, batch)
+        Self {
+            keyed: self.keyed,
+            ..Self::of(&self.schema, batch)
+        }
     }
 
     /// The schema the rows are rows of.
@@ -118,15 +125,26 @@ impl ZSetBatch {
     }
 
     /// One row per key of `keys`, keys of `schema` as OPK bytes back to back, each at
-    /// `weight`, its payload columns inert filler: a `-1` retraction, which the server's
-    /// unique-PK rule applies by PK alone, or a keys-only read's rows.
-    pub fn key_rows(schema: &Arc<Schema>, keys: &[u8], weight: i64) -> Self {
+    /// weight `-1`, its payload columns inert filler: a retraction the server's unique-PK
+    /// rule applies by PK alone. The batch, and any batch its rows are appended to, is
+    /// [`Self::keyed`].
+    pub fn key_rows(schema: &Arc<Schema>, keys: &[u8]) -> Self {
         assert_eq!(
             keys.len() % schema.layout().pk_stride(),
             0,
             "key_rows: key width mismatch"
         );
-        Self::of(schema, Batch::key_rows(schema.layout(), keys, weight))
+        Self {
+            keyed: true,
+            ..Self::of(schema, Batch::key_rows(schema.layout(), keys, -1))
+        }
+    }
+
+    /// Whether some row came from [`Self::key_rows`], a retraction naming its row
+    /// by key alone. A push of the batch says so, and a stream, whose rows a key
+    /// does not name, refuses it.
+    pub fn keyed(&self) -> bool {
+        self.keyed
     }
 
     /// Room for `n` more rows.
@@ -185,6 +203,7 @@ impl ZSetBatch {
     /// agreeing. `src` and `self` must share a layout.
     pub fn copy_row_at(&mut self, src: &ZSetBatch, i: usize, weight: i64) {
         debug_assert!(self.same_layout(src), "copy_row_at: layout mismatch");
+        self.keyed |= src.keyed;
         self.owned().append_row_from_source(weight, &src.view(), i);
     }
 
@@ -196,6 +215,7 @@ impl ZSetBatch {
     /// Append all rows of `other`.
     pub(crate) fn extend_from(&mut self, other: &ZSetBatch) {
         assert!(self.same_layout(other), "extend_from: layout mismatch");
+        self.keyed |= other.keyed;
         let from = other.view();
         // Nothing to append: a batch read in its frame stays there.
         if from.is_empty() {
@@ -345,6 +365,7 @@ pub(crate) fn decode_wal_blocks(
     Ok(ZSetBatch {
         rows: Rows::Block { frame, block },
         schema: Arc::clone(schema),
+        keyed: false,
     })
 }
 

@@ -126,7 +126,7 @@ fn offset_and_limit_count_logical_rows() {
 
 #[cfg(debug_assertions)]
 #[test]
-#[should_panic(expected = "non-positive weight violates the bag invariant")]
+#[should_panic(expected = "client cut: a reply row at weight 0")]
 fn cut_names_a_ghost_it_would_discard_unseen() {
     // n = 3, k = 2 — the ghost sorts last, so the truncation drops it and the
     // multiplicity walk never reaches it. Only the whole-batch check sees it.

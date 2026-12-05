@@ -9,10 +9,12 @@
 //! reduce's `AggValues::emit`, so its output is that reduce's output over the
 //! same group set.
 //!
-//! The scan cursor delivers consolidated, positive-weight rows, so there is no
-//! retraction arithmetic and every present group has a positive cardinality:
-//! a grouped fold emits one partial per present group, a global fold its one
-//! row even over no input, and neither needs a COUNT(*) emission gate.
+//! The scan cursor delivers consolidated rows, at positive weights but in a
+//! view whose rows a stream's unmatched retraction left undefined, so there is
+//! no retraction arithmetic and every present group has a positive
+//! cardinality: a grouped fold emits one partial per present group, a global
+//! fold its one row even over no input, and neither needs a COUNT(*) emission
+//! gate.
 
 use std::rc::Rc;
 
@@ -69,10 +71,6 @@ impl AdhocFold {
     /// Fold the surviving `[start, end)` row ranges of one source chunk into the
     /// group state. `Err` past the per-worker group cap.
     pub(crate) fn fold_ranges(&mut self, mb: &MemBatch, ranges: &[(usize, usize)]) -> Result<(), String> {
-        debug_assert!(
-            ranges.iter().flat_map(|&(s, e)| s..e).all(|r| mb.get_weight(r) > 0),
-            "adhoc fold: scan cursor must deliver positive weights"
-        );
         if self.shape.key.is_global() {
             for k in 0..self.shape.aggs.len() {
                 self.vals.fold(k, mb, ranges, FoldGroups::One(0));

@@ -1172,7 +1172,7 @@ fn push_txn_families_carry_their_own_schema_and_batch() {
     let schema = kv_schema(TypeCode::I64);
     let b0 = kv_rows(&[(1, 10, 1), (2, 20, 1)]);
     let b1 = kv_rows(&[(3, 30, 1)]);
-    let b2 = ZSetBatch::key_rows(&schema, schema.pk_keys([[4]]).as_bytes(), -1);
+    let b2 = ZSetBatch::key_rows(&schema, schema.pk_keys([[4]]).as_bytes());
 
     let family = |tid: u64, batch, mode, basis| PushFamily {
         target: tid.into(),

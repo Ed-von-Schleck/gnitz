@@ -146,7 +146,7 @@ fn a_row_deleted_before_its_re_read_refuses_the_read() {
         sink: ReadSink::all_rows(),
     };
     let read = block_on(f.a.txn_scan_spec(&target, spec, &target.schema)).unwrap();
-    let gone = ZSetBatch::key_rows(&target.schema, target.schema.pk_keys([[1]]).as_bytes(), -1);
+    let gone = ZSetBatch::key_rows(&target.schema, target.schema.pk_keys([[1]]).as_bytes());
     block_on(f.b.push(target.tid, gone, WireConflictMode::Update)).unwrap();
     let read = block_on(f.a.txn_lock_rows(&target, &read));
     let err = read.expect_err("a locked row was deleted before its re-read");

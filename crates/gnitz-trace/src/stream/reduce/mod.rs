@@ -181,7 +181,7 @@ impl ReducePlan {
             "the ground row carries no group columns"
         );
         let (shape, _) = ReduceShape::new(input, group_cols, aggs)?;
-        let value_index = ValueIndex::new(&shape.key, &shape.aggs)?;
+        let value_index = ValueIndex::new(&shape.key, &shape.aggs, &shape.output_schema)?;
         Ok(ReducePlan {
             carried: ColMoves::onto(0, shape.key.carried().iter().copied(), input),
             shape,
@@ -437,7 +437,9 @@ fn emit_groups(
 /// Group `g`'s new row against its stored row, `Less` where it has none;
 /// `None` where it has no new row. A group has one while it has rows, and the
 /// one group of a global aggregate always: emptied, it publishes its values
-/// over no rows, to which this resets group `g` of `vals`.
+/// over no rows, to which this resets group `g` of `vals`. A count below zero,
+/// which a stream's retraction of a row the view never received leaves, reads
+/// as no rows.
 #[inline(always)]
 fn new_row(
     plan: &ReducePlan,
@@ -445,12 +447,7 @@ fn new_row(
     g: usize,
     stored: Option<(&impl RowSource, usize)>,
 ) -> Option<Ordering> {
-    let cardinality = vals.count_value(plan.count_star, g);
-    debug_assert!(
-        cardinality >= 0,
-        "reduce input must be bag-positive: negative group cardinality"
-    );
-    if cardinality == 0 {
+    if vals.count_value(plan.count_star, g) <= 0 {
         if !plan.seeds_ground {
             return None;
         }
@@ -566,7 +563,15 @@ impl GroupEmit<'_, '_, '_> {
                 continue;
             }
             let cur = index_cursor.get_or_insert_with(&mut open);
-            vals.seed_extreme(k, gi, value_index.extreme(cur, &mut key, prefix, j).as_deref());
+            let image = value_index.extreme(cur, &mut key, prefix, j);
+            // A NOT NULL extreme with no positive entry: a stream's retraction of
+            // a row the view never received left the group's count disagreeing
+            // with its index. The group is emptied, and emits no row.
+            if image.is_none() && a.not_null {
+                vals.clear(gi);
+                return;
+            }
+            vals.seed_extreme(k, gi, image.as_deref());
         }
     }
 
