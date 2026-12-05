@@ -61,6 +61,23 @@ def test_a_scan_between_two_trains_of_a_multi_scan_does_not_stall_either(own_ser
     join_or_fail("the multi-scan or a small scan stalled", spawn(multi), *(spawn(probes) for _ in range(8)))
 
 
+def _rss(pid):
+    with open(f"/proc/{pid}/statm") as f:
+        return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+
+
+def _stop_mid_reply(child):
+    """Stop `child` once its scan's reply is arriving: the rows it has taken
+    in grow its resident set, and a few MiB of them is a small part of the
+    reply, so the rest is still on its way when the stop lands."""
+    base = _rss(child.pid)
+    deadline = time.monotonic() + 30
+    while _rss(child.pid) - base < 4 << 20:
+        assert not select.select([child.stdout], [], [], 0)[0], "the scan ended before the stop"
+        assert time.monotonic() < deadline, "the scan's reply never arrived"
+    child.send_signal(signal.SIGSTOP)
+
+
 def test_a_stopped_reader_holds_up_no_write_and_no_other_read(own_server):
     """A client stopped mid-scan backs its train up into every ring. A view read
     whose GROUP BY tick exchanges between the workers, a push, a SQL INSERT, and
@@ -91,8 +108,7 @@ def test_a_stopped_reader_holds_up_no_write_and_no_other_read(own_server):
     scanner = _childproc.start("_scanchild", target, "big")
     try:
         assert os.read(scanner.stdout.fileno(), 3) == b"go\n"
-        time.sleep(0.15)
-        scanner.send_signal(signal.SIGSTOP)
+        _stop_mid_reply(scanner)
         assert not select.select([scanner.stdout], [], [], 0)[0], "the scan ended before the stop"
         time.sleep(0.3)
         # Well inside the send timeout that evicts a reader making no progress,
