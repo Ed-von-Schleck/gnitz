@@ -277,9 +277,9 @@ it, and `.github/workflows/release.yml` is generated from it by `dist
 generate` and is never edited by hand. Jobs that dist does not know about live
 in the other workflows, which it calls, except the PyPI and crates.io uploads:
 `publish-pypi.yml` and `publish-crates.yml` are workflows of their own, each
-trusted by its registry, that run once `release.yml` has; either can be run by
-hand for a tag whose release exists, and each file's header says why it is
-not a job of `release.yml`.
+trusted by its registry. The first runs once `release.yml` has, the second
+beside it on the same tag; either can be run by hand for a tag, and each
+file's header says why it runs when it does.
 
 A client speaks only to a server of its own release, so one version moves
 everything: the workspace version, the workspace's exact pins on its own crates

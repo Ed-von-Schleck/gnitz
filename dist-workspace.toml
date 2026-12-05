@@ -26,8 +26,8 @@ precise-builds = true
 github-build-setup = "../build-setup.yml"
 # The wheels, the sdists and the container profile, each attached to the
 # release; then the image, once the release exists. The PyPI and crates.io
-# uploads are publish-pypi.yml and publish-crates.yml, workflows of their own
-# that run after this one.
+# uploads are workflows of their own: publish-pypi.yml runs after this one,
+# publish-crates.yml beside it on the same tag.
 global-artifacts-jobs = ["./build-python"]
 publish-jobs = ["./publish-image"]
 

@@ -59,6 +59,9 @@ jobs:
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist \
             --pattern '*.whl' --pattern 'gnitz-[0-9]*.tar.gz' --pattern 'gnitz_server-[0-9]*.tar.gz'
           ls dist
+      # A file PyPI already holds is skipped, so a run that stopped partway is
+      # finished by running it again for the same tag.
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist
+          skip-existing: true

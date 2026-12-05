@@ -1,25 +1,25 @@
 # The Rust crates of a release, published to crates.io by trusted publishing:
 # every workspace crate not marked `publish = false`, from the release's tag.
 #
-# It runs once release.yml has run successfully for a pushed tag, or by hand
-# for a tag whose release exists. crates.io trusts the workflow that starts a
-# run, and each crate names this file and the `crates-io` environment as its
-# trusted publisher: a workflow of its own, rather than a publish job of
-# release.yml, keeps that trust off release.yml's pull-request runs, and can be
-# run by hand for a tag.
+# It runs on a pushed version tag, beside release.yml, or by hand for a tag.
+# crates.io trusts the workflow that starts a run, and each crate names this
+# file and the `crates-io` environment as its trusted publisher. crates.io
+# refuses a run started by `workflow_run`, so this cannot wait for release.yml
+# as publish-pypi.yml does; `cargo publish` builds every crate before it
+# uploads the first, so a crate that does not build is never published.
 #
 # A crate whose version crates.io already holds is skipped, so a run that
 # stopped partway is finished by running it again for the same tag.
 name: publish-crates
 
 on:
-  workflow_run:
-    workflows: [Release]
-    types: [completed]
+  push:
+    tags:
+      - '**[0-9]+.[0-9]+.[0-9]+*'
   workflow_dispatch:
     inputs:
       tag:
-        description: The release tag to publish, such as v0.1.11
+        description: The release tag to publish, such as v0.1.12
         required: true
         type: string
 
@@ -27,29 +27,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: publish-crates-${{ inputs.tag || github.event.workflow_run.head_branch }}
+  group: publish-crates-${{ inputs.tag || github.ref_name }}
 
 jobs:
-  # The tag whose crates are published: none for a Release run of a pull
-  # request or one that failed, since a published version cannot be taken
-  # back, and none for a prerelease.
-  release:
-    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success') }}
-    runs-on: ubuntu-24.04
-    outputs:
-      publish: ${{ steps.release.outputs.publish }}
-    env:
-      GH_TOKEN: ${{ github.token }}
-      TAG: ${{ inputs.tag || github.event.workflow_run.head_branch }}
-    steps:
-      - id: release
-        run: |
-          prerelease=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isPrerelease --jq .isPrerelease)
-          echo "publish=$([ "$prerelease" = false ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
-
   crates-io:
-    needs: release
-    if: ${{ needs.release.outputs.publish == 'true' }}
     runs-on: ubuntu-24.04
     environment:
       name: crates-io
@@ -58,7 +39,7 @@ jobs:
       contents: read
       id-token: write
     env:
-      TAG: ${{ inputs.tag || github.event.workflow_run.head_branch }}
+      TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -68,13 +49,19 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
-      # The crates whose version is not yet in crates.io's index.
+      # The crates whose version is not yet in crates.io's index. A prerelease
+      # version, one with a `-` suffix, is not published, as release.yml does
+      # not publish a prerelease's image nor publish-pypi.yml its packages.
       - id: pending
         working-directory: crates
         run: |
           set -euo pipefail
           packages=()
           while read -r name version; do
+            if [[ $version == *-* ]]; then
+              echo "$name $version is a prerelease"
+              continue
+            fi
             lower=${name,,}
             case ${#lower} in
               1) path=1/$lower ;;
