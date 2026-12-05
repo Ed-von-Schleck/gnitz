@@ -271,12 +271,15 @@ test or benchmark build may carry it. Fuzzing needs a nightly toolchain,
 ## Releases
 
 A pushed version tag is a release: the GitHub release with the shell's and the
-server's archives and installers, the server image on ghcr.io, and the Python
-wheels on PyPI. `dist-workspace.toml` configures it, and
-`.github/workflows/release.yml` is generated from it by `dist generate` and is
-never edited by hand. Jobs that dist does not know about live in the other
-workflows, which it calls.
-crates.io is published by hand.
+server's archives and installers, the server image on ghcr.io, the Python
+wheels on PyPI and the crates on crates.io. `dist-workspace.toml` configures
+it, and `.github/workflows/release.yml` is generated from it by `dist
+generate` and is never edited by hand. Jobs that dist does not know about live
+in the other workflows, which it calls, except the PyPI and crates.io uploads:
+`publish-pypi.yml` and `publish-crates.yml` are workflows of their own, each
+trusted by its registry, that run once `release.yml` has; either can be run by
+hand for a tag whose release exists, and each file's header says why it is
+not a job of `release.yml`.
 
 A client speaks only to a server of its own release, so one version moves
 everything: the workspace version, the workspace's exact pins on its own crates

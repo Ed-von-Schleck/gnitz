@@ -25,8 +25,9 @@ precise-builds = true
 # The x86-64 Linux binaries' CPU floor, which dist's RUSTFLAGS would drop.
 github-build-setup = "../build-setup.yml"
 # The wheels, the sdists and the container profile, each attached to the
-# release; then the image, once the release exists. The PyPI upload is
-# publish-pypi.yml, a workflow of its own that runs after this one.
+# release; then the image, once the release exists. The PyPI and crates.io
+# uploads are publish-pypi.yml and publish-crates.yml, workflows of their own
+# that run after this one.
 global-artifacts-jobs = ["./build-python"]
 publish-jobs = ["./publish-image"]
 
