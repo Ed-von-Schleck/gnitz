@@ -10,17 +10,33 @@ type as the engine's.
 
 ## Processes
 
-A server consists of a master process and a number of worker processes. The
-master accepts clients and coordinates the workers. Each worker holds its share
-of every relation and runs every view's circuit over that share. A table's rows
-are spread over the workers by a hash of their key, or of a leading part of the
-key with `CLUSTER BY`. A `replicated` table is copied to every worker.
+```text
+      shell, Python and Rust clients
+                  │  ▲
+                  ▼  │  wire protocol
+            ┌──────────────┐
+            │    master    │
+            └──────────────┘
+              │          ▲
+          SAL │          │ one ring buffer per worker
+              ▼          │
+┌──────────┬──────────┬─────┬──────────┐
+│ worker 1 │ worker 2 │  …  │ worker N │
+└──────────┴──────────┴─────┴──────────┘
+ ◄───────────── exchange ─────────────►
+```
 
-The master sends writes and commands to the workers through a shared
-append-only log, the SAL, which also serves as the server's write-ahead log.
-Workers reply to the master through their own ring buffers. When an operator
-needs all rows with the same key on one worker, the workers send each other
-rows over an exchange.
+The master accepts clients and coordinates the workers.
+[`--workers`](../ops/deployment.md#workers) sets how many workers there are.
+The master sends writes and commands to the workers through the SAL, a shared
+append-only log that is also the server's write-ahead log. Each worker replies
+through a ring buffer of its own. When an operator needs all rows with the
+same key on one worker, the workers send each other rows over the exchange.
+
+Each worker holds its share of every relation and runs every view's circuit
+over that share. A table's rows are spread over the workers by a hash of their
+key, or of a leading part of the key with `CLUSTER BY`. A `replicated` table is
+copied to every worker.
 
 A relation's id is larger than the ids of all relations it reads, so sorting
 relations by id puts each one after its dependencies.
@@ -48,44 +64,70 @@ relations by id puts each one after its dependencies.
 tests and fuzzing. The doc comment at the root of each crate describes it in
 more detail.
 
+Each arrow points from a crate to a crate it links. A link that follows from a
+longer path is not drawn. Every crate above `gnitz-zset` also links
+`gnitz-foundation`.
+
+```text
+gnitz-cli       gnitz-py          gnitz-tokio     gnitz-server
+    │            │    │               │             │      │
+    ▼            │    ▼               │             │      │
+gnitz-dump       │ gnitz-mirror ──────┼─────────────┼───┐  │
+    │            │    │               │             │   ▼  ▼
+    ▼            │    │               │             │ gnitz-store
+gnitz-sql ◄──────┘    │               │             │      │
+    │                 │               │             │      ▼
+    ▼                 │               │             │ gnitz-trace
+gnitz-core ◄──────────┴───────────────┴─────────────┘      │
+    │                                                      │
+    ▼                                                      │
+gnitz-zset ◄───────────────────────────────────────────────┘
+    │
+    ▼
+gnitz-expr ──► gnitz-wire
+```
+
+`gnitz-mirror` is part of the client side but is built on the engine's store.
+
 Two rules decide where code belongs:
 
-- Work on individual rows belongs in `gnitz-zset` and `gnitz-trace`. Every
-  operator, merge, sort, encoder and cursor is there, and the crates above call
+- Work on individual rows belongs in `gnitz-zset`, `gnitz-trace` and
+  `gnitz-expr`. Every operator, merge, sort, encoder and cursor is in the first
+  two, and the expression evaluator is in `gnitz-expr`. The crates above call
   into them once per batch, per run or per key lookup. A loop over rows in a
   higher crate may decide what to do and read rows through the kernel's
   accessors, but it does not compute Z-sets itself. This applies to clients
   too.
-- A client links no circuit compiler, VM or catalog, and the crate graph
-  enforces this. Every client links `gnitz-zset`, a client that holds a mirror
-  also links `gnitz-trace` and `gnitz-store`, and `gnitz-server` is a binary
-  that nothing can link. `gnitz-mirror` is part of the client side but is
-  built on the engine's store, and it links neither the planner nor the DBSP
-  layer.
+- A client links no circuit compiler, VM or catalog. All of them are in
+  `gnitz-server`, which is a binary and so cannot be linked.
 
 ## The engine's layers
 
 The engine is built in layers, and each layer depends only on the layers below
-it. Three of the boundaries between layers are also crate boundaries:
+it:
 
 ```text
-runtime        → catalog, query, and the crates below
-catalog        → query, and the crates below
-query          → the crates below
-  ── gnitz-server above, gnitz-store below ──
-read           → relation, storage, runs, and the kernel
-relation       → storage, runs, and the kernel
-storage        → runs, and the kernel
-  ── gnitz-store above, gnitz-trace below ──
-stream         → runs, and the kernel
-runs           → the kernel
-  ── gnitz-trace above, gnitz-zset below ──
-algebra        → repr, schema
-repr           → schema
-schema           (the bottom layer)
+┌─ gnitz-server ───────────────────────────────────────────────┐
+│ runtime    the processes and their connections               │
+│ catalog    the system tables and DDL                         │
+│ query      the circuit compiler, the VM and epoch execution  │
+├─ gnitz-store ────────────────────────────────────────────────┤
+│ read       the read executor                                 │
+│ relation   the relation registry                             │
+│ storage    the LSM                                           │
+├─ gnitz-trace ────────────────────────────────────────────────┤
+│ stream     the operators that read a trace                   │
+│ runs       sorted runs, the shard file, the cursor           │
+├─ gnitz-zset ─────────────────────────────────────────────────┤
+│ algebra    the functions of one Z-set                        │
+│ repr       a Z-set as bytes in memory and on the wire        │
+│ schema     keys, sorting and derived schemas                 │
+└──────────────────────────────────────────────────────────────┘
+  gnitz-foundation, gnitz-wire, gnitz-expr
 ```
 
-`gnitz-foundation`, `gnitz-wire` and `gnitz-expr` are below all of these.
+`runtime` also uses `gnitz-core`, because a follower reads from its primary as
+a client.
 
 There are two layers of operators. `algebra` holds the functions of a single
 Z-set, which both reads and circuits use. `stream` holds the operators that
