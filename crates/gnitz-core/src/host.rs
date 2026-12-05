@@ -231,8 +231,8 @@ pub async fn serve(mut client: GnitzClient, mut next: impl FnMut(&mut Context<'_
             loop {
                 // A sync's answer arrives only inside a step or an op, both run
                 // below, so nothing has to wake this. Not only the oldest: a
-                // sync with nothing to hold is answered at once, ahead of one
-                // the server is holding.
+                // sync of no subscription and no wait is answered at once,
+                // ahead of one the server is holding.
                 let mut answered = parked.iter_mut().enumerate();
                 if let Some((i, reply)) = answered.find_map(|(i, (sent, _))| Some((i, sent.try_take()?))) {
                     let (_, land) = parked.remove(i);
@@ -260,14 +260,18 @@ pub async fn serve(mut client: GnitzClient, mut next: impl FnMut(&mut Context<'_
         })
         .await;
         let Some(step) = step else { return };
-        // A connection that is gone refuses the op's own requests, as what
-        // ended it.
-        if let Err(e) = client.make_room().await {
-            client.session.end(e);
+        // A connection that is gone refuses the op's own requests, and a
+        // sync, as what ended it.
+        let room = client.make_room().await;
+        if let Err(e) = &room {
+            client.session.end(e.clone());
         }
         match step {
             Call::Run(f) => f(&mut client).await,
-            Call::Sync(wait, land) => parked.push((client.begin_sync(wait), land)),
+            Call::Sync(wait, land) => match room {
+                Ok(()) => parked.push((client.begin_sync(wait), land)),
+                Err(e) => land(Err(e)),
+            },
             Call::Finish(reply, land) => land(client.finish_sync(reply).await),
         }
     }

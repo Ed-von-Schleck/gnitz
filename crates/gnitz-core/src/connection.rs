@@ -399,8 +399,12 @@ pub(crate) struct Session {
     transport: ClientTransport,
     inbox: Inbox,
     submitted: u64,
-    /// See [`Self::written`].
-    written: u64,
+    /// The [`Self::requests_sent`] once the newest push or push transaction
+    /// writing each table was sent, for the tables written since the newest
+    /// DDL. See [`Self::written_into`].
+    written: HashMap<u64, u64>,
+    /// The [`Self::requests_sent`] once the newest DDL was sent; 0 before any.
+    ddl_written: u64,
     /// The error every request gets once the session has ended: what ended
     /// it. `None` while it is open.
     ended: Option<ClientError>,
@@ -434,7 +438,8 @@ impl Session {
             transport,
             inbox: Inbox::default(),
             submitted: 0,
-            written: 0,
+            written: HashMap::new(),
+            ddl_written: 0,
             ended: None,
             unread: false,
             refused: false,
@@ -447,13 +452,17 @@ impl Session {
         self.submitted
     }
 
-    /// The [`Self::requests_sent`] once the newest write — push, push
-    /// transaction or DDL — was sent; 0 before any. The server handles a
-    /// connection's requests in order, and a write is visible to reads from
-    /// its layout on, ahead of its ACK, so every delta read or sync sent once
-    /// there were `n` requests carries the writes numbered `n` or below.
-    pub(crate) fn written(&self) -> u64 {
-        self.written
+    /// The [`Self::requests_sent`] once the newest write that may change a
+    /// relation of `reach` was sent: a DDL, or a push or push transaction
+    /// writing a table it reads or one a delete cascades from into those; 0
+    /// before any. The server handles a connection's requests in order, and a
+    /// write is visible to reads from its layout on, ahead of its ACK, so
+    /// every delta read or sync sent once there were `n` requests carries the
+    /// writes numbered `n` or below.
+    pub(crate) fn written_into(&self, reach: &TxnReach) -> u64 {
+        (reach.reads.iter().chain(&reach.cascaded_from))
+            .filter_map(|table| self.written.get(table).copied())
+            .fold(self.ddl_written, u64::max)
     }
 
     /// The [`Self::requests_sent`] before the newest sync this session has had
@@ -469,47 +478,55 @@ impl Session {
     /// or past the frame ceiling — is answered with the refusal, as every
     /// submit's is; the server certifies a pushed batch's shape record, and
     /// every row's NULL bits and cells, against the relation's own schema.
-    /// A write goes as [`ClientTransport::write`] cuts it.
+    /// A write goes as [`ClientTransport::write`] cuts it, and is recorded for
+    /// [`Self::written_into`].
     pub(crate) fn submit(&mut self, req: Request<'_>) -> Sent<u64> {
-        let sent = 'write: {
-            // A control-only request: its verb, the relation it names, `arg0`, and its blob.
-            let none = Target::from(0);
-            let (verb, target, arg0, blob): (ClientVerb, Target, u64, &[u8]) = match req {
-                Request::AllocIds(n) => (ClientVerb::AllocIds, none, n, &[]),
-                Request::AllocSerial { table, count } => (ClientVerb::AllocSerialRange, table, count, &[]),
-                Request::SnapshotOpen => (ClientVerb::SnapshotOpen, none, 0, &[]),
-                Request::SnapshotClose(id) => (ClientVerb::SnapshotClose, none, id, &[]),
-                Request::Backup(name) => (ClientVerb::Backup, none, 0, name.as_bytes()),
-                Request::Promote => (ClientVerb::Promote, none, 0, &[]),
-                Request::DdlTxn(families) => {
-                    let blocks = families.iter().map(|(family, b)| (*family, b.regions()));
-                    break 'write self.request(
-                        |to| Slot::Ack { tid: 0, to },
-                        |t| t.frame(|out| multi_frame::encode_ddl_txn(out, blocks)),
-                    );
+        // A control-only request: its verb, the relation it names, `arg0`, and
+        // its blob. A write is sent, and recorded, by its own arm.
+        let none = Target::from(0);
+        let (verb, target, arg0, blob): (ClientVerb, Target, u64, &[u8]) = match req {
+            Request::AllocIds(n) => (ClientVerb::AllocIds, none, n, &[]),
+            Request::AllocSerial { table, count } => (ClientVerb::AllocSerialRange, table, count, &[]),
+            Request::SnapshotOpen => (ClientVerb::SnapshotOpen, none, 0, &[]),
+            Request::SnapshotClose(id) => (ClientVerb::SnapshotClose, none, id, &[]),
+            Request::Backup(name) => (ClientVerb::Backup, none, 0, name.as_bytes()),
+            Request::Promote => (ClientVerb::Promote, none, 0, &[]),
+            Request::DdlTxn(families) => {
+                let blocks = families.iter().map(|(family, b)| (*family, b.regions()));
+                let sent = self.request(
+                    |to| Slot::Ack { tid: 0, to },
+                    |t| t.frame(|out| multi_frame::encode_ddl_txn(out, blocks)),
+                );
+                // A DDL may change any relation, so no table's own count is
+                // asked for again until the next push.
+                self.ddl_written = self.submitted;
+                self.written.clear();
+                return sent;
+            }
+            Request::Push { target, batch, mode } => {
+                let family = PushFamily { target, batch, mode, basis: None };
+                let sent = self.request(
+                    |to| Slot::Ack { tid: target.tid, to },
+                    |t| t.write(ClientVerb::Push, smallvec::smallvec![family]),
+                );
+                self.written.insert(target.tid, self.submitted);
+                return sent;
+            }
+            Request::PushTxn(families) => {
+                let sent = self.request(
+                    |to| Slot::Ack { tid: 0, to },
+                    |t| t.write(ClientVerb::PushTxn, families.iter().cloned().collect()),
+                );
+                for family in families {
+                    self.written.insert(family.target.tid, self.submitted);
                 }
-                Request::Push { target, batch, mode } => {
-                    let family = PushFamily { target, batch, mode, basis: None };
-                    break 'write self.request(
-                        |to| Slot::Ack { tid: target.tid, to },
-                        |t| t.write(ClientVerb::Push, smallvec::smallvec![family]),
-                    );
-                }
-                Request::PushTxn(families) => {
-                    let families = families.iter().cloned().collect();
-                    break 'write self.request(
-                        |to| Slot::Ack { tid: 0, to },
-                        |t| t.write(ClientVerb::PushTxn, families),
-                    );
-                }
-            };
-            return self.request(
-                |to| Slot::Ack { tid: target.tid, to },
-                control_frame(verb, target, arg0, blob),
-            );
+                return sent;
+            }
         };
-        self.written = self.submitted;
-        sent
+        self.request(
+            |to| Slot::Ack { tid: target.tid, to },
+            control_frame(verb, target, arg0, blob),
+        )
     }
 
     /// RESOLVE — describe the relation named by the canonical
@@ -644,13 +661,12 @@ impl Session {
 
     /// SYNC_PUSHED: bring the subscriptions `held` names up to date, held up
     /// to `wait` while none has anything new, and end every other one of this
-    /// connection.
+    /// connection. With no subscription on the server and no wait it is
+    /// answered here, as no request; with a wait it is sent, and the server
+    /// holds it for the whole wait.
     pub(crate) fn submit_sync(&mut self, held: &[SubId], wait: Duration) -> Sent<()> {
         let polls = &mut self.inbox.polls;
         polls.subs.retain(|id, _| held.contains(id));
-        if !polls.server_holds {
-            return Sent::ready(Ok(()));
-        }
         // An unanswered sync may bring trains nobody is left to take. The wait goes in
         // the wire's milliseconds, rounded up, so a wait shorter than one is still a wait.
         let wait_ms = if polls.subs.values().any(untaken) || !self.inbox.syncing.is_empty() {
@@ -658,6 +674,9 @@ impl Session {
         } else {
             u64::try_from(wait.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)
         };
+        if !polls.server_holds && wait_ms == 0 {
+            return Sent::ready(Ok(()));
+        }
         let named = multi_frame::encode_held(polls.subs.keys().copied());
         let (mut to, sent) = promise();
         let before = self.submitted;
@@ -889,6 +908,11 @@ impl Session {
     /// Whether this session has ended, and refuses work.
     pub(crate) fn is_closed(&self) -> bool {
         self.ended.is_some()
+    }
+
+    /// What ended this session; `None` while it is open.
+    pub(crate) fn ended(&self) -> Option<&ClientError> {
+        self.ended.as_ref()
     }
 
     /// Fail every unanswered request with `why` and refuse further work. The shutdown

@@ -58,12 +58,23 @@ thread while one runs raises `RuntimeError`, so no thread can read through the
 client while it waits. With the blocking client, call `sync()` where the copy
 has to be current: before a batch of reads, or on a timer. The [asyncio
 client](python.md#asyncio) answers other calls while a `sync` waits, so one
-task can follow the views while others read:
+task can follow the views while others read, and reconnect when the server
+goes away:
 
 ```python
-async def follow(conn):
+import asyncio
+import contextlib
+import gnitz
+
+async def follow(conn, target):
     while True:
-        synced = await conn.sync(wait=30)
+        try:
+            synced = await conn.sync(wait=30)
+        except gnitz.GnitzConnectionError:
+            await asyncio.sleep(1)
+            with contextlib.suppress(gnitz.GnitzConnectionError):
+                await conn.reconnect(target)
+            continue
         for result in synced.mirrored:
             ...
 ```
@@ -102,11 +113,11 @@ A view whose update failed keeps answering with the rows it had:
   until `forget_view(view_id)` removes its copy. A view another connection
   renamed fails the same way until its new name is mirrored. `DROP VIEW` or a
   rename through the mirroring connection itself removes or renames the copy.
-- While the server is unreachable, every view fails with
-  `GnitzConnectionError`, and reads of anything not mirrored raise.
-  `reconnect(target)` replaces the connection and keeps the copies. Reads of
-  mirrored views go to the server until the next `sync`, which reads each copy
-  whole if the server restarted.
+- A `sync` that loses the connection fails each view it had not updated with
+  `GnitzConnectionError`. From then on `sync` raises `GnitzConnectionError`,
+  as reads of anything not mirrored do, until `reconnect(target)` replaces the
+  connection; it keeps the copies. Reads of mirrored views go to the server
+  until the next `sync`, which reads each copy whole if the server restarted.
 
 ## Across restarts
 
@@ -133,8 +144,12 @@ By default, a copy does not show this connection's own writes until a `sync`
 carries them. `mirror_at(path, read_your_writes=True)` makes every read show
 the writes this connection has sent: until a `sync` carries them, a read of a
 mirrored view goes to the server, and a read of an
-[alias](#mirroring-part-of-a-view) raises `GnitzMirrorBehindError`. Writes
-through other connections are not this connection's.
+[alias](#mirroring-part-of-a-view) raises `GnitzMirrorBehindError`. Only the
+writes that can change the view count: those to the tables it reads or to a
+table a delete cascades from into them, and any DDL. A `sync` does not wait
+while a mirrored view is behind this connection's writes, so a task following
+the views brings them up to date right after a write. Writes through other
+connections are not this connection's.
 
 ## Mirroring part of a view
 

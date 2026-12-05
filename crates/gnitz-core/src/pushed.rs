@@ -188,9 +188,12 @@ impl GnitzClient {
     /// to report, the server holds the reply for up to `wait`.
     ///
     /// `Err` fails the sync as a whole; what failed one subscription or view
-    /// is in its entry.
+    /// is in its entry. A connection that had already ended when the sync
+    /// began fails it as a whole, with what ended it; one that ends during the
+    /// sync fails each view it did not advance.
     pub async fn sync(&mut self, wait: Duration) -> Result<Synced, ClientError> {
-        // A refused sync would end every subscription; a cap is waited out.
+        // A refused sync would end every subscription; a cap is waited out,
+        // and an ended connection raises.
         self.make_room().await?;
         let synced = self.begin_sync(wait);
         let synced = self.wait(synced).await;
@@ -204,16 +207,16 @@ impl GnitzClient {
     /// until the answer arrives: a request made meanwhile is answered while the
     /// server holds the sync, and leaves it held.
     pub fn begin_sync(&mut self, wait: Duration) -> Sent<()> {
-        let (wait, mut held, reseeded) = {
+        let (untaken, mut held, reseeded) = {
             let mut received = lock(&self.received);
             let untaken = received.readers.values().any(|r| untaken(&r.held));
             let held = received.readers.iter().filter(|(_, r)| r.held.is_ok());
             let held: Vec<SubId> = held.map(|(&id, _)| id).collect();
-            let reseeded = std::mem::take(&mut received.reseeded);
-            (if untaken { Duration::ZERO } else { wait }, held, reseeded)
+            (untaken, held, std::mem::take(&mut received.reseeded))
         };
-        let wait = self.begin_mirror_sync(wait, &reseeded, &mut held);
-        self.session.submit_sync(&held, wait)
+        let hurry = self.begin_mirror_sync(&reseeded, &mut held) || untaken;
+        self.session
+            .submit_sync(&held, if hurry { Duration::ZERO } else { wait })
     }
 
     /// The second half of [`Self::sync`], given the reply to the first's

@@ -26,8 +26,8 @@ pub enum ClientError {
     /// A read of an alias whose copy answers none: no poll on this connection
     /// has brought it up to date, or, under
     /// [`MirrorReads::OwnWrites`](crate::MirrorReads::OwnWrites), past this
-    /// client's writes. Nothing upstream holds an alias, so the read waits for
-    /// the next poll.
+    /// client's writes that may change it. Nothing upstream holds an alias, so
+    /// the read waits for the next poll.
     MirrorBehind(crate::RelName),
     /// The park hook aborted a blocking call — for the Python binding, a signal
     /// handler raised. Carries the host's own error so the binding re-raises

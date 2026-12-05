@@ -12,6 +12,7 @@ where the answer came from** (`_feedviews.agree`).
 """
 
 import threading
+import time
 
 import _childproc
 import gnitz
@@ -343,9 +344,11 @@ def test_a_poll_reports_every_view(client, mirror):
 
 def test_the_copy_outlives_its_server_and_reseeds_on_reconnect(own_server, mirror_on, mirror_dir):
     """The feature's actual promise: with the server stopped the copy still
-    answers at the round it reached, and the poll says per view that it failed
-    rather than raising. A restart stops the tags continuing, so after
-    `reconnect` the next poll reports the reseed and the copy converges again."""
+    answers at the round it reached. The poll that finds the connection gone
+    says per view that it failed; a sync after it raises, as every call on a
+    lost connection does, rather than returning at once with nothing done. A
+    restart stops the tags continuing, so after `reconnect` the next poll
+    reports the reseed and the copy converges again."""
     own_server.start()
     q = "SELECT * FROM f"
     with gnitz.connect(own_server.target) as client:
@@ -361,6 +364,8 @@ def test_the_copy_outlives_its_server_and_reseeds_on_reconnect(own_server, mirro
     assert all(isinstance(r.error, gnitz.GnitzConnectionError) for r in m.sync().mirrored), (
         "a dead connection fails every view's poll, and the exception says it was the connection"
     )
+    with pytest.raises(gnitz.GnitzConnectionError):
+        m.sync(wait=30)
     assert bag(rows(m, q)) == expected, "and the copy still answers at the round it reached"
     with pytest.raises(gnitz.GnitzConnectionError):
         m.execute_sql("SELECT * FROM t")
@@ -373,6 +378,21 @@ def test_the_copy_outlives_its_server_and_reseeds_on_reconnect(own_server, mirro
             "a tag that stopped continuing is a reseed"
         )
         agree(m, client, q)
+
+
+def test_a_sync_whose_only_view_keeps_failing_waits_its_wait(client, mirror):
+    """A mirrored view dropped on the server fails every sync, and leaves the
+    connection no subscription; each sync after the one that found it still
+    waits as asked, so a loop following the views does not spin."""
+    fed_view(client)
+    mirror.mirror_view("f")
+    client.execute_sql("DROP VIEW f")
+    (failed,) = mirror.sync().mirrored
+    assert isinstance(failed.error, gnitz.GnitzNotFoundError)
+    started = time.monotonic()
+    (failed,) = mirror.sync(wait=0.3).mirrored
+    assert isinstance(failed.error, gnitz.GnitzNotFoundError)
+    assert time.monotonic() - started >= 0.3
 
 
 # ── the GIL across a mirror call ────────────────────────────────────────────

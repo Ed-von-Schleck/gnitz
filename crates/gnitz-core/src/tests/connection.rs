@@ -949,11 +949,22 @@ fn an_abandoned_kept_poll_is_ended_by_the_next_sync() {
     assert!(!s.inbox.polls.subs.values().any(untaken));
 }
 
+/// A sync of no subscription and no wait is answered here; one with a wait is
+/// sent, naming nothing, for the server to hold it.
 #[test]
-fn a_sync_of_no_subscription_is_no_request() {
-    let (mut s, _peer) = pair();
-    let synced = s.submit_sync(&[], Duration::from_secs(60));
+fn a_sync_of_no_subscription_is_a_request_only_to_wait() {
+    let (mut s, peer) = pair();
+    let synced = s.submit_sync(&[], Duration::ZERO);
     assert_eq!(s.requests_sent(), 0);
+    await_reply(&mut s, synced).unwrap();
+
+    let synced = s.submit_sync(&[], Duration::from_secs(60));
+    assert_eq!(s.requests_sent(), 1);
+    s.step(Interest::WRITE);
+    let frame = peer.recv();
+    assert_eq!(sync_held(&frame), [], "it names nothing");
+    assert_eq!(sync_header(&frame).arg0, 60_000, "and asks for the wait");
+    peer.send(&sync_answer(None));
     await_reply(&mut s, synced).unwrap();
 }
 

@@ -582,26 +582,20 @@ async fn sync_wait(
     loop {
         held.retain(|(sub, _)| sub.after_tick.get().is_some());
         let views = || held.iter().map(|(_, feed)| feed.key.view.tid);
-        // With no subscription there is nothing to hold for.
-        let until = if held.is_empty() {
-            shared.dispatcher.reactor().now()
-        } else {
-            deadline
-        };
-        let catalog = fresh_read_lock(shared, views(), until).await?;
+        let catalog = fresh_read_lock(shared, views(), deadline).await?;
         // Nothing to report: held until a relation one of the views reads
-        // gains an un-ticked commit, a DDL, or `until`. Those wakes are every
+        // gains an un-ticked commit, a DDL, or `deadline`. Those wakes are every
         // way a sync held here gains something to report: a lag or a failed
         // read ends only a subscriber behind, whose connection is not held,
         // and a feed ended as unreadable became so by a DDL. A commit the
         // drain above did not take is un-ticked here, and refuses the watch.
-        if until > shared.dispatcher.reactor().now()
+        if deadline > shared.dispatcher.reactor().now()
             && out.unsynced() == 0
             && held.iter().all(caught_up)
             && let Some(woken) = shared.dispatcher.watch(views())
         {
             drop(catalog);
-            select2(woken, shared.dispatcher.reactor().sleep_until(until)).await;
+            select2(woken, shared.dispatcher.reactor().sleep_until(deadline)).await;
             continue;
         }
         // Every commit acknowledged before the sync is ticked here, so only a
@@ -621,7 +615,7 @@ async fn sync_wait(
         } else {
             drop(catalog);
         }
-        if out.unsynced() > 0 || shared.dispatcher.reactor().now() >= until {
+        if out.unsynced() > 0 || shared.dispatcher.reactor().now() >= deadline {
             return Ok(());
         }
     }

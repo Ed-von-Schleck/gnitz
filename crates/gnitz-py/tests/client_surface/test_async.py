@@ -304,6 +304,69 @@ async def test_a_cancelled_sync_loses_nothing(client, aconn):
     await next_sync_brings(range(10, 20))
 
 
+async def test_a_follower_brings_a_read_your_writes_copy_up_to_its_write(client, server, tmp_path):
+    """A task following the views with a long wait, as the mirrors page shows,
+    holds no sync while a copy is behind this client's write: the sync waiting
+    when the write is sent may carry it but cannot say so, and the one after it
+    is answered at once. A view over another table keeps answering off its copy
+    throughout."""
+    fed_view(client)
+    mk_feed(client, "g", "SELECT tid, w FROM u")
+    async with aio.connect(server, client.schema) as conn:
+        await conn.mirror_at(str(tmp_path / "mirror"), read_your_writes=True)
+        await conn.mirror_view("f")
+        await conn.mirror_view("g")
+        f, g = await conn.resolve_table("f"), await conn.resolve_table("g")
+
+        async def follow():
+            while True:
+                await conn.sync(wait=60)
+
+        follower = asyncio.ensure_future(follow())
+        try:
+            await asyncio.sleep(0.2)
+            await conn.execute_sql("INSERT INTO t VALUES (1, 100, 'mine')")
+            assert (await conn.scan(*g)).lsn is None, "g reads no table the write reached"
+            deadline = time.monotonic() + 20
+            while (read := await conn.scan(*f)).lsn is not None:
+                assert time.monotonic() < deadline, "the copy waited out the follower's wait"
+                await asyncio.sleep(0.01)
+            assert bag(read) == {(1, 100, "mine"): 1}
+        finally:
+            follower.cancel()
+
+
+async def test_a_sync_on_a_lost_connection_raises(own_server, tmp_path):
+    """The sync that finds the connection gone fails each view; every sync
+    after it raises at once, so a follower loop cannot spin on a dead
+    connection, and `reconnect` makes it follow again."""
+    target = own_server.start().target
+    with gnitz.connect(target) as setup:
+        fed_view(setup)
+    async with aio.connect(target) as conn:
+        await conn.mirror_at(str(tmp_path / "mirror"))
+        await conn.mirror_view("f")
+        own_server.stop()
+        found = await asyncio.wait_for(conn.sync(wait=30), 20)
+        assert [type(r.error) for r in found.mirrored] == [gnitz.GnitzConnectionError]
+        for _ in range(3):
+            with pytest.raises(gnitz.GnitzConnectionError):
+                await asyncio.wait_for(conn.sync(wait=30), 20)
+        own_server.restart()
+        await conn.reconnect(target)
+        (result,) = (await asyncio.wait_for(conn.sync(wait=30), 20)).mirrored
+        assert result.error is None and result.reseeded
+
+
+async def test_a_sync_of_nothing_waits_its_wait(aconn):
+    """A sync on a connection that holds no subscription has nothing to bring,
+    and is held for its wait like any other, rather than answered at once."""
+    started = time.monotonic()
+    synced = await asyncio.wait_for(aconn.sync(wait=0.3), 20)
+    assert time.monotonic() - started >= 0.3
+    assert (synced.pushed, synced.mirrored) == ([], [])
+
+
 async def test_a_task_cancelled_entering_a_block_leaves_no_transaction(client, aconn, table):
     """The block's entry runs whether or not its task is still waiting, so a
     task cancelled while it waits, or once the entry is answered but before

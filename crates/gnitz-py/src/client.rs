@@ -464,7 +464,9 @@ impl PyClient {
     ///
     /// A subscription that ended and a view that failed raise nothing: each
     /// carries its exception in its entry's `error`, and on a poisoned store
-    /// every mirrored view's is a `GnitzMirrorPoisonedError`.
+    /// every mirrored view's is a `GnitzMirrorPoisonedError`. A connection
+    /// lost during the sync fails each view it did not advance; one already
+    /// lost when the sync is called raises `GnitzConnectionError`.
     #[pyo3(signature = (wait = 0.0))]
     fn sync(slf: &Bound<'_, Self>, wait: f64) -> PyResult<Py<PyAny>> {
         let wait = wait_secs(wait)?;
@@ -482,8 +484,9 @@ impl PyClient {
     /// client's mirrored views through it. One store per directory, and one per
     /// client: a second call is refused. `close_mirror()` releases it, and so
     /// does closing the client. With `read_your_writes`, a copy answers a read
-    /// only once a sync has carried every write this client sent; until then
-    /// a mirrored view is read upstream and an alias is refused.
+    /// only once a sync has carried every write this client sent that may
+    /// change it. Until then a mirrored view is read upstream and an alias is
+    /// refused.
     #[pyo3(signature = (base_dir, read_your_writes = false))]
     fn mirror_at(slf: &Bound<'_, Self>, base_dir: String, read_your_writes: bool) -> PyResult<Py<PyAny>> {
         let reads = match read_your_writes {

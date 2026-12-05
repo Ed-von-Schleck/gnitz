@@ -789,28 +789,10 @@ fn a_mirrored_read_does_not_see_this_clients_own_write_before_a_poll() {
     fx.differential("s", q);
 }
 
-/// Under read-your-writes a write through the mirroring client sends its next
-/// read of a mirrored view upstream, which answers with the write; the poll
-/// that carries it brings the read back to the copy.
-#[test]
-fn read_your_writes_delegates_a_read_until_a_poll_carries_the_write() {
-    let mut fx = Fixture::start();
-    fx.reopen_reading(MirrorReads::OwnWrites);
-    churn(&mut fx.direct, 1, 40);
-    fx.mirror_both();
-    fx.drain();
-    let q = "SELECT * FROM v_keyed";
-    let before = fx.differential("s", q);
-
-    sql(fx.mirror(), "s", "INSERT INTO t VALUES (1000, 1, 5, 0.5, 'late')");
-    assert_eq!(fx.delegated("s", q), before + 1, "the upstream read holds the write");
-
-    assert_advanced(&fx.drain());
-    assert_eq!(fx.differential("s", q), before + 1, "the copy holds it now");
-}
-
 /// A sync sent ahead of a write is not taken to carry it, though its answer
-/// arrives after the write's: the read after that sync still goes upstream.
+/// arrives after the write's: the read after it still goes upstream. The sync
+/// after it is not held while the copy is behind the write, and from then on
+/// the copy answers the read.
 #[test]
 fn read_your_writes_counts_a_sync_from_when_it_was_sent() {
     let mut fx = Fixture::start();
@@ -821,14 +803,61 @@ fn read_your_writes_counts_a_sync_from_when_it_was_sent() {
     let q = "SELECT * FROM v_keyed";
     let before = fx.differential("s", q);
 
-    let sent = fx.mirror().begin_sync(Duration::ZERO);
+    let t0 = std::time::Instant::now();
+    let sent = fx.mirror().begin_sync(HELD);
     sql(fx.mirror(), "s", "INSERT INTO t VALUES (1000, 1, 5, 0.5, 'late')");
     let synced = block_on(fx.mirror().wait(sent));
     block_on(fx.mirror().finish_sync(synced)).expect("finish the sync");
-    assert_eq!(fx.delegated("s", q), before + 1);
+    assert_eq!(fx.delegated("s", q), before + 1, "the upstream read holds the write");
 
-    assert_advanced(&fx.drain());
-    assert_eq!(fx.differential("s", q), before + 1);
+    assert_advanced(&poll(fx.mirror(), HELD));
+    assert!(t0.elapsed() < RELEASED, "neither sync waited out its wait");
+    assert_eq!(
+        fx.differential("s", q),
+        before + 1,
+        "answered off the copy, with the write"
+    );
+}
+
+/// Only a write that may change a copy sends its reads upstream: one to a
+/// table the view reads, one to a table a delete cascades from into those,
+/// or a DDL. The other copies keep answering.
+#[test]
+fn read_your_writes_delegates_only_the_views_a_write_may_change() {
+    let mut fx = Fixture::start();
+    fx.reopen_reading(MirrorReads::OwnWrites);
+    churn(&mut fx.direct, 1, 40);
+    sql(&mut fx.direct, "s", "CREATE TABLE parent (id BIGINT PRIMARY KEY)");
+    sql(
+        &mut fx.direct,
+        "s",
+        "CREATE TABLE child (id BIGINT PRIMARY KEY, parent_id BIGINT NOT NULL \
+         REFERENCES parent(id) ON DELETE CASCADE)",
+    );
+    sql(&mut fx.direct, "s", "INSERT INTO parent VALUES (1), (2)");
+    sql(&mut fx.direct, "s", "INSERT INTO child VALUES (10, 1), (20, 2)");
+    fed_view(&mut fx.direct, "s", "v_child", "SELECT id, parent_id FROM child");
+    fx.mirror_both();
+    fx.mirror_id("s", "v_child");
+    fx.drain();
+    let (keyed, repl, child) = ("SELECT * FROM v_keyed", "SELECT * FROM v_repl", "SELECT * FROM v_child");
+    let (k, r) = (fx.differential("s", keyed), fx.differential("s", repl));
+    assert_eq!(fx.differential("s", child), 2);
+
+    sql(fx.mirror(), "s", "INSERT INTO t VALUES (1000, 1, 5, 0.5, 'late')");
+    assert_eq!(fx.delegated("s", keyed), k + 1, "t is what v_keyed reads");
+    assert_eq!(fx.differential("s", repl), r, "v_repl reads r alone");
+    assert_eq!(fx.differential("s", child), 2, "v_child reads child alone");
+    fx.drain();
+
+    sql(fx.mirror(), "s", "DELETE FROM parent WHERE id = 1");
+    assert_eq!(fx.delegated("s", child), 1, "the delete cascades into child");
+    assert_eq!(fx.differential("s", keyed), k + 1);
+    fx.drain();
+
+    sql(fx.mirror(), "s", "CREATE TABLE unrelated (id BIGINT PRIMARY KEY)");
+    assert_eq!(fx.delegated("s", repl), r, "a DDL may change any view");
+    assert_eq!(fx.delegated("s", keyed), k + 1);
 }
 
 /// Writes are counted per connection: the count a copy held on the replaced

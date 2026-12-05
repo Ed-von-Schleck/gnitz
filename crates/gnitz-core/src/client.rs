@@ -179,13 +179,16 @@ impl GnitzClient {
     }
 
     /// Step until the connection is under its in-flight caps, at which a
-    /// request is refused.
+    /// request is refused; refused at once, with what ended it, on a
+    /// connection that has ended.
     pub(crate) async fn make_room(&mut self) -> Result<(), ClientError> {
         poll_fn(|cx| {
-            self.session
-                .poll_until(&mut *self.host, cx, |s| (!s.at_capacity()).then_some(()))
+            self.session.poll_until(&mut *self.host, cx, |s| match s.ended() {
+                Some(why) => Some(Err(why.clone())),
+                None => (!s.at_capacity()).then_some(Ok(())),
+            })
         })
-        .await
+        .await?
     }
 
     // ── SERIAL ids ─────────────────────────────────────────────────────────

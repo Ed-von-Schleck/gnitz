@@ -13,6 +13,7 @@ use crate::transport::{Interest, poll_fd};
 use gnitz_wire::{ControlHeader, RelDescriptorBlob, TypeCode, framed, peek_control_block};
 use std::os::fd::AsFd;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use std::time::Instant;
 
 /// The feed tag every cursor here carries.
@@ -990,11 +991,13 @@ fn each_view_is_ingested_before_the_next_one_is_answered() {
     assert!(report.iter().all(|o| matches!(o.result, PollResult::Advanced)));
 }
 
-/// A dead connection fails **every view's** poll with the loss rather than
-/// raising or parking — whether the poll is what finds it dead, or an earlier
-/// verb already did. The copies are intact, and every entry is worth reading.
+/// A connection the poll finds dead fails **every view's** poll with the loss
+/// rather than raising or parking: the copies are intact, and every entry is
+/// worth reading. A sync on a connection already found dead — by that poll, or
+/// by an earlier verb — raises the loss, as every other call does: it could
+/// advance nothing, so it does not return at once as if it had.
 #[test]
-fn a_dead_connection_fails_each_view_rather_than_the_call() {
+fn a_dead_connection_fails_each_view_once_then_the_sync() {
     for lost_before in [false, true] {
         let (mut client, peer, _log) = fixture(&[(7, "a", 4), (8, "b", 4)]);
         drop(peer);
@@ -1002,17 +1005,23 @@ fn a_dead_connection_fails_each_view_rather_than_the_call() {
             let spec = gnitz_wire::ReadSpec::all_rows(gnitz_wire::ReadBound::None);
             let r = block_on(client.scan_served(1, &spec, &kv_schema(TypeCode::I64)));
             assert!(matches!(r, Err(ClientError::ConnectionLost(_))), "{r:?}");
+        } else {
+            let report = poll(&mut client);
+            let mut ids: Vec<u64> = report.iter().map(|o| o.view_id).collect();
+            ids.sort_unstable();
+            assert_eq!(ids, vec![7, 8], "one entry per view: {report:?}");
+            assert!(
+                report
+                    .iter()
+                    .all(|o| matches!(o.result, PollResult::Failed(ClientError::ConnectionLost(_)))),
+                "{report:?}",
+            );
         }
 
-        let report = poll(&mut client);
-        let mut ids: Vec<u64> = report.iter().map(|o| o.view_id).collect();
-        ids.sort_unstable();
-        assert_eq!(ids, vec![7, 8], "one entry per view: {report:?}");
+        let raised = block_on(client.sync(Duration::from_secs(30))).map(|s| s.mirrored);
         assert!(
-            report
-                .iter()
-                .all(|o| matches!(o.result, PollResult::Failed(ClientError::ConnectionLost(_)))),
-            "lost before: {lost_before}: {report:?}",
+            matches!(raised, Err(ClientError::ConnectionLost(_))),
+            "lost before: {lost_before}: {raised:?}"
         );
         assert!(
             client.cursor_of(7).is_some() && client.cursor_of(8).is_some(),
