@@ -14,7 +14,7 @@
 
 [Unit]
 Description=gnitz database server
-Documentation=https://ed-von-schleck.github.io/gnitz/ops/deployment.html
+Documentation=https://gnitzlabor.github.io/gnitz/ops/deployment.html
 After=network-online.target
 Wants=network-online.target
 

@@ -91,7 +91,7 @@ mounts the file system read-only apart from `/var/lib/gnitz`, so a
 
 ## Containers
 
-Each release publishes `ghcr.io/ed-von-schleck/gnitz-server` for amd64 and
+Each release publishes `ghcr.io/gnitzlabor/gnitz-server` for amd64 and
 arm64, tagged with its version number (no leading `v`), and attaches the
 seccomp profile it runs under to the release. `latest` moves with every
 release, so pin the version your clients run; `gnitz --version` prints it.
@@ -103,16 +103,16 @@ and no `--privileged`.
 
 ```sh
 VERSION=$(gnitz --version | cut -d' ' -f2)
-curl -LO https://github.com/Ed-von-Schleck/gnitz/releases/download/v$VERSION/seccomp.json
+curl -LO https://github.com/gnitzlabor/gnitz/releases/download/v$VERSION/seccomp.json
 docker volume create gnitz
 # mint an access token into the volume; it is printed once
-docker run --rm -v gnitz:/data ghcr.io/ed-von-schleck/gnitz-server:$VERSION --new-token /data/tokens app
+docker run --rm -v gnitz:/data ghcr.io/gnitzlabor/gnitz-server:$VERSION --new-token /data/tokens app
 
 docker run -d --name gnitz \
     --security-opt seccomp=seccomp.json \
     --stop-timeout 120 \
     -v gnitz:/data -p 7543:7543 \
-    ghcr.io/ed-von-schleck/gnitz-server:$VERSION --workers=auto \
+    ghcr.io/gnitzlabor/gnitz-server:$VERSION --workers=auto \
         --tls-listen=0.0.0.0:7543 --tls-name=db.example.com --auth-tokens=/data/tokens \
         /data /data/gnitz.sock
 ```
@@ -142,7 +142,7 @@ network listener.
 ```yaml
 services:
   gnitz:
-    image: ghcr.io/ed-von-schleck/gnitz-server:${VERSION}
+    image: ghcr.io/gnitzlabor/gnitz-server:${VERSION}
     command: [--workers=auto, --tls-listen=0.0.0.0:7543, --tls-name=db.example.com,
               --auth-tokens=/data/tokens, /data, /data/gnitz.sock]
     security_opt: [seccomp=./seccomp.json]

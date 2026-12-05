@@ -6,15 +6,15 @@ Gnitz guarantees efficient `VIEW` updates by implementing the **DBSP** formal mo
 
 Gnitz is pre-alpha.
 
-**Documentation: <https://ed-von-schleck.github.io/gnitz/>**
+**Documentation: <https://gnitzlabor.github.io/gnitz/>**
 
 ## Try it
 
 Install the shell, `gnitz`, and the server, `gnitz-server`:
 
 ```sh
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/Ed-von-Schleck/gnitz/releases/latest/download/gnitz-installer.sh | sh
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/Ed-von-Schleck/gnitz/releases/latest/download/gnitz-server-installer.sh | sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/gnitzlabor/gnitz/releases/latest/download/gnitz-installer.sh | sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/gnitzlabor/gnitz/releases/latest/download/gnitz-server-installer.sh | sh
 gnitz
 ```
 
@@ -64,10 +64,10 @@ connection in a schema of each test's own. For a FastAPI app, see
 
 ## Running a server
 
-[Deployment](https://ed-von-schleck.github.io/gnitz/ops/deployment.html) covers
+[Deployment](https://gnitzlabor.github.io/gnitz/ops/deployment.html) covers
 systemd, containers and Docker Compose;
-[Security](https://ed-von-schleck.github.io/gnitz/ops/security.html) TLS and
-access tokens; and [Backup and upgrades](https://ed-von-schleck.github.io/gnitz/ops/backup.html)
+[Security](https://gnitzlabor.github.io/gnitz/ops/security.html) TLS and
+access tokens; and [Backup and upgrades](https://gnitzlabor.github.io/gnitz/ops/backup.html)
 moving data between releases. A client and a server must be of the same release.
 
 ## From source

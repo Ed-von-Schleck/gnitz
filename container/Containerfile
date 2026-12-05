@@ -25,7 +25,7 @@ ARG VERSION=unknown
 LABEL org.opencontainers.image.title="gnitz-server" \
       org.opencontainers.image.description="GnitzDB: incrementally maintained materialized views over Z-sets" \
       org.opencontainers.image.licenses="MIT OR Apache-2.0" \
-      org.opencontainers.image.source="https://github.com/Ed-von-Schleck/gnitz" \
+      org.opencontainers.image.source="https://github.com/gnitzlabor/gnitz" \
       org.opencontainers.image.version="${VERSION}"
 COPY --from=build /out/gnitz-server /usr/local/bin/gnitz-server
 # Owned by distroless's `nonroot`, which the server runs as: a named volume

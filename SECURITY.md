@@ -12,7 +12,7 @@ documentation).
 ## Reporting a vulnerability
 
 Do not open a public issue. Report privately through GitHub's
-[private vulnerability reporting](https://github.com/Ed-von-Schleck/gnitz/security/advisories/new),
+[private vulnerability reporting](https://github.com/gnitzlabor/gnitz/security/advisories/new),
 with the affected version, the server's command line, steps to reproduce (a
 `make fuzz-replay` input is welcome), and what an attacker needs and gains.
 
@@ -23,7 +23,7 @@ advisory once that release is out.
 
 There are no roles or per-relation permissions: a client that gets in may run
 any statement. The
-[security documentation](https://ed-von-schleck.github.io/gnitz/ops/security.html)
+[security documentation](https://gnitzlabor.github.io/gnitz/ops/security.html)
 describes the rest.
 
 In scope:

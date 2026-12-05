@@ -23,7 +23,7 @@ classifiers      = [
 ]
 
 [project.urls]
-Repository = "https://github.com/Ed-von-Schleck/gnitz"
+Repository = "https://github.com/gnitzlabor/gnitz"
 
 [tool.maturin]
 bindings = "bin"

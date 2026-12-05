@@ -5,8 +5,8 @@
 gnitz is two programs: the shell, `gnitz`, and the server, `gnitz-server`.
 
 ```sh
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/Ed-von-Schleck/gnitz/releases/latest/download/gnitz-installer.sh | sh
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/Ed-von-Schleck/gnitz/releases/latest/download/gnitz-server-installer.sh | sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/gnitzlabor/gnitz/releases/latest/download/gnitz-installer.sh | sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/gnitzlabor/gnitz/releases/latest/download/gnitz-server-installer.sh | sh
 ```
 
 The server runs on Linux 6.7 or later with io_uring allowed (see
