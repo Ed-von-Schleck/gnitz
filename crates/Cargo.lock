@@ -729,7 +729,7 @@ dependencies = [
 
 [[package]]
 name = "gnitz"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "chrono",
  "clap",
@@ -753,7 +753,7 @@ dependencies = [
 
 [[package]]
 name = "gnitz-core"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "bolero",
  "gnitz-expr",
@@ -772,7 +772,7 @@ dependencies = [
 
 [[package]]
 name = "gnitz-dump"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "bytes",
  "gnitz-core",
@@ -791,7 +791,7 @@ dependencies = [
 
 [[package]]
 name = "gnitz-expr"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "bolero",
  "fearless_simd",
@@ -802,14 +802,14 @@ dependencies = [
 
 [[package]]
 name = "gnitz-foundation"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "gnitz-fuzz"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "gnitz-core",
  "gnitz-expr",
@@ -822,7 +822,7 @@ dependencies = [
 
 [[package]]
 name = "gnitz-mirror"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "gnitz-core",
  "gnitz-foundation",
@@ -837,7 +837,7 @@ dependencies = [
 
 [[package]]
 name = "gnitz-py"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "gnitz-core",
  "gnitz-expr",
@@ -850,7 +850,7 @@ dependencies = [
 
 [[package]]
 name = "gnitz-server"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "bolero",
  "gnitz-core",
@@ -877,7 +877,7 @@ dependencies = [
 
 [[package]]
 name = "gnitz-sql"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "gnitz-core",
  "gnitz-expr",
@@ -893,7 +893,7 @@ dependencies = [
 
 [[package]]
 name = "gnitz-store"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "gnitz-expr",
  "gnitz-foundation",
@@ -910,7 +910,7 @@ dependencies = [
 
 [[package]]
 name = "gnitz-test-harness"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "gnitz-foundation",
  "libc",
@@ -920,7 +920,7 @@ dependencies = [
 
 [[package]]
 name = "gnitz-tokio"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "gnitz-core",
  "gnitz-mirror",
@@ -934,7 +934,7 @@ dependencies = [
 
 [[package]]
 name = "gnitz-trace"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "fsst-rs",
  "gnitz-expr",
@@ -952,7 +952,7 @@ dependencies = [
 
 [[package]]
 name = "gnitz-wire"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "gnitz-foundation",
  "smallvec",
@@ -961,7 +961,7 @@ dependencies = [
 
 [[package]]
 name = "gnitz-zset"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "gnitz-expr",
  "gnitz-foundation",
@@ -974,7 +974,7 @@ dependencies = [
 
 [[package]]
 name = "gnitz-zset-testkit"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "gnitz-expr",
  "gnitz-foundation",

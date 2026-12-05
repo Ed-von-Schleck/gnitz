@@ -29,7 +29,7 @@ Repository = "https://github.com/gnitzlabor/gnitz"
 [project.optional-dependencies]
 # The server of this release, for `gnitz.local_server` and the `gnitz.testing`
 # fixtures. Its pin moves with the workspace version.
-server = ["gnitz-server==0.1.11"]
+server = ["gnitz-server==0.1.12"]
 dev = [
     "pytest>=9.2",
     "pytest-asyncio>=1.5",
