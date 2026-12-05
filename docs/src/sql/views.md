@@ -96,8 +96,9 @@ CREATE VIEW running_total AS
     FROM orders;
 ```
 
-A window with an `ORDER BY` costs, per change, a pass over the changed row's
-partition, except under a `QUALIFY` that bounds a `ROW_NUMBER` used nowhere
+A window's `ORDER BY` may be on columns of any type, and honours `NULLS
+FIRST` and `NULLS LAST`. A window with an `ORDER BY` costs, per change, a pass
+over the changed row's partition, except under a `QUALIFY` that bounds a `ROW_NUMBER` used nowhere
 else, as in `largest_per_customer` above; see
 [What a view costs](../concepts/cost.md#per-construct).
 An aggregate over a window with no `ORDER BY` needs its `PARTITION BY` columns

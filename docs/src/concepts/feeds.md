@@ -56,3 +56,7 @@ A filter and a projection apply to each changed row on its own, so the
 changes delivered are those of the `SELECT`'s result, with their weights. The
 server sends only those rows and columns. A cursor handed out under one
 subscription is refused under another.
+
+A connection may hold several subscriptions. One wait for changes covers all
+of them, and each change is delivered once. A write that changes the view but
+none of the rows a subscription keeps does not end the wait.

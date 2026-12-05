@@ -72,7 +72,7 @@ use crate::test_support::{
     view_tab_row, weights,
 };
 
-/// Live rows carrying a net NEGATIVE weight — §1 positivity says a base table
+/// Live rows carrying a net NEGATIVE weight — base-table positivity says a table
 /// (system families included) must hold none. A `-1` that retracts a row nothing
 /// ever inserted never cancels, so it sits here forever.
 fn count_negative_records(c: ReadCursor) -> usize {

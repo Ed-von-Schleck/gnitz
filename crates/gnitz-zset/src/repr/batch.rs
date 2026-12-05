@@ -2,6 +2,30 @@
 //!
 //! `Batch` owns its memory (two buffers — data + blob); `MemBatch<'a>`
 //! is its borrowed slice-view counterpart.
+//!
+//! # The region convention
+//!
+//! A batch is a list of flat regions in a fixed order, the same in memory and
+//! in a WAL block. A shard file keeps the same regions in the same
+//! order but may encode each one compactly, so the sizes below are a batch's.
+//!
+//! ```text
+//! region[0]     = pk       count × pk_stride bytes, the order-preserving key
+//! region[1]     = weight   count × 8 bytes, i64 LE
+//! region[2]     = null     count × 8 bytes, u64 LE, 1 bit per payload column
+//! region[3..3+P] = payload  one region per non-PK column, schema order
+//! region[3+P]   = blob     the variable-length string heap
+//! ```
+//!
+//! The PK region holds the order-preserving key (OPK): the PK columns
+//! concatenated in PK-list order, each big-endian with signed columns
+//! sign-flipped, so `pk_stride` is the sum of their encoded widths, fixed per
+//! schema. PK columns are not repeated in the payload regions.
+//!
+//! Null bit N is the N-th non-PK column in schema order. For a single-column PK
+//! that is `ci` before the PK column and `ci - 1` after it; a compound PK
+//! renumbers around every PK position, so read the mapping from the schema,
+//! never compute `ci - 1`.
 
 use std::ops::Range;
 
@@ -648,7 +672,7 @@ impl Batch {
 
     /// Debug-only: assert the data is fully consolidated — strictly increasing by
     /// (PK, payload) (no unfolded duplicate) AND no zero-weight row (ghost
-    /// eliminated, §2). The weights are this batch's; the rows are compared as
+    /// eliminated). The weights are this batch's; the rows are compared as
     /// `rows` reads them, which is the batch itself or its rows over another heap.
     pub fn debug_verify_consolidated(&self, rows: &impl RowSource) {
         if !cfg!(debug_assertions) {

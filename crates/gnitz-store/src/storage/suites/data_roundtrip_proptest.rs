@@ -49,7 +49,7 @@ fn arb_batch(schema: &SchemaDescriptor, n: usize, seed: u64) -> (Batch, Vec<u128
 
     for i in 0..n {
         // PK: fixed leading columns + trailing ordinal, OPK-encoded by the
-        // production encoder. Positive weight (base-table positivity, §1).
+        // production encoder. Positive weight (base-table positivity).
         let mut pk_vals = leading.clone();
         pk_vals.push(i as u128);
         let w = 1 + rng.gen_range(4) as i64;

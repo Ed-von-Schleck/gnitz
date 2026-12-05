@@ -81,3 +81,7 @@ To work on gnitz itself you need Linux 6.7 or later, stable Rust and
 [`uv`](https://docs.astral.sh/uv/); `make help` lists the targets, and
 `make verify` is the gate before a commit. On macOS, work in a Linux VM such as
 [Lima](https://lima-vm.io).
+[CONTRIBUTING.md](https://github.com/gnitzlabor/gnitz/blob/main/CONTRIBUTING.md)
+covers building, testing and benchmarking. The documentation's
+[How gnitz works](https://gnitzlabor.github.io/gnitz/internals/zsets.html)
+part describes the engine.

@@ -1,9 +1,10 @@
 //! The circuit shape a view body compiles to, read straight off the view planner.
 //!
-//! Each row pins only what CLAUDE.md §3 and the placement contracts require:
-//! segment count, where the exchanges sit and what reads them, the bilinear
-//! joins, the reduce / clamp / null-fill / filter node counts. Projection lists, map counts, union
-//! counts and node numbering are free to change.
+//! Each row pins only what the incremental operator model and the placement
+//! contracts require: segment count, where the exchanges sit and what reads
+//! them, the bilinear joins, the reduce / clamp / null-fill / filter node
+//! counts. Projection lists, map counts, union counts and node numbering are
+//! free to change.
 
 use gnitz_wire::{ClampKind, JoinKind, ReadBound};
 use gnitz_wire::{OpNode, TypeCode};
@@ -21,8 +22,8 @@ const PK: Exchange = None;
 /// new kind touches [`Node`] and only the rows that carry it.
 type Row = (&'static str, usize, &'static [Exchange], &'static [(Node, usize)]);
 
-/// A node kind the shape matrix counts — the CLAUDE.md §3 and placement
-/// contracts. Projections, maps, unions and node numbering are not pinned.
+/// A node kind the shape matrix counts — the incremental operator model and
+/// the placement contracts. Projections, maps, unions and node numbering are not pinned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Node {
     EquiJoin,

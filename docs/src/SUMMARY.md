@@ -37,3 +37,10 @@
 - [Python](clients/python.md)
 - [Rust](clients/rust.md)
 - [Mirrors](clients/mirrors.md)
+
+# How gnitz works
+
+- [Z-sets](internals/zsets.md)
+- [Incremental maintenance](internals/incremental.md)
+- [Architecture](internals/architecture.md)
+- [Storage and recovery](internals/durability.md)

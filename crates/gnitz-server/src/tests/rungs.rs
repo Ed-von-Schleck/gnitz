@@ -11,8 +11,7 @@ use crate::test_support::{assert_ladder, rs_files};
 
 const SRC: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
 
-/// The rungs, bottom first — the ladder `CLAUDE.md` and the crate root state
-/// in prose.
+/// The rungs, bottom first — the ladder the crate root states in prose.
 const LADDER: &[&str] = &["query", "catalog", "runtime"];
 
 #[test]
