@@ -8,6 +8,8 @@ Gnitz is pre-alpha.
 
 **Documentation: <https://gnitzlabor.github.io/gnitz/>**
 
+![Two gnitz shells: one follows a view with \watch while the other writes to its table; each write arrives as a delta of weighted rows, a million-row load streams through, and a single UPDATE afterwards takes a fraction of a millisecond](docs/demo/demo.gif)
+
 ## Try it
 
 Install the shell, `gnitz`, and the server, `gnitz-server`:

@@ -54,7 +54,7 @@ INTEGRATION := --features gnitz-sql/integration --features gnitz-core/integratio
         profiling-server pyext-profiling \
         fuzz-seeds fuzz-server fuzz fuzz-replay \
         image image-test container-seccomp \
-        docs docs-serve
+        docs docs-serve demo-gif
 
 all: test
 
@@ -260,6 +260,10 @@ docs: ## Build the documentation site -> docs/book (needs mdbook and mdbook-pikc
 
 docs-serve: ## Serve the documentation site on localhost, rebuilt on every change
 	mdbook serve docs
+
+demo-gif: ## Record the README's demo -> docs/demo/demo.gif (needs vhs, ttyd and tmux)
+	cd crates && cargo build --release -p gnitz -p gnitz-server
+	vhs docs/demo/demo.tape
 
 # ---------------------------------------------------------------------------
 # Housekeeping

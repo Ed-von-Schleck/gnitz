@@ -52,6 +52,10 @@ semantics are not obvious from the name:
   it is refused, updates the docs with it. `make test` fails when a function,
   type, shell meta-command or server option, environment variable or exit code
   is missing from its page.
+- **`make demo-gif`** records the README's demo, `docs/demo/demo.gif`, with
+  [VHS](https://github.com/charmbracelet/vhs) (needs `vhs`, `ttyd` and
+  `tmux`). Nothing checks the GIF, so a change to what the shell prints records
+  it again.
 
 The Python extension that ships is the one maturin installs at
 `crates/gnitz-py/python/gnitz/_native*.so`. `crates/target/*/libgnitz.so` is
