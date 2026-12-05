@@ -2,8 +2,8 @@
 
 gnitz implements DBSP. It compiles each view into a circuit of operators. The
 circuit takes the change that a write makes to one of the view's sources and
-computes the change it makes to the view. The view is never recomputed from
-its sources.
+computes the change it makes to the view. The view is not recomputed from its
+sources when they change.
 
 > The numbered results below cite Budiu et al., *DBSP: Automatic Incremental
 > View Maintenance for Rich Query Languages*, [PVLDB 16(7):1601–1614,
@@ -39,7 +39,12 @@ circuit is the change to the view.
 
 One run of a view's circuit is an *epoch*. An epoch takes the change from a
 single source, so a circuit never sees changes to two of its sources at once.
-This makes the term `dA ⋈ dB` of a join zero ([Joins](#joins)).
+[Joins](#joins) depend on this.
+
+A view's circuit holds at most one join, grouping, window or combination of set
+operations, with the filters and projections around it. Each such operation
+nested below it is computed by a hidden view, which the circuit reads as a
+source.
 
 ## Linear operators
 
@@ -59,66 +64,101 @@ of the changes `dA` and `dB` of its two inputs:
           = I(dA) ⋈ dB + dA ⋈ z⁻¹(I(dB))
 ```
 
-gnitz computes `dA ⋈ z⁻¹(I(dB)) + dB ⋈ z⁻¹(I(dA))`. Each input's change is
-joined with the other input's state as it was before the epoch. Because an
-epoch has a single source, `dA ⋈ dB` is zero, and this sum equals the first
-form of the theorem. Each change is consolidated before it is joined.
+Because an epoch has a single source, `dA ⋈ dB` is zero, and the circuit
+computes the other two terms of the first form:
 
-The compiler rejects a join in which a source feeds both a change and the state
-that change is joined with. Such an epoch would change both inputs at once, and
-their product would be lost. The planner therefore computes one side of a
-self-join as a separate hidden view, which counts as a source of its own. A
-write to the table then reaches the two sides in two epochs, and the second
-epoch joins against a state that already includes the first change.
+```text
+dA ──┬──────────────► join ◄─── trace of B ◄────┐
+     │                 │                        │
+     ▼                 ▼                        │
+trace of A ──► join ─► + ──► the join's change  │
+                ▲                               │
+dB ─────────────┴───────────────────────────────┘
+```
 
-A keyed join emits rows of the form `[join key, left columns…, right
-columns…]`, where left and right are the sides as written in the query,
-whichever input changed. The join key appears once. A join without a key is a
-cross join and can only be `INNER`. Its change is sent to every worker and
-joined with that worker's rows of the other side, so an epoch emits
-`|change| × |other side|` rows.
+Each change is consolidated, then joined with the other input's
+[trace](#traces). The trace of `B` holds `z⁻¹(I(dB))`, the state of `B` before
+the epoch.
+
+The compiler rejects a join in which one source feeds both `dA` and the trace
+of `B`. An epoch of that source would change both inputs at once, and the term
+`dA ⋈ dB` would be lost. The planner therefore computes one side of a self-join
+as a hidden view, which is a source of its own. A write to the table then
+reaches the two sides in two epochs, and the second epoch joins against a trace
+that already includes the first change.
+
+A join on an equality emits rows of the form `[join key, left columns…, right
+columns…]`, whichever input changed. A join without a key is a cross join and
+can only be `INNER`. An epoch of it emits `|change| × |other side|` rows.
 
 ## Outer joins
 
 A `LEFT` join emits each row of the preserved side with its matches, or, if it
 has none, once with `NULL`s in place of the other side. `RIGHT` is the mirror
-image, and `FULL` does both. This is not bilinear, because whether the
-`NULL`-filled row exists depends on whether there is a match.
+image, and `FULL` does both. A join on a range alone can only be `LEFT`. This
+is not bilinear, because whether the `NULL`-filled row exists depends on
+whether there is a match.
 
-gnitz has no outer-join operator. A left join is computed as the inner join
-plus the unmatched rows, filled with `NULL`s. Take a preserved row `x` of
-weight `w ≥ 0` whose matches have a total weight of `S ≥ 0`. The unmatched
-rows hold `x` at weight `w · [S = 0]`. The engine computes them as the
-preserved side minus its matched rows, and clamps the difference at zero where
-one row can match several rows on the other side. Any way of computing the
-unmatched rows has to meet two requirements:
+gnitz has no outer-join operator. A left join on an equality is the inner join
+plus the rows of `A` that match nothing, filled with `NULL`s:
 
-- It must get the weights right when rows of the preserved side repeat, as they
-  can in a `UNION ALL`. Treating a matched row of weight `w` as having weight 1
-  would leave a `NULL`-filled copy of it at weight `w − 1`.
-- It must be computable on each worker from the rows that worker already has,
-  so that the unmatched rows cancel before anything is sent to another worker.
+```text
+A ──┬───────────────────► join ──────────────────────► + ──► A LEFT JOIN B
+    │                      ▲                           ▲
+    │   B ──┬──────────────┘                           │
+    │       ▼                                          │
+    │   distinct(keys)                                 │
+    │       │                                          │
+    │       ▼                                          │
+    ├────► join ──► matched                            │
+    │                  │                               │
+    │                  ▼                               │
+    └────────► A − matched ──► fill NULLs ─────────────┘
+```
+
+The diagram shows the operators on whole relations. The circuit runs the
+incremental form of each.
+
+Take a row `x` of `A` of weight `w ≥ 0` whose matches in `B` have a total
+weight of `S ≥ 0`. Its unmatched row must have weight `w · [S = 0]`. The
+distinct holds each join key of `B` once, so joining `A` with it gives `x` at
+weight `w · [S > 0]`, and subtracting that from `A` leaves `w · [S = 0]`.
+Where `B` is unique on the join key, the matched rows are taken from the inner
+join's rows, and there is no distinct and no second join.
+
+A join with a range condition matches on more than equal keys, so the
+distinct of `B`'s keys does not tell whether a row of `A` has a match. Where the
+join also has an equality, the inner join's rows, projected onto the columns of
+`A`, give each row of `A` at weight `w · S`, and `A` minus those rows, clamped
+at zero, is again `w · [S = 0]`. The clamp is left out where `B` is unique on
+the equality. In a `LEFT` join on the range alone, a row of `A` matches some
+row of `B` exactly when it matches the largest or the smallest value of `B`'s
+column, so `A` is joined with that one value, which a `MAX` or `MIN` over `B`
+keeps.
+
+`EXISTS` and `IN` keep the matched rows of `A`, computed in the same way, and
+`NOT EXISTS` and `NOT IN` its unmatched rows.
 
 ## Non-linear operators
 
-The remaining operators read the integral of their input and need its actual
-weights, so the engine consolidates their input first.
+Distinct and most aggregates need the net weight of each input row, so the
+engine consolidates their input first.
 
 Distinct maps every positive weight to 1 and every other weight to 0
 (Def 4.3). Its incremental form (Prop 4.7) needs one lookup in the integral for
 each changed row. A row enters the output when its weight becomes positive and
 leaves it when the weight drops to zero or below.
 
-An aggregate emits, for each group that a change touches, the group's old row
-at weight `-1` and its new row at `+1`, that is
-`Agg(history + change) − Agg(history)`.
+An aggregate emits, for each group that a change touches, the group's old row,
+if there was one, at weight `-1` and its new row, if there is one, at `+1`,
+that is `Agg(history + change) − Agg(history)`.
 
-- `COUNT` and an integer `SUM` are linear. The new value is the old value plus
-  the change's contribution, and the history is not read. A grouping whose
-  aggregates are all of this kind does not consolidate its input.
-- `MIN` and `MAX` are not linear. When the current minimum is deleted, the next
-  smallest value is needed, so these aggregates keep an index of each group's
-  values.
+- Every aggregate but `MIN` and `MAX` is linear. The new value is the old value
+  plus the change's contribution, and the history is not read. A grouping
+  whose aggregates are all counts and sums of non-float columns does not
+  consolidate its input.
+- `MIN` and `MAX` need the next smallest value when the current minimum is
+  deleted, so they keep an index of each group's values.
 - Float addition is not associative, so a floating-point `SUM` or `AVG` depends
   on the order in which values are added. Its last digits can change with the
   worker count or with the order in which rows arrive.
@@ -128,34 +168,37 @@ at weight `-1` and its new row at `+1`, that is
 `UNION`, `INTERSECT` and `EXCEPT`, each with or without `ALL`, and `DISTINCT`
 are computed from weights alone. Each is a sum of its inputs, some of them
 negated, combined with two clamps on the weight: `distinct` clamps a weight to
-`[0, 1]` and `positive_part` clamps it to `[0, ∞)`. Each input is keyed by its
-whole row:
+`[0, 1]` and `positive_part` clamps it to `[0, ∞)`. Rows are compared whole:
 
 ```text
 UNION ALL      A + B
+UNION          distinct(A + B)
 EXCEPT ALL     positive_part(A − B)
+EXCEPT         positive_part(distinct(A) − B)
 INTERSECT ALL  A − positive_part(A − B)        (the smaller of the two weights)
+INTERSECT      distinct(A) − positive_part(distinct(A) − B)
 ```
 
-The `DISTINCT` forms apply `distinct` to the result. When only the sign of an
-operand's weight matters, the planner drops that operand's own `DISTINCT`. This
-rule (Prop 4.5) holds only for inputs without negative weights, which tables
-guarantee ([Weights](zsets.md#weights)).
+When only the sign of an operand's weight matters, as for the operands of a
+`UNION` (Prop 4.5) and the right operand of an `EXCEPT`, the planner drops that
+operand's own `DISTINCT`. This holds only for inputs without negative weights,
+which tables guarantee ([Weights](zsets.md#weights)).
 
-gnitz has no anti-join operator. `positive_part` is used by the set operations
-above and for the unmatched rows of range joins, both in outer joins and under
-`EXISTS` and `IN`.
+gnitz has no anti-join operator. `EXCEPT` is a clamped difference, and the
+unmatched rows of an outer join or a `NOT EXISTS` are computed as in
+[Outer joins](#outer-joins).
 
 ## Windows
 
 A `QUALIFY` that bounds a `ROW_NUMBER` used nowhere else becomes a top-N per
-partition. Every other window with an `ORDER BY` is an operator that keeps each
-partition sorted, grouped by the partition columns. A changed row reads the
-rows of its partition that come before it and emits again the rows at or after
-it. A window over its whole partition is computed as a join of the rows with a
-grouping by partition, so its partition columns follow the rules for join keys.
-Outside a top-N, `ROW_NUMBER` orders rows by the `ORDER BY` followed by the
-input's unique key, so its input must have a unique key.
+partition. Every other window with an `ORDER BY`, except an aggregate over its
+whole partition, is an operator that keeps each partition sorted, grouped by
+the partition columns. A changed row reads the rows of its partition that come
+before it and emits again the rows at or after it. A window over its whole
+partition is computed as a join of the rows with a grouping by partition, so
+its partition columns follow the rules for join keys. Outside a top-N,
+`ROW_NUMBER` orders rows by the `ORDER BY` followed by the input's unique key,
+so its input must have a unique key.
 
 ## Traces
 
@@ -173,10 +216,12 @@ tables' stores.
 
 Some traces are not stores of their own:
 
-- A join input that is a table keyed on a leading part of its own key reads the
+- A join on an equality whose input is a table re-keyed on a leading part of
+  its own key, and whose change reaches the join without an exchange, reads the
   table's store, as of the last change the view received, instead of keeping a
   copy.
-- A clamp whose input is built from tables' rows by filters, maps, sums and
-  negation reads those tables' stores.
-- A join that reads a clamp's output reads the clamp's own history.
+- A clamp whose input is built from tables' rows by filters, maps that keep the
+  key, sums and negation reads those tables' stores.
+- A join that reads the output of a clamp with a history of its own reads that
+  history, clamped as it reads it.
 - A grouping whose output is the view's own rows reads the view's store.
