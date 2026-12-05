@@ -43,12 +43,15 @@ semantics are not obvious from the name:
   io_uring, which every container runtime's default seccomp profile denies, so
   the image runs only under `container/seccomp.json`.
 - **`make docs`** builds the documentation in `docs/` with mdBook, which
-  `.github/workflows/docs.yml` publishes from `main`. Every `sql` block in it
-  (and in `README.md`) runs in `make e2e`, and every `sql,refused` block must be
-  refused there with the error the `text` block after it shows, so a planner
-  change that alters what SQL is accepted, or how it is refused, updates the
-  docs with it. `make test` fails when a function, type, shell meta-command or
-  server option, environment variable or exit code is missing from its page.
+  `.github/workflows/docs.yml` publishes from `main`. Diagrams are
+  [Pikchr](https://pikchr.org) blocks, rendered into the page by
+  `mdbook-pikchr`, which `cargo install mdbook-pikchr` installs. Every `sql`
+  block in the docs (and in `README.md`) runs in `make e2e`, and every
+  `sql,refused` block must be refused there with the error the `text` block
+  after it shows, so a planner change that alters what SQL is accepted, or how
+  it is refused, updates the docs with it. `make test` fails when a function,
+  type, shell meta-command or server option, environment variable or exit code
+  is missing from its page.
 
 The Python extension that ships is the one maturin installs at
 `crates/gnitz-py/python/gnitz/_native*.so`. `crates/target/*/libgnitz.so` is

@@ -2,6 +2,9 @@
 title = "gnitz"
 description = "A SQL database whose views are always materialized and incrementally maintained."
 
+# Renders each `pikchr` block to an inline SVG.
+[preprocessor.pikchr]
+
 [output.html]
 git-repository-url = "https://github.com/gnitzlabor/gnitz"
 edit-url-template = "https://github.com/gnitzlabor/gnitz/edit/main/docs/src/{path}"

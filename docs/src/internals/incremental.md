@@ -65,16 +65,8 @@ of the changes `dA` and `dB` of its two inputs:
 ```
 
 Because an epoch has a single source, `dA ⋈ dB` is zero, and the circuit
-computes the other two terms of the first form:
-
-```text
-dA ──┬──────────────► join ◄─── trace of B ◄────┐
-     │                 │                        │
-     ▼                 ▼                        │
-trace of A ──► join ─► + ──► the join's change  │
-                ▲                               │
-dB ─────────────┴───────────────────────────────┘
-```
+computes the other two terms of the first form,
+`z⁻¹(I(dA)) ⋈ dB + dA ⋈ z⁻¹(I(dB))`.
 
 Each change is consolidated, then joined with the other input's
 [trace](#traces). The trace of `B` holds `z⁻¹(I(dB))`, the state of `B` before
@@ -102,18 +94,27 @@ whether there is a match.
 gnitz has no outer-join operator. A left join on an equality is the inner join
 plus the rows of `A` that match nothing, filled with `NULL`s:
 
-```text
-A ──┬───────────────────► join ──────────────────────► + ──► A LEFT JOIN B
-    │                      ▲                           ▲
-    │   B ──┬──────────────┘                           │
-    │       ▼                                          │
-    │   distinct(keys)                                 │
-    │       │                                          │
-    │       ▼                                          │
-    ├────► join ──► matched                            │
-    │                  │                               │
-    │                  ▼                               │
-    └────────► A − matched ──► fill NULLs ─────────────┘
+```pikchr
+A: text "A"
+arrow right 0.3in
+J1: box "join" rad 0.08 wid 0.55in ht 0.3in
+B: text "B" at J1.s + (0, -0.4in)
+arrow from B.n to J1.s
+K: box "distinct of" "B's join keys" rad 0.08 fit with .n at B.s + (0, -0.2in)
+arrow from B.s to K.n
+J2: box "join" rad 0.08 wid 0.55in ht 0.3in with .w at K.e + (0.35in, 0)
+arrow from K.e to J2.w
+M: box "A − matched" rad 0.08 fit with .w at J2.e + (0.8in, 0)
+arrow from J2.e to M.w "matched" above
+F: box "fill B's columns" "with NULLs" rad 0.08 fit with .w at M.e + (0.9in, 0)
+arrow from M.e to F.w "unmatched" above
+S: circle "+" rad 0.13in at (F.x, J1.y)
+arrow from J1.e to S.w "pairs" above
+arrow from F.n to S.s
+arrow from S.e right 0.3in
+text "A LEFT JOIN B" with .w at last arrow.end + (0.05in, 0)
+arrow from A.s down until even with J2.s + (0, -0.25in) then right until even with J2 then to J2.s
+arrow from A.s down until even with M.s + (0, -0.45in) then right until even with M then to M.s
 ```
 
 The diagram shows the operators on whole relations. The circuit runs the

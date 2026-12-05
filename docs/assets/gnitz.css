@@ -16,3 +16,15 @@ pre:has(> code.refused)::before {
     font-size: 0.75em;
     color: #c0392b;
 }
+
+/* Pikchr draws in black, which a dark theme hides. Draw in the theme's text
+   colour instead. */
+.content svg [fill="rgb(0,0,0)"] {
+    fill: var(--fg);
+}
+.content svg [style*="fill:rgb(0,0,0)"] {
+    fill: var(--fg) !important;
+}
+.content svg [style*="stroke:rgb(0,0,0)"] {
+    stroke: var(--fg) !important;
+}

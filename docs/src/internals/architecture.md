@@ -10,20 +10,18 @@ type as the engine's.
 
 ## Processes
 
-```text
-      shell, Python and Rust clients
-                  │  ▲
-                  ▼  │  wire protocol
-            ┌──────────────┐
-            │    master    │
-            └──────────────┘
-              │          ▲
-          SAL │          │ one ring buffer per worker
-              ▼          │
-┌──────────┬──────────┬─────┬──────────┐
-│ worker 1 │ worker 2 │  …  │ worker N │
-└──────────┴──────────┴─────┴──────────┘
- ◄───────────── exchange ─────────────►
+```pikchr
+C: text "shell, Python and Rust clients"
+M: box "master" rad 0.08 wid 1.2in ht 0.4in at (C.x, C.y - 0.75in)
+arrow <-> from C.s to M.n " wire protocol" ljust
+W1: box "worker 1" rad 0.08 wid 0.9in ht 0.4in at (M.x - 1.65in, M.y - 1.15in)
+W2: box "worker 2" same at (M.x - 0.55in, W1.y)
+text "…" at (M.x + 0.55in, W1.y)
+WN: box "worker N" same at (M.x + 1.65in, W1.y)
+R: box dashed rad 0.08 wid 4.5in ht 0.95in at (M.x, W1.y - 0.2in)
+arrow <-> from W1.s - (0, 0.12in) to WN.s - (0, 0.12in) "exchange" below
+arrow from M.s - (0.35in, 0) down until even with R.n "SAL " rjust
+arrow from R.n + (0.35in, 0) up until even with M.s " one ring buffer per worker" ljust
 ```
 
 The master accepts clients and coordinates the workers.
@@ -65,26 +63,41 @@ tests and fuzzing. The doc comment at the root of each crate describes it in
 more detail.
 
 Each arrow points from a crate to a crate it links. A link that follows from a
-longer path is not drawn. Every crate above `gnitz-zset` also links
-`gnitz-foundation`.
+longer path is not drawn, and neither is `gnitz-foundation`, which
+`gnitz-core` and `gnitz-trace` link.
 
-```text
-gnitz-cli       gnitz-py          gnitz-tokio     gnitz-server
-    │            │    │               │             │      │
-    ▼            │    ▼               │             │      │
-gnitz-dump       │ gnitz-mirror ──────┼─────────────┼───┐  │
-    │            │    │               │             │   ▼  ▼
-    ▼            │    │               │             │ gnitz-store
-gnitz-sql ◄──────┘    │               │             │      │
-    │                 │               │             │      ▼
-    ▼                 │               │             │ gnitz-trace
-gnitz-core ◄──────────┴───────────────┴─────────────┘      │
-    │                                                      │
-    ▼                                                      │
-gnitz-zset ◄───────────────────────────────────────────────┘
-    │
-    ▼
-gnitz-expr ──► gnitz-wire
+```pikchr
+boxwid = 1.15in
+boxht = 0.3in
+boxrad = 0.06in
+CLI: box "gnitz-cli" mono
+PY: box "gnitz-py" mono at CLI + (1.45in, 0)
+TOK: box "gnitz-tokio" mono at PY + (1.45in, 0)
+SRV: box "gnitz-server" mono at TOK + (1.45in, 0)
+DUMP: box "gnitz-dump" mono at CLI - (0, 0.65in)
+MIR: box "gnitz-mirror" mono at PY - (0, 0.65in)
+SQL: box "gnitz-sql" mono at DUMP - (0, 0.65in)
+STORE: box "gnitz-store" mono at (SRV.x, SQL.y)
+CORE: box "gnitz-core" mono at SQL - (0, 0.65in)
+TRACE: box "gnitz-trace" mono at (SRV.x, CORE.y)
+ZSET: box "gnitz-zset" mono at CORE - (0, 0.65in)
+EXPR: box "gnitz-expr" mono at ZSET - (0, 0.65in)
+WIRE: box "gnitz-wire" mono at (PY.x, EXPR.y)
+arrow from CLI.s to DUMP.n
+arrow from DUMP.s to SQL.n
+arrow from SQL.s to CORE.n
+arrow from CORE.s to ZSET.n
+arrow from ZSET.s to EXPR.n
+arrow from EXPR.e to WIRE.w
+arrow from SRV.s to STORE.n
+arrow from STORE.s to TRACE.n
+arrow from TRACE.s down until even with ZSET then to ZSET.e
+arrow from PY.s to MIR.n
+arrow from PY.w left 0.12in then down until even with SQL then to SQL.e
+arrow from MIR.s down until even with CORE then to CORE.e
+line from TOK.s down until even with CORE then left until even with MIR.s
+line from SRV.w left 0.15in then down until even with CORE then left until even with TOK.s
+arrow from MIR.e right until even with STORE.n - (0.35in, 0) then down until even with STORE.n
 ```
 
 `gnitz-mirror` is part of the client side but is built on the engine's store.
@@ -103,28 +116,24 @@ Two rules decide where code belongs:
 
 ## The engine's layers
 
-The engine is built in layers, and each layer depends only on the layers below
-it:
+The engine is built in layers, and each layer depends only on the layers after
+it in this table:
 
-```text
-┌─ gnitz-server ───────────────────────────────────────────────┐
-│ runtime    the processes and their connections               │
-│ catalog    the system tables and DDL                         │
-│ query      the circuit compiler, the VM and epoch execution  │
-├─ gnitz-store ────────────────────────────────────────────────┤
-│ read       the read executor                                 │
-│ relation   the relation registry                             │
-│ storage    the LSM                                           │
-├─ gnitz-trace ────────────────────────────────────────────────┤
-│ stream     the operators that read a trace                   │
-│ runs       sorted runs, the shard file, the cursor           │
-├─ gnitz-zset ─────────────────────────────────────────────────┤
-│ algebra    the functions of one Z-set                        │
-│ repr       a Z-set as bytes in memory and on the wire        │
-│ schema     keys, sorting and derived schemas                 │
-└──────────────────────────────────────────────────────────────┘
-  gnitz-foundation, gnitz-wire, gnitz-expr
-```
+| Crate | Layer | Contents |
+|---|---|---|
+| `gnitz-server` | `runtime` | The processes and their connections |
+| | `catalog` | The system tables and DDL |
+| | `query` | The circuit compiler, the VM and epoch execution |
+| `gnitz-store` | `read` | The read executor |
+| | `relation` | The relation registry |
+| | `storage` | The LSM |
+| `gnitz-trace` | `stream` | The operators that read a trace |
+| | `runs` | Sorted runs, the shard file, the cursor |
+| `gnitz-zset` | `algebra` | The functions of one Z-set |
+| | `repr` | A Z-set as bytes in memory and on the wire |
+| | `schema` | Keys, sorting and derived schemas |
+
+Every layer may also use `gnitz-foundation`, `gnitz-wire` and `gnitz-expr`.
 
 `runtime` also uses `gnitz-core`, because a follower reads from its primary as
 a client.

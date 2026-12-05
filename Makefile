@@ -255,7 +255,7 @@ container-seccomp: ## Regenerate container/seccomp.json from the pinned upstream
 # Documentation — docs/, published by .github/workflows/docs.yml
 # ---------------------------------------------------------------------------
 
-docs: ## Build the documentation site -> docs/book (needs mdbook)
+docs: ## Build the documentation site -> docs/book (needs mdbook and mdbook-pikchr)
 	mdbook build docs
 
 docs-serve: ## Serve the documentation site on localhost, rebuilt on every change
