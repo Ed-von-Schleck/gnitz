@@ -174,3 +174,30 @@ def test_the_pytest_plugin_gives_each_test_a_schema_of_its_own(server_bin, pytes
     )
     result = pytester.runpytest_subprocess("-p", "no:cacheprovider")
     result.assert_outcomes(passed=2)
+
+
+def test_a_conftest_may_import_the_plugins_helpers(server_bin, pytester):
+    """`fresh_schema` imported at the top of the conftest that names the
+    plugin: pytest loads a module already imported, and raises no warning
+    that would fail a suite run with warnings as errors."""
+    pytester.makeconftest(
+        """
+        import pytest
+        from gnitz.testing import fresh_schema
+
+        pytest_plugins = ["gnitz.testing"]
+
+        @pytest.fixture
+        def mine(gnitz_target):
+            with fresh_schema(gnitz_target, "mine") as conn:
+                yield conn
+        """
+    )
+    pytester.makepyfile(
+        """
+        def test_it(mine):
+            mine.execute_sql("CREATE TABLE t (id BIGINT PRIMARY KEY)")
+        """
+    )
+    result = pytester.runpytest_subprocess("-p", "no:cacheprovider", "-W", "error::pytest.PytestAssertRewriteWarning")
+    result.assert_outcomes(passed=1)

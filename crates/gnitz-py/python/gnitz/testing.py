@@ -11,7 +11,10 @@ in a ``conftest.py``::
   the test's own, dropped with everything in it when the test ends.
 
 `fresh_schema` is what ``gnitz_client`` is built on, for fixtures of a
-suite's own.
+suite's own; a ``conftest.py`` may import it beside ``pytest_plugins``.
+
+PYTEST_DONT_REWRITE: the module holds no ``assert``, so pytest leaves it
+unrewritten and does not warn that a ``conftest.py`` imported it first.
 """
 
 from __future__ import annotations
