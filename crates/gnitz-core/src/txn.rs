@@ -341,10 +341,10 @@ impl GnitzClient {
     /// [`Self::scan_spec`] as the open transaction sees it: the server's rows
     /// less every key the transaction wrote, and its own live rows of them
     /// through `spec` appended, one partial more beside the workers'
-    /// ([`split_read`]). Outside a transaction it is `scan_spec`. A bound the
+    /// (`split_read`). Outside a transaction it is `scan_spec`. A bound the
     /// transaction wrote every key of asks the server nothing, and the reply
     /// then carries no LSN. Refused where the server cannot answer with the
-    /// transaction's writes in ([`Self::txn_refuse_unseen`]).
+    /// transaction's writes in (`txn_refuse_unseen`).
     pub async fn txn_scan_spec(
         &mut self,
         target: &RelDescriptor,
@@ -356,7 +356,7 @@ impl GnitzClient {
     }
 
     /// The keys of `keys` that `target` holds as the open transaction sees it,
-    /// in a batch of its PK columns alone ([`key_reply`]); outside a
+    /// in a batch of its PK columns alone (`key_reply`); outside a
     /// transaction, as committed. The read is no basis of any write: COMMIT
     /// depends on nothing it returned. A delete's `ON DELETE CASCADE` is not
     /// in it, as it is not in the keys COMMIT checks an insert against: COMMIT
